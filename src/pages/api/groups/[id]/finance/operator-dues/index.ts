@@ -13,6 +13,15 @@ import {
   toAmountNumber,
   toDecimal,
 } from "@/lib/groups/financeShared";
+import {
+  GroupFinanceRequestError,
+  isGroupFinanceRequestError,
+} from "@/lib/groups/groupFinanceMutationGuards";
+import {
+  loadGroupOperatorServices,
+  parseGroupOperatorReference,
+  resolveGroupOperatorServiceReference,
+} from "@/services/groups/operatorServices";
 
 type DueRow = {
   id_travel_group_operator_due: number;
@@ -34,7 +43,7 @@ function normalizeDueStatus(raw: unknown): string {
   const normalized = String(raw || "")
     .trim()
     .toUpperCase();
-  if (normalized === "PAGO") return "PAGADA";
+  if (normalized === "PAGO" || normalized === "PAGADO") return "PAGADA";
   if (normalized === "CANCELADO") return "CANCELADA";
   if (normalized === "CANCELADA") return "CANCELADA";
   if (normalized === "PAGADA") return "PAGADA";
@@ -70,7 +79,7 @@ function buildDueResponse(row: DueRow) {
 }
 
 async function handleGet(req: NextApiRequest, res: NextApiResponse) {
-  const ctx = await requireGroupFinanceContext(req, res);
+  const ctx = await requireGroupFinanceContext(req, res, { operation: "operator_payments" });
   if (!ctx) return;
 
   const passengerId = parseOptionalPositiveInt(
@@ -148,7 +157,7 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
 }
 
 async function handlePost(req: NextApiRequest, res: NextApiResponse) {
-  const ctx = await requireGroupFinanceContext(req, res, { write: true });
+  const ctx = await requireGroupFinanceContext(req, res, { write: true, operation: "operator_payments" });
   if (!ctx) return;
   if (!req.body || typeof req.body !== "object") {
     return groupApiError(res, 400, "Body inválido o vacío.", {
@@ -194,13 +203,25 @@ async function handlePost(req: NextApiRequest, res: NextApiResponse) {
 
   const status = normalizeDueStatus(body.status);
   const currency = normalizeCurrencyCode(body.currency);
-  const operatorId = parseOptionalPositiveInt(body.operatorId);
+  const explicitOperator = parseGroupOperatorReference(body.operatorId);
+  if (
+    body.operatorId != null &&
+    body.operatorId !== "" &&
+    explicitOperator == null
+  ) {
+    return groupApiError(res, 400, "El operador seleccionado es inválido.", {
+      code: "GROUP_OPERATOR_ID_INVALID",
+    });
+  }
   const passengerId = parseOptionalPositiveInt(body.passengerId);
   const departureIdRaw = parseOptionalPositiveInt(body.departureId);
-  const serviceRef =
-    body.serviceId === undefined || body.serviceId === null || body.serviceId === ""
-      ? null
-      : String(body.serviceId);
+  const serviceId = parseGroupOperatorReference(body.serviceId);
+  if (body.serviceId != null && body.serviceId !== "" && serviceId == null) {
+    return groupApiError(res, 400, "La referencia del servicio es inválida.", {
+      code: "GROUP_FINANCE_DUE_SERVICE_INVALID",
+    });
+  }
+  const serviceRef = serviceId == null ? null : String(serviceId);
 
   let departureId: number | null = null;
   if (passengerId) {
@@ -226,6 +247,69 @@ async function handlePost(req: NextApiRequest, res: NextApiResponse) {
   }
 
   const created = await prisma.$transaction(async (tx) => {
+    const agencyId = ctx.auth.id_agency;
+    const groupId = ctx.group.id_travel_group;
+    if (
+      departureId != null &&
+      !(await tx.travelGroupDeparture.findFirst({
+        where: {
+          id_agency: agencyId,
+          travel_group_id: groupId,
+          id_travel_group_departure: departureId,
+        },
+        select: { id_travel_group_departure: true },
+      }))
+    ) {
+      throw new GroupFinanceRequestError({
+        status: 404,
+        code: "GROUP_DEPARTURE_NOT_FOUND",
+        message: "No encontramos esa salida en la grupal.",
+      });
+    }
+    let operatorId = explicitOperator;
+    if (serviceId != null) {
+      const services = await loadGroupOperatorServices(tx, agencyId, [groupId], serviceId);
+      const service = resolveGroupOperatorServiceReference(
+        new Map(services.map(({ service }) => [service.id, service])),
+        serviceId,
+        departureId,
+      );
+      if (!service) {
+        throw new GroupFinanceRequestError({
+          status: 400,
+          code: "GROUP_FINANCE_DUE_SERVICE_INVALID",
+          message: "El servicio no pertenece a la grupal o a la salida seleccionada.",
+        });
+      }
+      if (
+        operatorId != null &&
+        service.operatorId != null &&
+        operatorId !== service.operatorId
+      ) {
+        throw new GroupFinanceRequestError({
+          status: 400,
+          code: "GROUP_FINANCE_DUE_OPERATOR_MISMATCH",
+          message: "El operador seleccionado no coincide con el operador del servicio.",
+        });
+      }
+      operatorId ??= service.operatorId;
+    }
+    if (
+      operatorId != null &&
+      !(await tx.operator.findFirst({
+        where: { id_agency: agencyId, id_operator: operatorId },
+        select: { id_operator: true },
+      }))
+    ) {
+      if (explicitOperator != null) {
+        throw new GroupFinanceRequestError({
+          status: 400,
+          code: "GROUP_OPERATOR_ID_INVALID",
+          message: "El operador no pertenece a esta agencia.",
+        });
+      }
+      operatorId = null;
+    }
     const agencyDueId = await getNextAgencyCounter(
       tx,
       ctx.auth.id_agency,
@@ -284,7 +368,15 @@ async function handlePost(req: NextApiRequest, res: NextApiResponse) {
 
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method === "GET") return handleGet(req, res);
-  if (req.method === "POST") return handlePost(req, res);
+  if (req.method === "POST") {
+    try {
+      return await handlePost(req, res);
+    } catch (error) {
+      if (isGroupFinanceRequestError(error))
+        return groupApiError(res, error.status, error.message, { code: error.code });
+      throw error;
+    }
+  }
   res.setHeader("Allow", ["GET", "POST"]);
   return res.status(405).end(`Method ${req.method} Not Allowed`);
 }

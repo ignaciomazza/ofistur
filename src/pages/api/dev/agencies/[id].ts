@@ -152,6 +152,7 @@ async function purgeAgencyData(id: number): Promise<void> {
         });
       }
       await tx.travelGroupInvoice.deleteMany({ where: { id_agency: id } });
+      await tx.creditEntry.deleteMany({ where: { id_agency: id } });
       await tx.travelGroupOperatorPayment.deleteMany({
         where: { id_agency: id },
       });
@@ -178,7 +179,6 @@ async function purgeAgencyData(id: number): Promise<void> {
       await tx.clientPaymentAudit.deleteMany({ where: { id_agency: id } });
       await tx.clientPayment.deleteMany({ where: { id_agency: id } });
       await tx.operatorDue.deleteMany({ where: { id_agency: id } });
-      await tx.creditEntry.deleteMany({ where: { id_agency: id } });
       await tx.investment.deleteMany({ where: { id_agency: id } });
       await tx.recurringInvestment.deleteMany({ where: { id_agency: id } });
       await tx.creditAccount.deleteMany({ where: { id_agency: id } });

@@ -1,4 +1,5 @@
 import prisma from "@/lib/prisma";
+import type { Prisma } from "@prisma/client";
 import { normalizePlanKey, type PlanKey } from "@/lib/billing/pricing";
 import {
   canAccessFeatureByPlan,
@@ -13,7 +14,7 @@ export type AgencyPlanInfo = {
 
 export async function resolveAgencyPlanInfo(
   agencyId: number,
-  db: typeof prisma = prisma,
+  db: Pick<Prisma.TransactionClient, "agency" | "agencyBillingConfig"> = prisma,
 ): Promise<AgencyPlanInfo> {
   const agency = await db.agency.findUnique({
     where: { id_agency: agencyId },
@@ -38,7 +39,7 @@ export async function resolveAgencyPlanInfo(
 export async function ensurePlanFeatureAccess(
   agencyId: number,
   feature: PlanFeatureKey,
-  db: typeof prisma = prisma,
+  db: Pick<Prisma.TransactionClient, "agency" | "agencyBillingConfig"> = prisma,
 ): Promise<AgencyPlanInfo & { allowed: boolean }> {
   const info = await resolveAgencyPlanInfo(agencyId, db);
   const allowed = canAccessFeatureByPlan(info.planKey, info.hasPlan, feature);

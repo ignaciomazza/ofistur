@@ -229,6 +229,9 @@ async function emitWithAfip(params: {
       ? Number(issuerAgencyId)
       : charge.id_agency;
   const cbteTipo = parseIntEnv("BILLING_AFIP_CBTE_TIPO", 6); // Factura B por defecto
+  if (cbteTipo === 3 || cbteTipo === 8) {
+    throw new Error("Las notas de crédito requieren una factura asociada y se emiten desde Facturación.");
+  }
 
   await refreshIssuerRegime(effectiveIssuerAgencyId);
   const issuer = await prisma.agencyArcaConfig.findUnique({

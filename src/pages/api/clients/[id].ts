@@ -3,6 +3,7 @@ import { NextApiRequest, NextApiResponse } from "next";
 import prisma, { Prisma } from "@/lib/prisma";
 import { isMissingColumnError } from "@/lib/prismaErrors";
 import { parseDateInputInBuenosAires } from "@/lib/buenosAiresDate";
+import { deleteClientIfUnused } from "@/lib/clientDeletion";
 import { jwtVerify } from "jose";
 import type { JWTPayload } from "jose";
 import {
@@ -816,17 +817,18 @@ export default async function handler(
           .status(403)
           .json({ error: "No autorizado para este pax" });
       }
-      if (
-        client.bookings.length > 0 ||
-        client.titular_bookings.length > 0 ||
-        client.invoices.length > 0
-      ) {
+      const result = await prisma.$transaction((tx) =>
+        deleteClientIfUnused(tx, auth.id_agency, clientId),
+      );
+      if (result === "not_found") {
+        return res.status(404).json({ error: "Pax no encontrado" });
+      }
+      if (result === "has_movements") {
         return res.status(409).json({
           error: "No se puede eliminar: el pax tiene movimientos.",
         });
       }
 
-      await prisma.client.delete({ where: { id_client: clientId } });
       return res.status(200).json({ message: "Pax eliminado con éxito" });
     } catch (e) {
       console.error("[clients/:id][DELETE]", e);

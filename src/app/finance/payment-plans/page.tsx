@@ -2,6 +2,9 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
+import OperationOriginSelect from "@/components/finance/OperationOriginSelect";
+import type { OperationOrigin } from "@/lib/operationOrigin";
+import type { listGroupPaymentPlans } from "@/services/groups/paymentPlanReport";
 import ProtectedRoute from "@/components/ProtectedRoute";
 import Spinner from "@/components/Spinner";
 import ReceiptForm from "@/components/receipts/ReceiptForm";
@@ -32,8 +35,13 @@ type StatusFilter = "ALL" | PaymentDisplayStatus;
 type PaymentsListResponse = {
   items?: ClientPayment[];
   nextCursor?: number | null;
+  groupItems?: GroupPlanRow[];
+  nextGroupCursor?: number | null;
   error?: string;
 };
+type GroupPlanRow = Awaited<
+  ReturnType<typeof listGroupPaymentPlans>
+>["items"][number];
 
 type PaymentDetailResponse = ClientPayment & {
   audits?: Array<{
@@ -90,7 +98,9 @@ function toNumber(value: unknown): number {
 }
 
 function normalizeCurrency(value: unknown): string {
-  const c = String(value ?? "ARS").trim().toUpperCase();
+  const c = String(value ?? "ARS")
+    .trim()
+    .toUpperCase();
   return c || "ARS";
 }
 
@@ -121,7 +131,11 @@ function formatMoney(amount: number, currency: string): string {
   }
 }
 
-function getDisplayStatus(payment: ClientPayment): PaymentDisplayStatus {
+function getDisplayStatus(payment: {
+  status: string;
+  due_date: string;
+  derived_status?: string;
+}): PaymentDisplayStatus {
   const rawDerived = String(payment.derived_status || "")
     .trim()
     .toUpperCase();
@@ -302,6 +316,9 @@ export default function PaymentPlansPage() {
   };
 
   const [rows, setRows] = useState<ClientPayment[]>([]);
+  const [origin, setOrigin] = useState<OperationOrigin>("standard");
+  const [groupRows, setGroupRows] = useState<GroupPlanRow[]>([]);
+  const [nextGroupCursor, setNextGroupCursor] = useState<number | null>(null);
   const [nextCursor, setNextCursor] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
   const [initialized, setInitialized] = useState(false);
@@ -321,25 +338,29 @@ export default function PaymentPlansPage() {
 
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
-  const [historyPayment, setHistoryPayment] = useState<PaymentDetailResponse | null>(
-    null,
-  );
+  const [historyPayment, setHistoryPayment] =
+    useState<PaymentDetailResponse | null>(null);
 
   const debouncedQ = useDebounced(q, 350);
 
   const buildQS = useCallback(
-    (cursor?: number | null) => {
+    (cursor?: number | null, groupCursor?: number | null, more = false) => {
       const params = new URLSearchParams();
+      params.set("origin", origin);
+      if (groupCursor) params.set("groupCursor", String(groupCursor));
+      if (more && !cursor) params.set("standardDone", "1");
+      if (more && !groupCursor) params.set("groupsDone", "1");
       params.set("take", String(TAKE));
       if (cursor && cursor > 0) params.set("cursor", String(cursor));
       if (debouncedQ.trim()) params.set("q", debouncedQ.trim());
       if (status !== "ALL") params.set("status", status);
-      if (currency.trim()) params.set("currency", currency.trim().toUpperCase());
+      if (currency.trim())
+        params.set("currency", currency.trim().toUpperCase());
       if (dueFrom) params.set("dueFrom", dueFrom);
       if (dueTo) params.set("dueTo", dueTo);
       return params;
     },
-    [currency, debouncedQ, dueFrom, dueTo, status],
+    [currency, debouncedQ, dueFrom, dueTo, status, origin],
   );
 
   const fetchReset = useCallback(async () => {
@@ -352,14 +373,20 @@ export default function PaymentPlansPage() {
         { cache: "no-store" },
         token,
       );
-      const json = (await res.json().catch(() => null)) as PaymentsListResponse | null;
+      const json = (await res
+        .json()
+        .catch(() => null)) as PaymentsListResponse | null;
 
       if (!res.ok) {
-        throw new Error(parseApiError(json) || "No se pudieron cargar las cuotas.");
+        throw new Error(
+          parseApiError(json) || "No se pudieron cargar las cuotas.",
+        );
       }
 
       const items = Array.isArray(json?.items) ? json.items : [];
       setRows(items);
+      setGroupRows(json?.groupItems ?? []);
+      setNextGroupCursor(json?.nextGroupCursor ?? null);
       setNextCursor(
         typeof json?.nextCursor === "number" && json.nextCursor > 0
           ? json.nextCursor
@@ -367,9 +394,13 @@ export default function PaymentPlansPage() {
       );
     } catch (error) {
       const message =
-        error instanceof Error ? error.message : "No se pudieron cargar las cuotas.";
+        error instanceof Error
+          ? error.message
+          : "No se pudieron cargar las cuotas.";
       toast.error(message);
       setRows([]);
+      setGroupRows([]);
+      setNextGroupCursor(null);
       setNextCursor(null);
     } finally {
       setLoading(false);
@@ -378,23 +409,29 @@ export default function PaymentPlansPage() {
   }, [buildQS, token]);
 
   const fetchMore = useCallback(async () => {
-    if (!token || !nextCursor || loading) return;
+    if (!token || (!nextCursor && !nextGroupCursor) || loading) return;
 
     setLoading(true);
     try {
       const res = await authFetch(
-        `/api/client-payments?${buildQS(nextCursor).toString()}`,
+        `/api/client-payments?${buildQS(nextCursor, nextGroupCursor, true).toString()}`,
         { cache: "no-store" },
         token,
       );
-      const json = (await res.json().catch(() => null)) as PaymentsListResponse | null;
+      const json = (await res
+        .json()
+        .catch(() => null)) as PaymentsListResponse | null;
 
       if (!res.ok) {
-        throw new Error(parseApiError(json) || "No se pudieron cargar mas cuotas.");
+        throw new Error(
+          parseApiError(json) || "No se pudieron cargar mas cuotas.",
+        );
       }
 
       const items = Array.isArray(json?.items) ? json.items : [];
       setRows((prev) => [...prev, ...items]);
+      setGroupRows((prev) => [...prev, ...(json?.groupItems ?? [])]);
+      setNextGroupCursor(json?.nextGroupCursor ?? null);
       setNextCursor(
         typeof json?.nextCursor === "number" && json.nextCursor > 0
           ? json.nextCursor
@@ -402,12 +439,14 @@ export default function PaymentPlansPage() {
       );
     } catch (error) {
       const message =
-        error instanceof Error ? error.message : "No se pudieron cargar mas cuotas.";
+        error instanceof Error
+          ? error.message
+          : "No se pudieron cargar mas cuotas.";
       toast.error(message);
     } finally {
       setLoading(false);
     }
-  }, [buildQS, loading, nextCursor, token]);
+  }, [buildQS, loading, nextCursor, nextGroupCursor, token]);
 
   useEffect(() => {
     if (!token) return;
@@ -455,7 +494,7 @@ export default function PaymentPlansPage() {
     let paid = 0;
     let cancelled = 0;
 
-    for (const row of rows) {
+    for (const row of [...rows, ...groupRows]) {
       const amount = toNumber(row.amount);
       const curr = normalizeCurrency(row.currency);
       totalsByCurrency.set(curr, (totalsByCurrency.get(curr) ?? 0) + amount);
@@ -474,13 +513,14 @@ export default function PaymentPlansPage() {
       cancelled,
       totalsByCurrency: Array.from(totalsByCurrency.entries()),
     };
-  }, [rows]);
+  }, [rows, groupRows]);
 
   const currencyOptions = useMemo(() => {
     const all = new Set<string>();
-    for (const row of rows) all.add(normalizeCurrency(row.currency));
+    for (const row of [...rows, ...groupRows])
+      all.add(normalizeCurrency(row.currency));
     return Array.from(all).sort((a, b) => a.localeCompare(b, "es"));
-  }, [rows]);
+  }, [rows, groupRows]);
 
   const canSelectWithCurrent = useCallback(
     (row: ClientPayment): boolean => {
@@ -588,7 +628,9 @@ export default function PaymentPlansPage() {
                   ? raw.destino
                   : undefined,
             departure_date:
-              typeof raw.departure_date === "string" ? raw.departure_date : null,
+              typeof raw.departure_date === "string"
+                ? raw.departure_date
+                : null,
             return_date:
               typeof raw.return_date === "string" ? raw.return_date : null,
           });
@@ -639,10 +681,13 @@ export default function PaymentPlansPage() {
         token,
       );
 
-      const receiptJson = (await receiptRes.json().catch(() => null)) as unknown;
+      const receiptJson = (await receiptRes
+        .json()
+        .catch(() => null)) as unknown;
       if (!receiptRes.ok) {
         throw new Error(
-          parseApiError(receiptJson) || "No se pudo crear el recibo para liquidar cuotas.",
+          parseApiError(receiptJson) ||
+            "No se pudo crear el recibo para liquidar cuotas.",
         );
       }
 
@@ -708,7 +753,11 @@ export default function PaymentPlansPage() {
     [settlePayments],
   );
   const settleTotal = useMemo(
-    () => settlePayments.reduce((acc, payment) => acc + toNumber(payment.amount), 0),
+    () =>
+      settlePayments.reduce(
+        (acc, payment) => acc + toNumber(payment.amount),
+        0,
+      ),
     [settlePayments],
   );
   const settleConcept = useMemo(() => {
@@ -765,7 +814,9 @@ export default function PaymentPlansPage() {
 
       const json = (await res.json().catch(() => null)) as unknown;
       if (!res.ok) {
-        throw new Error(parseApiError(json) || "No se pudo actualizar la cuota.");
+        throw new Error(
+          parseApiError(json) || "No se pudo actualizar la cuota.",
+        );
       }
 
       toast.success(
@@ -776,7 +827,9 @@ export default function PaymentPlansPage() {
       void fetchReset();
     } catch (error) {
       const message =
-        error instanceof Error ? error.message : "No se pudo actualizar la cuota.";
+        error instanceof Error
+          ? error.message
+          : "No se pudo actualizar la cuota.";
       toast.error(message);
     } finally {
       setStatusBusyId(null);
@@ -802,13 +855,17 @@ export default function PaymentPlansPage() {
       const json = (await res.json().catch(() => null)) as unknown;
 
       if (!res.ok) {
-        throw new Error(parseApiError(json) || "No se pudo cargar el historial.");
+        throw new Error(
+          parseApiError(json) || "No se pudo cargar el historial.",
+        );
       }
 
       setHistoryPayment(json as PaymentDetailResponse);
     } catch (error) {
       const message =
-        error instanceof Error ? error.message : "No se pudo cargar el historial.";
+        error instanceof Error
+          ? error.message
+          : "No se pudo cargar el historial.";
       toast.error(message);
       setHistoryOpen(false);
     } finally {
@@ -822,8 +879,8 @@ export default function PaymentPlansPage() {
         <header className={GLASS}>
           <h1 className="text-xl font-semibold">Planes de pago de clientes</h1>
           <p className="mt-1 text-sm opacity-75">
-            Gestion de cuotas, vencimientos y cobros manuales vinculados a reservas y
-            recibos.
+            Gestion de cuotas, vencimientos y cobros manuales vinculados a
+            reservas y recibos.
           </p>
           <div className="mt-4 flex flex-wrap gap-2">
             <span className={CHIP}>Pendientes: {summary.pending}</span>
@@ -841,6 +898,7 @@ export default function PaymentPlansPage() {
         </header>
 
         <div className={`${GLASS} space-y-3`}>
+          <OperationOriginSelect value={origin} onChange={setOrigin} />
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-6">
             <label className="flex flex-col gap-1 text-xs">
               Buscar
@@ -917,7 +975,11 @@ export default function PaymentPlansPage() {
               >
                 Limpiar
               </button>
-              <button type="button" className={BTN} onClick={() => void fetchReset()}>
+              <button
+                type="button"
+                className={BTN}
+                onClick={() => void fetchReset()}
+              >
                 Refrescar
               </button>
             </div>
@@ -955,7 +1017,7 @@ export default function PaymentPlansPage() {
             <div className="flex h-56 items-center justify-center">
               <Spinner />
             </div>
-          ) : rows.length === 0 ? (
+          ) : rows.length === 0 && groupRows.length === 0 ? (
             <div className="rounded-2xl border border-white/15 bg-white/10 p-8 text-center text-sm opacity-75">
               No hay cuotas para los filtros aplicados.
             </div>
@@ -968,7 +1030,9 @@ export default function PaymentPlansPage() {
                       <th className="p-3 text-left">Sel</th>
                       <th className="p-3 text-left">Cuota</th>
                       <th className="p-3 text-left">Pax</th>
-                      <th className="p-3 text-left">Reserva</th>
+                      <th className="p-3 text-left">
+                        {origin === "standard" ? "Reserva" : "Reserva / Grupal"}
+                      </th>
                       <th className="p-3 text-left">Servicio</th>
                       <th className="p-3 text-left">Vence</th>
                       <th className="p-3 text-left">Monto</th>
@@ -990,7 +1054,8 @@ export default function PaymentPlansPage() {
                           `Pax ${row.client_id}`
                         : `Pax ${row.client_id}`;
 
-                      const paxNumber = row.client?.agency_client_id ?? row.client_id;
+                      const paxNumber =
+                        row.client?.agency_client_id ?? row.client_id;
                       const bookingNumber =
                         row.booking?.agency_booking_id ?? row.booking_id;
 
@@ -1001,7 +1066,10 @@ export default function PaymentPlansPage() {
                       const rowBusy = statusBusyId === row.id_payment;
 
                       return (
-                        <tr key={row.id_payment} className="border-t border-white/10">
+                        <tr
+                          key={row.id_payment}
+                          className="border-t border-white/10"
+                        >
                           <td className="p-3 align-top">
                             <input
                               type="checkbox"
@@ -1044,10 +1112,14 @@ export default function PaymentPlansPage() {
                             {row.service ? (
                               <>
                                 <p>
-                                  {row.service.description || row.service.type || "Servicio"}
+                                  {row.service.description ||
+                                    row.service.type ||
+                                    "Servicio"}
                                 </p>
                                 <p className="text-xs opacity-70">
-                                  N {row.service.agency_service_id ?? row.service.id_service}
+                                  N{" "}
+                                  {row.service.agency_service_id ??
+                                    row.service.id_service}
                                 </p>
                               </>
                             ) : (
@@ -1055,10 +1127,15 @@ export default function PaymentPlansPage() {
                             )}
                           </td>
 
-                          <td className="p-3 align-top">{formatDate(row.due_date)}</td>
+                          <td className="p-3 align-top">
+                            {formatDate(row.due_date)}
+                          </td>
 
                           <td className="p-3 align-top">
-                            {formatMoney(toNumber(row.amount), normalizeCurrency(row.currency))}
+                            {formatMoney(
+                              toNumber(row.amount),
+                              normalizeCurrency(row.currency),
+                            )}
                           </td>
 
                           <td className="p-3 align-top">
@@ -1106,7 +1183,9 @@ export default function PaymentPlansPage() {
                                   type="button"
                                   className={BTN}
                                   disabled={rowBusy}
-                                  onClick={() => void mutateStatus(row, "CANCELADA")}
+                                  onClick={() =>
+                                    void mutateStatus(row, "CANCELADA")
+                                  }
                                 >
                                   {rowBusy ? "..." : "Cancelar"}
                                 </button>
@@ -1117,7 +1196,9 @@ export default function PaymentPlansPage() {
                                   type="button"
                                   className={BTN}
                                   disabled={rowBusy}
-                                  onClick={() => void mutateStatus(row, "PENDIENTE")}
+                                  onClick={() =>
+                                    void mutateStatus(row, "PENDIENTE")
+                                  }
                                 >
                                   {rowBusy ? "..." : "Reabrir"}
                                 </button>
@@ -1136,11 +1217,67 @@ export default function PaymentPlansPage() {
                       );
                     })}
                   </tbody>
+                  {groupRows.length ? (
+                    <tbody>
+                      {groupRows.map((row) => (
+                        <tr
+                          key={`group:${row.id}`}
+                          className="border-t border-white/10"
+                        >
+                          <td className="p-3" />
+                          <td className="p-3">
+                            <p className="font-medium">
+                              N {row.number ?? row.id}
+                            </p>
+                            <p className="text-xs opacity-70">Grupal</p>
+                          </td>
+                          <td className="p-3">
+                            {row.client
+                              ? `${row.client.first_name} ${row.client.last_name}`
+                              : "Pasajero"}
+                          </td>
+                          <td className="p-3">
+                            <p>{row.group?.name}</p>
+                            <Link
+                              href={`/groups/${row.groupId}`}
+                              className="text-xs underline"
+                            >
+                              Grupal N{" "}
+                              {row.group?.agency_travel_group_id ?? row.groupId}
+                            </Link>
+                          </td>
+                          <td className="p-3">
+                            {row.concept || "Cuota grupal"}
+                          </td>
+                          <td className="p-3">{formatDate(row.due_date)}</td>
+                          <td className="p-3">
+                            {formatMoney(row.amount, row.currency)}
+                          </td>
+                          <td className="p-3">
+                            <span
+                              className={`rounded-full border px-2 py-1 text-xs ${statusTone(getDisplayStatus(row))}`}
+                            >
+                              {paymentStatusLabel(row.derived_status)}
+                            </span>
+                          </td>
+                          <td className="p-3">—</td>
+                          <td className="p-3">
+                            <Link
+                              href={`/groups/${row.groupId}`}
+                              className={BTN}
+                            >
+                              Gestionar en grupal
+                            </Link>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  ) : null}
                 </table>
               </div>
 
               <div className="mt-3 flex justify-center">
-                {nextCursor ? (
+                {nextCursor || nextGroupCursor ? (
                   <button
                     type="button"
                     className={BTN}
@@ -1150,7 +1287,9 @@ export default function PaymentPlansPage() {
                     {loading ? "Cargando..." : "Cargar mas"}
                   </button>
                 ) : (
-                  <span className="text-xs opacity-70">No hay mas resultados.</span>
+                  <span className="text-xs opacity-70">
+                    No hay mas resultados.
+                  </span>
                 )}
               </div>
             </>
@@ -1185,8 +1324,9 @@ export default function PaymentPlansPage() {
             {settleServiceIds.length === 0 && (
               <>
                 {" "}
-                Estas cuotas no tienen servicio asociado, por lo que en el form deberas
-                seleccionar al menos un servicio de la reserva para poder emitir el recibo.
+                Estas cuotas no tienen servicio asociado, por lo que en el form
+                deberas seleccionar al menos un servicio de la reserva para
+                poder emitir el recibo.
               </>
             )}
           </div>
@@ -1234,7 +1374,9 @@ export default function PaymentPlansPage() {
                 <div>
                   <p className="text-xs opacity-70">Cuota</p>
                   <p className="font-medium">
-                    N {historyPayment.agency_client_payment_id ?? historyPayment.id_payment}
+                    N{" "}
+                    {historyPayment.agency_client_payment_id ??
+                      historyPayment.id_payment}
                   </p>
                 </div>
                 <div>
@@ -1254,7 +1396,9 @@ export default function PaymentPlansPage() {
                 </div>
                 <div>
                   <p className="text-xs opacity-70">Vence</p>
-                  <p className="font-medium">{formatDate(historyPayment.due_date)}</p>
+                  <p className="font-medium">
+                    {formatDate(historyPayment.due_date)}
+                  </p>
                 </div>
               </div>
 
@@ -1286,15 +1430,17 @@ export default function PaymentPlansPage() {
 
                         {(audit.from_status || audit.to_status) && (
                           <p className="mt-2 text-sm">
-                            Estado: {paymentStatusLabel(audit.from_status)} -&gt;{" "}
-                            {paymentStatusLabel(audit.to_status)}
+                            Estado: {paymentStatusLabel(audit.from_status)}{" "}
+                            -&gt; {paymentStatusLabel(audit.to_status)}
                           </p>
                         )}
 
                         <p className="mt-1 text-sm">Usuario: {changedByName}</p>
 
                         {audit.reason ? (
-                          <p className="mt-1 text-sm opacity-85">Motivo: {audit.reason}</p>
+                          <p className="mt-1 text-sm opacity-85">
+                            Motivo: {audit.reason}
+                          </p>
                         ) : null}
                       </li>
                     );
@@ -1303,7 +1449,9 @@ export default function PaymentPlansPage() {
               )}
             </div>
           ) : (
-            <p className="text-sm opacity-75">No se pudo cargar el historial.</p>
+            <p className="text-sm opacity-75">
+              No se pudo cargar el historial.
+            </p>
           )}
         </Modal>
 

@@ -251,6 +251,9 @@ export default async function handler(
         take: take + 1,
         ...(cursor ? { cursor: { id_entry: cursor }, skip: 1 } : {}),
         include: {
+          travelGroupOperatorPayment: {
+            select: { travel_group_id: true, agency_travel_group_operator_payment_id: true },
+          },
           account: {
             select: {
               id_credit_account: true,
@@ -420,14 +423,7 @@ export default async function handler(
 
       // Transacción: crear entry + actualizar balance con signo por doc_type
       const created = await prisma.$transaction(async (tx) => {
-        const fresh = await tx.creditAccount.findUnique({
-          where: { id_credit_account: account.id_credit_account },
-          select: { balance: true },
-        });
-        if (!fresh) throw new Error("Cuenta inexistente (TX).");
-
-        const delta = decimalDelta(amountAbs, doc_type); // +/- según doc_type
-        const next = fresh.balance.add(delta);
+        const delta = decimalDelta(amountAbs, doc_type);
 
         const agencyEntryId = await getNextAgencyCounter(
           tx,
@@ -455,7 +451,7 @@ export default async function handler(
 
         await tx.creditAccount.update({
           where: { id_credit_account: account.id_credit_account },
-          data: { balance: next },
+          data: { balance: { increment: delta } },
         });
 
         return entry;

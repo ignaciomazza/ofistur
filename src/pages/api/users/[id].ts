@@ -3,111 +3,14 @@
 import { NextApiRequest, NextApiResponse } from "next";
 import prisma from "@/lib/prisma";
 import bcrypt from "bcrypt";
-import { jwtVerify, JWTPayload } from "jose";
+import { resolveAuth } from "@/lib/auth";
+import { normalizeRole } from "@/utils/permissions";
+import {
+  ASSIGNABLE_USER_ROLES,
+  canAssignUserRole,
+  canManageUserAccount,
+} from "@/lib/userRolePolicy";
 import { buildUserDataMigrationPreview } from "@/services/users/userDataMigration";
-
-/* ================== Auth Helpers ================== */
-
-type TokenPayload = JWTPayload & {
-  id_user?: number;
-  userId?: number;
-  uid?: number;
-  id_agency?: number;
-  agencyId?: number;
-  aid?: number;
-  role?: string;
-  email?: string;
-};
-
-type DecodedAuth = {
-  id_user: number;
-  id_agency: number;
-  role: string; // normalizado en minúscula
-  email?: string;
-};
-
-const JWT_SECRET = process.env.JWT_SECRET;
-if (!JWT_SECRET) throw new Error("JWT_SECRET no configurado");
-
-function getTokenFromRequest(req: NextApiRequest): string | null {
-  if (req.cookies?.token) return req.cookies.token; // cookie principal
-  const auth = req.headers.authorization || "";
-  if (auth.startsWith("Bearer ")) return auth.slice(7);
-  // otros nombres posibles de cookie (defensivo)
-  const c = req.cookies || {};
-  for (const k of [
-    "session",
-    "auth_token",
-    "access_token",
-    "next-auth.session-token",
-  ]) {
-    const v = c[k];
-    if (typeof v === "string" && v) return v;
-  }
-  return null;
-}
-
-function normalizeRole(r?: string) {
-  return (r ?? "")
-    .normalize("NFD")
-    .replace(/\p{Diacritic}/gu, "")
-    .toLowerCase()
-    .replace(/^leader$/, "lider");
-}
-
-async function getUserFromAuth(
-  req: NextApiRequest,
-): Promise<DecodedAuth | null> {
-  try {
-    const token = getTokenFromRequest(req);
-    if (!token) return null;
-
-    const { payload } = await jwtVerify(
-      token,
-      new TextEncoder().encode(JWT_SECRET),
-    );
-    const p = payload as TokenPayload;
-
-    const id_user = Number(p.id_user ?? p.userId ?? p.uid) || undefined;
-    const id_agency = Number(p.id_agency ?? p.agencyId ?? p.aid) || undefined;
-    const role = normalizeRole(p.role);
-    const email = p.email;
-
-    // Completar faltantes desde BD
-    if (!id_user && email) {
-      const u = await prisma.user.findUnique({
-        where: { email },
-        select: { id_user: true, id_agency: true, role: true },
-      });
-      if (!u) return null;
-      return {
-        id_user: u.id_user,
-        id_agency: u.id_agency,
-        role: normalizeRole(u.role),
-        email,
-      };
-    }
-
-    if (id_user && !id_agency) {
-      const u = await prisma.user.findUnique({
-        where: { id_user },
-        select: { id_agency: true, role: true, email: true },
-      });
-      if (!u) return null;
-      return {
-        id_user,
-        id_agency: u.id_agency,
-        role: role || normalizeRole(u.role),
-        email: email ?? u.email ?? undefined,
-      };
-    }
-
-    if (!id_user || !id_agency) return null;
-    return { id_user, id_agency, role: role || "", email: email ?? undefined };
-  } catch {
-    return null;
-  }
-}
 
 /* ================== Utils ================== */
 
@@ -146,7 +49,7 @@ export default async function handler(
   }
 
   // auth
-  const auth = await getUserFromAuth(req);
+  const auth = await resolveAuth(req);
   if (!auth?.id_user || !auth.id_agency) {
     return res.status(401).json({ error: "No autenticado o token inválido" });
   }
@@ -171,6 +74,11 @@ export default async function handler(
   const isManager = role === "gerente" || role === "desarrollador";
   const isSellerOrLeader = role === "vendedor" || role === "lider";
   const isSelf = auth.id_user === targetUserId;
+  if (!canManageUserAccount(role, target.role)) {
+    return res
+      .status(403)
+      .json({ error: "No tenés permisos para gestionar esta cuenta." });
+  }
 
   /* ========== DELETE: solo gerente/desarrollador ========== */
   if (req.method === "DELETE") {
@@ -224,11 +132,9 @@ export default async function handler(
           .status(401)
           .json({ error: "La contraseña actual es incorrecta" });
       if (typeof newPassword === "string" && oldPassword === newPassword) {
-        return res
-          .status(400)
-          .json({
-            error: "La nueva contraseña no puede ser igual a la actual",
-          });
+        return res.status(400).json({
+          error: "La nueva contraseña no puede ser igual a la actual",
+        });
       }
     } else if (!isManager) {
       return res.status(403).json({ error: "No autorizado" });
@@ -281,12 +187,10 @@ export default async function handler(
 
     // Evitar que PUT sea usado para password (canalizamos por PATCH)
     if (typeof password === "string" && password.length > 0) {
-      return res
-        .status(400)
-        .json({
-          error:
-            "Para cambiar la contraseña usa PATCH con action: 'changePassword'.",
-        });
+      return res.status(400).json({
+        error:
+          "Para cambiar la contraseña usa PATCH con action: 'changePassword'.",
+      });
     }
 
     // Validaciones mínimas comunes
@@ -311,6 +215,20 @@ export default async function handler(
       }
     } else if (!isManager) {
       return res.status(403).json({ error: "No autorizado" });
+    }
+
+    if (newRole) {
+      if (
+        typeof newRole !== "string" ||
+        !ASSIGNABLE_USER_ROLES.has(normalizeRole(newRole))
+      ) {
+        return res.status(400).json({ error: "Rol inválido" });
+      }
+      if (isManager && !canAssignUserRole(role, newRole)) {
+        return res
+          .status(403)
+          .json({ error: "No tenés permisos para asignar ese rol." });
+      }
     }
 
     try {

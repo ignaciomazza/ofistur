@@ -7,12 +7,14 @@ interface InvoiceListProps {
   invoices: Invoice[];
   loading?: boolean; // carga del pipeline/endpoint
   ready?: boolean; // el contenedor ya terminó las requests iniciales
+  emptyMessage?: string;
 }
 
 export default function InvoiceList({
   invoices,
   loading = false,
   ready = true, // ✅ default: listo para renderizar
+  emptyMessage = "No hay facturas para esta reserva.",
 }: InvoiceListProps) {
   // Aún no listo: no renderizar nada (espera al container si ALGUIEN lo usa así)
   if (!ready) return null;
@@ -28,7 +30,7 @@ export default function InvoiceList({
   if (!invoices || invoices.length === 0) {
     return (
       <div className="rounded-2xl border border-white/10 bg-white/10 p-4 text-center text-sm opacity-80">
-        No hay facturas para esta reserva.
+        {emptyMessage}
       </div>
     );
   }

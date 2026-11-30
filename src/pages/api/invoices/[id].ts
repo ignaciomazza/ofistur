@@ -5,7 +5,7 @@ import { z } from "zod";
 import type { Prisma } from "@prisma/client";
 import prisma from "@/lib/prisma";
 import { decodePublicId, encodePublicId } from "@/lib/publicIds";
-import { jwtVerify, type JWTPayload } from "jose";
+import { resolveAuth } from "@/lib/auth";
 import {
   canAccessBookingByRole,
   getBookingComponentGrants,
@@ -13,19 +13,6 @@ import {
 import { canAccessBookingComponent } from "@/utils/permissions";
 
 /* ================= JWT SECRET (igual que invoices/index) ================= */
-const JWT_SECRET = process.env.JWT_SECRET;
-if (!JWT_SECRET) throw new Error("JWT_SECRET no configurado");
-
-type TokenPayload = JWTPayload & {
-  id_user?: number;
-  userId?: number;
-  uid?: number;
-  role?: string;
-  id_agency?: number;
-  agencyId?: number;
-  aid?: number;
-  email?: string;
-};
 
 type DecodedUser = {
   id_user?: number;
@@ -38,73 +25,10 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-function getTokenFromRequest(req: NextApiRequest): string | null {
-  if (req.cookies?.token) return req.cookies.token;
-  const auth = req.headers.authorization || "";
-  if (auth.startsWith("Bearer ")) return auth.slice(7);
-  const c = req.cookies || {};
-  for (const k of [
-    "session",
-    "auth_token",
-    "access_token",
-    "next-auth.session-token",
-  ]) {
-    const v = c[k];
-    if (typeof v === "string" && v) return v;
-  }
-  return null;
-}
-
 async function getUserFromAuth(
   req: NextApiRequest,
 ): Promise<DecodedUser | null> {
-  try {
-    const token = getTokenFromRequest(req);
-    if (!token) return null;
-
-    const { payload } = await jwtVerify(
-      token,
-      new TextEncoder().encode(JWT_SECRET),
-    );
-    const p = payload as TokenPayload;
-
-    const id_user = Number(p.id_user ?? p.userId ?? p.uid) || undefined;
-    const id_agency = Number(p.id_agency ?? p.agencyId ?? p.aid) || undefined;
-    const role = p.role;
-    const email = p.email;
-
-    if (!id_user && email) {
-      const u = await prisma.user.findUnique({
-        where: { email },
-        select: { id_user: true, id_agency: true, role: true, email: true },
-      });
-      if (u)
-        return {
-          id_user: u.id_user,
-          id_agency: u.id_agency,
-          role: u.role,
-          email: u.email,
-        };
-    }
-
-    if (id_user && !id_agency) {
-      const u = await prisma.user.findUnique({
-        where: { id_user },
-        select: { id_agency: true, role: true, email: true },
-      });
-      if (u)
-        return {
-          id_user,
-          id_agency: u.id_agency,
-          role: role ?? u.role,
-          email: email ?? u.email ?? undefined,
-        };
-    }
-
-    return { id_user, id_agency, role, email };
-  } catch {
-    return null;
-  }
+  return resolveAuth(req);
 }
 
 const patchSchema = z.object({
@@ -124,9 +48,7 @@ export default async function handler(
   const rawIdStr = String(rawId);
   const parsedId = Number(rawIdStr);
   const decoded =
-    Number.isFinite(parsedId) && parsedId > 0
-      ? null
-      : decodePublicId(rawIdStr);
+    Number.isFinite(parsedId) && parsedId > 0 ? null : decodePublicId(rawIdStr);
   if (decoded && decoded.t !== "invoice") {
     return res.status(400).json({ success: false, message: "ID inválido" });
   }
@@ -136,9 +58,7 @@ export default async function handler(
 
   const auth = await getUserFromAuth(req);
   if (!auth?.id_user || !auth.id_agency) {
-    return res
-      .status(401)
-      .json({ success: false, message: "No autenticado" });
+    return res.status(401).json({ success: false, message: "No autenticado" });
   }
   const bookingGrants = await getBookingComponentGrants(
     auth.id_agency,
@@ -251,7 +171,7 @@ export default async function handler(
         .json({ success: false, message: "Factura no encontrada" });
     }
 
-    if (invoice.booking?.id_agency !== auth.id_agency) {
+    if (invoice.id_agency !== auth.id_agency) {
       return res.status(403).json({
         success: false,
         message: "Factura no pertenece a tu agencia.",

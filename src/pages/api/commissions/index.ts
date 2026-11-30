@@ -5,6 +5,8 @@ import { getNextAgencyCounter } from "@/lib/agencyCounters";
 import { Prisma } from "@prisma/client"; // 👈 importa Prisma para usar Decimal
 import { jwtVerify, type JWTPayload } from "jose";
 import { parseDateInputInBuenosAires } from "@/lib/buenosAiresDate";
+import { commissionRuleOrder } from "@/lib/earnings/commissionRules";
+import { isCommissionBasis } from "@/types/commission";
 
 type TokenPayload = JWTPayload & {
   id_user?: number;
@@ -83,7 +85,7 @@ export default async function handler(
       const sets = await prisma.commissionRuleSet.findMany({
         where: { id_agency: auth.id_agency, owner_user_id: userId },
         include: { shares: true },
-        orderBy: { valid_from: "desc" },
+        orderBy: commissionRuleOrder,
       });
       return res.status(200).json(sets);
     }
@@ -110,7 +112,8 @@ export default async function handler(
           })),
         },
         include: { shares: true },
-        orderBy: [{ owner_user_id: "asc" }, { valid_from: "desc" }],
+        distinct: ["owner_user_id"],
+        orderBy: [{ owner_user_id: "asc" }, ...commissionRuleOrder],
       });
 
       return res.status(200).json(effectiveSets);
@@ -120,7 +123,7 @@ export default async function handler(
     const sets = await prisma.commissionRuleSet.findMany({
       where: { id_agency: auth.id_agency },
       include: { shares: true },
-      orderBy: [{ owner_user_id: "asc" }, { valid_from: "desc" }],
+      orderBy: [{ owner_user_id: "asc" }, ...commissionRuleOrder],
     });
     return res.status(200).json(sets);
   }
@@ -129,12 +132,16 @@ export default async function handler(
   if (req.method === "POST") {
     if (!isManager) return res.status(403).json({ error: "No autorizado" });
 
-    const { owner_user_id, own_pct, valid_from, shares } = (req.body ?? {}) as {
+    const { owner_user_id, own_pct, valid_from, shares, basis = "PROFIT" } = (req.body ?? {}) as {
       owner_user_id?: number;
       own_pct?: number | string;
       valid_from?: string; // opcional
       shares?: Array<{ beneficiary_user_id: number; percent: number | string }>;
+      basis?: unknown;
     };
+    if (!isCommissionBasis(basis)) {
+      return res.status(400).json({ error: "Base de comisión inválida" });
+    }
 
     try {
       if (!owner_user_id || !Number.isFinite(owner_user_id)) {
@@ -207,6 +214,7 @@ export default async function handler(
             agency_commission_rule_set_id: agencyRuleSetId,
             owner_user_id,
             own_pct: new Prisma.Decimal(own), // 👈 usar Prisma.Decimal
+            basis,
             valid_from: parsedValidFrom,
             shares: {
               create: normalizedShares.map((s) => ({

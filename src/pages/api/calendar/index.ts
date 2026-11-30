@@ -1,29 +1,24 @@
 // src/pages/api/calendar/index.ts
 import type { NextApiRequest, NextApiResponse } from "next";
 import prisma, { Prisma } from "@/lib/prisma";
-import { jwtVerify, type JWTPayload } from "jose";
+import { resolveAuth } from "@/lib/auth";
+import { parseOperationOrigin } from "@/lib/operationOrigin";
+import { getGroupCalendarEvents } from "@/services/groups/calendarEvents";
+import { getGroupFinancePermissions } from "@/lib/groups/financePermissions.server";
 import { encodePublicId } from "@/lib/publicIds";
 import { ensurePlanFeatureAccess } from "@/lib/planAccess.server";
 import { getBookingLeaderScope } from "@/lib/bookingVisibility";
 import { resolveCalendarDataScope } from "@/utils/permissions";
+import { calendarTravelOverlaps } from "@/lib/calendarTravelDates";
 import {
   endOfDayUtcFromDateKeyInBuenosAires,
+  isDateKey,
   startOfDayUtcFromDateKeyInBuenosAires,
   todayDateKeyInBuenosAires,
   toDateKeyInBuenosAiresLegacySafe,
 } from "@/lib/buenosAiresDate";
 
 /** ====== Auth local al endpoint (sin helpers externos) ====== */
-type TokenPayload = JWTPayload & {
-  id_user?: number;
-  userId?: number;
-  uid?: number;
-  role?: string;
-  id_agency?: number;
-  agencyId?: number;
-  aid?: number;
-  email?: string;
-};
 
 type CalendarContext = "operations" | "finance";
 type OperationsKind = "trips" | "notes" | "birthdays";
@@ -32,77 +27,11 @@ type FinanceStatus = "PENDIENTE" | "VENCIDA" | "PAGADA" | "CANCELADA";
 type PersistedFinanceStatus = "PENDIENTE" | "PAGADA" | "CANCELADA";
 type CalendarScopeMode = "all" | "team" | "own";
 
-const JWT_SECRET = process.env.JWT_SECRET;
-if (!JWT_SECRET) throw new Error("JWT_SECRET no configurado");
 
-function getTokenFromRequest(req: NextApiRequest): string | null {
-  // 1) Cookie "token" (lo más estable en prod)
-  if (req.cookies?.token) return req.cookies.token;
 
-  // 2) Authorization: Bearer <token>
-  const auth = req.headers.authorization || "";
-  if (auth.startsWith("Bearer ")) return auth.slice(7);
-
-  // 3) Otros nombres de cookie comunes (compat)
-  const c = req.cookies || {};
-  for (const k of [
-    "session",
-    "auth_token",
-    "access_token",
-    "next-auth.session-token",
-  ]) {
-    if (c[k]) return c[k]!;
-  }
-  return null;
-}
 
 async function getUserFromAuth(req: NextApiRequest) {
-  try {
-    const token = getTokenFromRequest(req);
-    if (!token) return null;
-
-    const { payload } = await jwtVerify(
-      token,
-      new TextEncoder().encode(JWT_SECRET),
-    );
-    const p = payload as TokenPayload;
-
-    // intentar obtener id_user / id_agency directamente del token
-    let id_user = Number(p.id_user ?? p.userId ?? p.uid) || undefined;
-    let id_agency = Number(p.id_agency ?? p.agencyId ?? p.aid) || undefined;
-    let role = (p.role || "").toString();
-    const email = p.email;
-
-    // Completar agency si falta (por id_user)
-    if (id_user && !id_agency) {
-      const u = await prisma.user.findUnique({
-        where: { id_user },
-        select: { id_agency: true, role: true, email: true },
-      });
-      if (u) {
-        id_agency = u.id_agency;
-        if (!role) role = u.role;
-      }
-    }
-
-    // Completar id_user por email si faltara (poco común, pero útil)
-    if (!id_user && email) {
-      const u = await prisma.user.findUnique({
-        where: { email },
-        select: { id_user: true, id_agency: true, role: true },
-      });
-      if (u) {
-        id_user = u.id_user;
-        if (!id_agency) id_agency = u.id_agency;
-        if (!role) role = u.role;
-      }
-    }
-
-    if (!id_user || !id_agency) return null;
-    return { id_user, id_agency, role };
-  } catch {
-    return null;
-  }
+  return resolveAuth(req);
 }
 /** ============================================================ */
 
@@ -255,6 +184,8 @@ export default async function handler(
     }
 
     const { id_agency } = auth;
+    const origin=parseOperationOrigin(req.query.origin);
+    if(!origin) return res.status(400).json({error:"Origen inválido"});
     const scopeMode: CalendarScopeMode = resolveCalendarDataScope(auth.role);
 
     // --------- parámetros ---------
@@ -334,18 +265,34 @@ export default async function handler(
       bookingOperationFilter.clientStatus = clientStatus;
     }
 
-    // rango por fecha de partida — extremos independientes
     const gte = toDateAtStart(typeof from === "string" ? from : undefined);
     const lte = toDateAtEnd(typeof to === "string" ? to : undefined);
-    const bookingDateFilter =
-      gte || lte
+    const travelRange = {
+      from: typeof from === "string" && isDateKey(from) ? from : null,
+      to: typeof to === "string" && isDateKey(to) ? to : null,
+    };
+    // Admitimos fechas históricas a medianoche UTC y fechas guardadas como
+    // instantes de Buenos Aires. La comparación posterior aplica el día exacto.
+    const earliestTravel = travelRange.from
+      ? new Date(`${travelRange.from}T00:00:00.000Z`)
+      : undefined;
+    const latestTravel = travelRange.to
+      ? endOfDayUtcFromDateKeyInBuenosAires(travelRange.to)
+      : undefined;
+    const travelDateFilter = {
+      ...(earliestTravel
         ? {
-            departure_date: {
-              ...(gte ? { gte } : {}),
-              ...(lte ? { lte } : {}),
-            },
+            OR: [
+              { departure_date: { gte: earliestTravel } },
+              { return_date: { gte: earliestTravel } },
+            ],
           }
-        : {};
+        : {}),
+      ...(latestTravel ? { departure_date: { lte: latestTravel } } : {}),
+    };
+    const matchesTravelRange = (row: { departure_date: Date; return_date: Date }) =>
+      (!travelRange.from && !travelRange.to) ||
+      calendarTravelOverlaps(row.departure_date, row.return_date, travelRange);
 
     // --------- datos ---------
     const bookingEvents =
@@ -354,13 +301,13 @@ export default async function handler(
       calendarMode === "bookings"
         ? (
             await prisma.booking.findMany({
-              where: { ...bookingOperationFilter, ...bookingDateFilter },
+              where: { ...bookingOperationFilter, ...travelDateFilter },
               include: {
                 titular: true,
                 _count: { select: { services: true } },
               },
             })
-          ).map((b) => {
+          ).filter(matchesTravelRange).map((b) => {
             const publicId =
               b.agency_booking_id != null
                 ? encodePublicId({
@@ -395,14 +342,7 @@ export default async function handler(
             await prisma.service.findMany({
               where: {
                 id_agency,
-                ...(gte || lte
-                  ? {
-                      departure_date: {
-                        ...(gte ? { gte } : {}),
-                        ...(lte ? { lte } : {}),
-                      },
-                    }
-                  : {}),
+                ...travelDateFilter,
                 booking: bookingOperationFilter,
               },
               include: {
@@ -418,7 +358,7 @@ export default async function handler(
                 },
               },
             })
-          ).map((s) => {
+          ).filter(matchesTravelRange).map((s) => {
             const publicId =
               s.booking.agency_booking_id != null
                 ? encodePublicId({
@@ -630,7 +570,9 @@ export default async function handler(
               .filter((event): event is NonNullable<typeof event> => !!event)
           : [];
 
-      return res.status(200).json([...clientPaymentEvents, ...operatorDueEvents]);
+      const groupEvents=origin === "standard" ? [] : await getGroupCalendarEvents({agencyId:id_agency,userIds:typeof baseBookingFilter.id_user === "number" ? [baseBookingFilter.id_user] : (baseBookingFilter.id_user as {in?:number[]}|undefined)?.in,
+        mode:calendarMode,context:"finance",trips:false,from:"",to:"",dueFrom:typeof dueFrom === "string" ? dueFrom : "",dueTo:typeof dueTo === "string" ? dueTo : "",kinds:selectedKinds,statuses:selectedStatuses,permissions:await getGroupFinancePermissions(auth)});
+      return res.status(200).json([...(origin === "groups" ? [] : [...clientPaymentEvents, ...operatorDueEvents]),...groupEvents]);
     }
 
     const bookingUserFilter = baseBookingFilter.id_user;
@@ -785,9 +727,11 @@ export default async function handler(
           })
         : [];
 
+    const groupEvents=origin === "standard" ? [] : await getGroupCalendarEvents({agencyId:id_agency,userIds:typeof baseBookingFilter.id_user === "number" ? [baseBookingFilter.id_user] : (baseBookingFilter.id_user as {in?:number[]}|undefined)?.in,
+      mode:calendarMode,context:"operations",trips:selectedOperationsKinds.has("trips"),from:travelRange.from ?? "",to:travelRange.to ?? "",dueFrom:"",dueTo:"",kinds:new Set(),statuses:new Set(),permissions:await getGroupFinancePermissions(auth)});
     return res
       .status(200)
-      .json([...bookingEvents, ...serviceEvents, ...noteEvents, ...birthdayEvents]);
+      .json([...(origin === "groups" ? [] : [...bookingEvents,...serviceEvents]),...groupEvents, ...noteEvents, ...birthdayEvents]);
   } catch (err) {
     const msg = err instanceof Error ? err.message : "Error interno";
     return res.status(500).json({ error: msg });

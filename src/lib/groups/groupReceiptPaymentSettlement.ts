@@ -76,94 +76,117 @@ export function pickFullySettledGroupClientPaymentIds(
   return settledIds;
 }
 
+type ReceiptSettlement = Parameters<
+  typeof buildGroupReceiptSettlementBuckets
+>[0] & {
+  idAgency: number;
+  groupId: number;
+  passengerId: number;
+  clientIds: number[];
+};
+
+export async function planGroupReceiptClientPayments(
+  tx: Prisma.TransactionClient,
+  args: ReceiptSettlement,
+  expectedPendingIds?: number[],
+): Promise<number[]> {
+  const clientIds = uniquePositiveInts(args.clientIds);
+  if (!clientIds.length) return [];
+
+  const buckets = buildGroupReceiptSettlementBuckets(args);
+  if (!buckets.length && expectedPendingIds === undefined) return [];
+  const rows = await tx.travelGroupClientPayment.findMany({
+    where: {
+      id_agency: args.idAgency,
+      travel_group_id: args.groupId,
+      travel_group_passenger_id: args.passengerId,
+      client_id: { in: clientIds },
+      status: "PENDIENTE",
+      ...(expectedPendingIds === undefined
+        ? {
+            currency: { in: buckets.map((bucket) => bucket.currency) },
+          }
+        : {}),
+    },
+    select: {
+      id_travel_group_client_payment: true,
+      amount: true,
+      currency: true,
+      due_date: true,
+      receipt_id: true,
+      concept: true,
+      status_reason: true,
+      metadata: true,
+    },
+  });
+  const installments = rows.filter(isGroupPaymentInstallment);
+  if (expectedPendingIds !== undefined) {
+    const expected = new Set(expectedPendingIds);
+    if (
+      expected.size !== installments.length ||
+      installments.some(
+        (row) => !expected.has(row.id_travel_group_client_payment),
+      )
+    ) {
+      throw new GroupFinanceRequestError({
+        status: 409,
+        code: "GROUP_FINANCE_PAYMENT_SELECTION_CHANGED",
+        message: "Cambió el estado de las cuotas desde la última consulta.",
+        solution: "Actualizá las cuotas antes de iniciar otro cobro.",
+      });
+    }
+  }
+  return buckets.flatMap((bucket) =>
+    pickFullySettledGroupClientPaymentIds(
+      installments.filter(
+        (row) => row.receipt_id == null && row.currency === bucket.currency,
+      ),
+      bucket.amount,
+    ),
+  );
+}
+
 export async function settleGroupReceiptClientPayments(
   tx: Prisma.TransactionClient,
-  args: {
-    idAgency: number;
-    groupId: number;
-    passengerId: number;
-    clientIds: number[];
+  args: ReceiptSettlement & {
     receiptId: number;
     issueDate: Date;
     paidByUserId: number;
-    amount: unknown;
-    amountCurrency: string;
-    paymentFeeAmount?: unknown;
-    baseAmount?: unknown;
-    baseCurrency?: string | null;
-    payments?: GroupReceiptStoredPaymentLine[];
+    plannedPaymentIds?: number[];
   },
 ): Promise<number[]> {
-  const clientIds = uniquePositiveInts(args.clientIds);
-  if (clientIds.length === 0) return [];
+  const ids =
+    args.plannedPaymentIds ?? (await planGroupReceiptClientPayments(tx, args));
+  if (!ids.length) return ids;
 
-  const settledIds: number[] = [];
-  const buckets = buildGroupReceiptSettlementBuckets({
-    amount: args.amount,
-    amountCurrency: args.amountCurrency,
-    paymentFeeAmount: args.paymentFeeAmount,
-    baseAmount: args.baseAmount,
-    baseCurrency: args.baseCurrency,
-    payments: args.payments,
+  const updated = await tx.travelGroupClientPayment.updateMany({
+    where: {
+      id_agency: args.idAgency,
+      travel_group_id: args.groupId,
+      travel_group_passenger_id: args.passengerId,
+      client_id: { in: args.clientIds },
+      id_travel_group_client_payment: { in: ids },
+      status: "PENDIENTE",
+      receipt_id: null,
+    },
+    data: {
+      status: "PAGADA",
+      paid_at: args.issueDate,
+      paid_by: args.paidByUserId,
+      receipt_id: args.receiptId,
+      status_reason: "Recibo de grupal",
+      updated_at: new Date(),
+    },
   });
-
-  for (const bucket of buckets) {
-    const pendingPayments = await tx.travelGroupClientPayment.findMany({
-      where: {
-        id_agency: args.idAgency,
-        travel_group_id: args.groupId,
-        travel_group_passenger_id: args.passengerId,
-        client_id: { in: clientIds },
-        status: "PENDIENTE",
-        receipt_id: null,
-        currency: bucket.currency,
-      },
-      select: {
-        id_travel_group_client_payment: true,
-        amount: true,
-        due_date: true,
-        concept: true,
-        status_reason: true,
-        metadata: true,
-      },
-      orderBy: [{ due_date: "asc" }, { id_travel_group_client_payment: "asc" }],
+  if (updated.count !== ids.length) {
+    throw new GroupFinanceRequestError({
+      status: 409,
+      code: "GROUP_FINANCE_PAYMENT_ALREADY_SETTLED",
+      message: "Alguna cuota fue cobrada por otra operación.",
+      solution: "Refrescá la grupal y revisá los recibos antes de reintentar.",
     });
-    const ids = pickFullySettledGroupClientPaymentIds(
-      pendingPayments.filter(isGroupPaymentInstallment),
-      bucket.amount,
-    );
-    if (ids.length === 0) continue;
-
-    const updated = await tx.travelGroupClientPayment.updateMany({
-      where: {
-        id_agency: args.idAgency,
-        travel_group_id: args.groupId,
-        id_travel_group_client_payment: { in: ids },
-        status: "PENDIENTE",
-        receipt_id: null,
-      },
-      data: {
-        status: "PAGADA",
-        paid_at: args.issueDate,
-        paid_by: args.paidByUserId,
-        receipt_id: args.receiptId,
-        status_reason: "Recibo de grupal",
-        updated_at: new Date(),
-      },
-    });
-    if (updated.count !== ids.length) {
-      throw new GroupFinanceRequestError({
-        status: 409,
-        code: "GROUP_FINANCE_PAYMENT_ALREADY_SETTLED",
-        message: "Alguna cuota fue cobrada por otra operación.",
-        solution:
-          "Refrescá la grupal y revisá los recibos antes de reintentar.",
-      });
-    }
-    settledIds.push(...ids);
   }
-
-  return settledIds;
+  return ids;
 }
 
 export async function releaseGroupReceiptClientPayments(

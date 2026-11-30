@@ -1,19 +1,43 @@
 // src/app/calendar/page.tsx
 "use client";
 import React, { useState, useEffect, useRef, useMemo } from "react";
+import OperationOriginSelect from "@/components/finance/OperationOriginSelect";
+import type { OperationOrigin } from "@/lib/operationOrigin";
 import FullCalendar from "@fullcalendar/react";
-import { EventInput, EventApi, EventContentArg } from "@fullcalendar/core";
+import type {
+  DayCellContentArg,
+  EventApi,
+  EventContentArg,
+} from "@fullcalendar/core";
 import dayGridPlugin from "@fullcalendar/daygrid";
-import interactionPlugin, { DateClickArg } from "@fullcalendar/interaction";
+import interactionPlugin from "@fullcalendar/interaction";
 import esLocale from "@fullcalendar/core/locales/es";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/context/AuthContext";
 import Spinner from "@/components/Spinner";
 import ProtectedRoute from "@/components/ProtectedRoute";
 import { authFetch } from "@/utils/authFetch";
-import { formatDateInBuenosAires } from "@/lib/buenosAiresDate";
 import {
+  addDaysToDateKey,
+  formatDateInBuenosAires,
+  formatDateOnlyInBuenosAires,
+} from "@/lib/buenosAiresDate";
+import DayDetailPanel from "./DayDetailPanel";
+import {
+  formatEventAmount,
+  getEventKind,
+  getEventLink,
+  getEventsForDay,
+  normalizeCalendarEvent,
+  type CalendarEvent,
+} from "./dayEvents";
+import {
+  canAccessBookingComponent,
+  canAccessFinanceSection,
   canManageResourceSection,
+  normalizeBookingComponentRules,
+  normalizeFinanceSectionRules,
+  type FinanceSectionKey,
   normalizeRole,
   resolveCalendarDataScope,
   normalizeResourceSectionRules,
@@ -42,42 +66,6 @@ interface User {
   id_agency: number;
 }
 
-interface CalendarEvent extends EventInput {
-  extendedProps?: {
-    kind?:
-      | "booking"
-      | "service"
-      | "note"
-      | "birthday"
-      | "client_payment"
-      | "operator_due";
-    content?: string;
-    creator?: string;
-    bookingPublicId?: number | string;
-    bookingId?: number;
-    details?: string;
-    paxCount?: number;
-    clientStatus?: string;
-    status?: string;
-    servicesCount?: number;
-    returnDate?: string | Date;
-    serviceType?: string;
-    destination?: string;
-    reference?: string;
-    description?: string;
-    note?: string;
-    amount?: number;
-    currency?: string;
-    paymentId?: number;
-    paymentPublicId?: number;
-    operatorDueId?: number;
-    operatorDuePublicId?: number;
-    clientId?: number;
-    birthDate?: string | Date;
-    turningAge?: number;
-  };
-}
-
 interface NoteModalData {
   open: boolean;
   mode: NoteMode;
@@ -88,10 +76,16 @@ interface NoteModalData {
   creator: string;
 }
 
+const EMPTY_EVENTS: CalendarEvent[] = [];
+
 export default function CalendarPage() {
   const { token, role } = useAuth();
   const router = useRouter();
   const calendarRef = useRef<FullCalendar>(null);
+  const calendarGridRef = useRef<HTMLDivElement>(null);
+  const previousPeriodRef = useRef<HTMLButtonElement>(null);
+  const noteDialogRef = useRef<HTMLDialogElement>(null);
+  const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const [calendarTitle, setCalendarTitle] = useState("");
   const [calendarYear, setCalendarYear] = useState("");
 
@@ -108,12 +102,13 @@ export default function CalendarPage() {
     from: "",
     to: "",
   });
-  const [notesDateRange, setNotesDateRange] = useState<{ from: string; to: string }>(
-    {
-      from: "",
-      to: "",
-    },
-  );
+  const [notesDateRange, setNotesDateRange] = useState<{
+    from: string;
+    to: string;
+  }>({
+    from: "",
+    to: "",
+  });
   const [birthdayDateRange, setBirthdayDateRange] = useState<{
     from: string;
     to: string;
@@ -121,14 +116,16 @@ export default function CalendarPage() {
     from: "",
     to: "",
   });
-  const [dueDateRange, setDueDateRange] = useState<{ from: string; to: string }>(
-    {
-      from: "",
-      to: "",
-    },
-  );
+  const [dueDateRange, setDueDateRange] = useState<{
+    from: string;
+    to: string;
+  }>({
+    from: "",
+    to: "",
+  });
   const [calendarContext, setCalendarContext] =
     useState<CalendarContext>("trips");
+  const [origin, setOrigin] = useState<OperationOrigin>("standard");
   const [operationsMode, setOperationsMode] =
     useState<OperationsMode>("bookings");
   const [selectedFinanceStatuses, setSelectedFinanceStatuses] = useState<
@@ -138,8 +135,17 @@ export default function CalendarPage() {
   const [currentView, setCurrentView] = useState<ViewOption>("dayGridMonth");
   const [detailMode, setDetailMode] = useState<DetailMode>("name");
 
-  const [events, setEvents] = useState<CalendarEvent[]>([]);
-  const [loadingEvents, setLoadingEvents] = useState(true);
+  const [eventsResult, setEventsResult] = useState<{
+    query: string;
+    events: CalendarEvent[];
+    failed?: boolean;
+  } | null>(null);
+  const [profileFailed, setProfileFailed] = useState(false);
+  const [eventsRevision, setEventsRevision] = useState(0);
+  const [financeSections, setFinanceSections] = useState<FinanceSectionKey[]>(
+    [],
+  );
+  const [operatorPaymentsGranted, setOperatorPaymentsGranted] = useState(false);
   const [loadingNote, setLoadingNote] = useState(false);
   const [resourceRule, setResourceRule] =
     useState<ResourceSectionAccessRule | null>(null);
@@ -204,7 +210,9 @@ export default function CalendarPage() {
   );
 
   const calendarContextLabel = useMemo(() => {
-    const match = availableContexts.find((item) => item.value === calendarContext);
+    const match = availableContexts.find(
+      (item) => item.value === calendarContext,
+    );
     return match?.label ?? "Viajes";
   }, [availableContexts, calendarContext]);
 
@@ -258,22 +266,24 @@ export default function CalendarPage() {
   // Perfil + vendors + teams
   useEffect(() => {
     if (!token) return;
-    setLoadingEvents(true);
+    const controller = new AbortController();
+    setProfileFailed(false);
 
     (async () => {
       try {
         const rProfile = await authFetch(
           "/api/user/profile",
-          { cache: "no-store" },
+          { cache: "no-store", signal: controller.signal },
           token,
         );
         if (!rProfile.ok) throw new Error("Error al obtener perfil");
         const p = (await rProfile.json()) as User;
+        if (controller.signal.aborted) return;
         setProfile(p);
 
         const rUsers = await authFetch(
           `/api/users?agencyId=${p.id_agency}`,
-          { cache: "no-store" },
+          { cache: "no-store", signal: controller.signal },
           token,
         );
         if (!rUsers.ok) throw new Error("Error al obtener vendedores");
@@ -284,7 +294,7 @@ export default function CalendarPage() {
         if (profileRole === "lider") {
           const rTeams = await authFetch(
             `/api/teams?agencyId=${p.id_agency}`,
-            { cache: "no-store" },
+            { cache: "no-store", signal: controller.signal },
             token,
           );
           if (rTeams.ok) {
@@ -304,13 +314,14 @@ export default function CalendarPage() {
           }
         }
 
-        setVendors(nextVendors);
+        if (!controller.signal.aborted) setVendors(nextVendors);
       } catch (e) {
+        if (controller.signal.aborted) return;
         console.error(e);
-      } finally {
-        setLoadingEvents(false);
+        setProfileFailed(true);
       }
     })();
+    return () => controller.abort();
   }, [token]);
 
   useEffect(() => {
@@ -400,11 +411,10 @@ export default function CalendarPage() {
     }
   }, [calendarScopeMode, profile, vendorInput]);
 
-  // Cargar eventos de calendario
-  useEffect(() => {
-    if (!token || !profile) return;
-
+  const eventsQuery = (() => {
+    if (!profile) return null;
     const qs = new URLSearchParams();
+    qs.set("origin", origin);
     if (calendarScopeMode === "own") {
       qs.append("userId", String(profile.id_user));
     } else if (selectedVendor) {
@@ -445,84 +455,117 @@ export default function CalendarPage() {
       if (notesDateRange.to) qs.append("to", notesDateRange.to);
     }
 
-    setLoadingEvents(true);
-    authFetch(`/api/calendar?${qs.toString()}`, { cache: "no-store" }, token)
-      .then(async (r) => {
-        const payload = (await r.json().catch(() => null)) as
-          | CalendarEvent[]
-          | { error?: string }
-          | null;
-        if (!r.ok) {
-          const message =
-            payload && typeof payload === "object" && "error" in payload
-              ? String(payload.error || "Error al cargar eventos del calendario")
-              : "Error al cargar eventos del calendario";
-          throw new Error(message);
-        }
-        return Array.isArray(payload) ? payload : [];
-      })
-      .then((data) => {
-        const normalized = data.map((ev) => ({
-          ...ev,
-          allDay: true,
-          extendedProps: {
-            ...ev.extendedProps,
-            kind:
-              ev.extendedProps?.kind ??
-              (String(ev.id).startsWith("n-")
-                ? "note"
-                : String(ev.id).startsWith("s-")
-                  ? "service"
-                  : String(ev.id).startsWith("cp-")
-                    ? "client_payment"
-                    : String(ev.id).startsWith("od-")
-                      ? "operator_due"
-                      : String(ev.id).startsWith("bd-")
-                        ? "birthday"
-                        : "booking"),
-          },
-        }));
-        setEvents(normalized);
+    return qs.toString();
+  })();
+
+  useEffect(() => {
+    if (!token || eventsQuery === null) return;
+    const controller = new AbortController();
+    authFetch(
+      `/api/calendar?${eventsQuery}`,
+      { cache: "no-store", signal: controller.signal },
+      token,
+    )
+      .then(async (response) => {
+        if (!response.ok)
+          throw new Error("Error al cargar eventos del calendario");
+        const payload = await response.json();
+        if (!Array.isArray(payload))
+          throw new Error("Respuesta inválida del calendario");
+
+        const events = payload
+          .map(normalizeCalendarEvent)
+          .filter((event): event is CalendarEvent => event !== null);
+        if (!controller.signal.aborted)
+          setEventsResult({ query: eventsQuery, events });
       })
       .catch((error) => {
+        if (controller.signal.aborted) return;
         console.error(error);
-        setEvents([]);
+        setEventsResult({
+          query: eventsQuery,
+          events: EMPTY_EVENTS,
+          failed: true,
+        });
+      });
+
+    return () => controller.abort();
+  }, [eventsQuery, eventsRevision, token]);
+
+  const currentEventsResult =
+    eventsResult?.query === eventsQuery ? eventsResult : null;
+  const events = currentEventsResult?.events ?? EMPTY_EVENTS;
+  const eventsFailed =
+    currentEventsResult?.failed ?? (!profile && profileFailed);
+  const loadingEvents = !currentEventsResult && !eventsFailed;
+  const dayEvents = useMemo(
+    () => (selectedDate ? getEventsForDay(events, selectedDate) : EMPTY_EVENTS),
+    [events, selectedDate],
+  );
+
+  const canOpenPaymentPlans = canAccessFinanceSection(
+    effectiveRole,
+    financeSections,
+    "payment_plans",
+  );
+  const canOpenOperatorPayments =
+    operatorPaymentsGranted ||
+    canAccessFinanceSection(
+      effectiveRole,
+      financeSections,
+      "operator_payments",
+    ) ||
+    canAccessBookingComponent(effectiveRole, [], "operator_payments");
+  const needsFinanceRules =
+    !!selectedDate &&
+    ((calendarContext === "payment_plans" &&
+      !canAccessFinanceSection(effectiveRole, [], "payment_plans")) ||
+      (calendarContext === "operator_dues" &&
+        !canAccessFinanceSection(effectiveRole, [], "operator_payments")));
+  const needsOperatorRules =
+    needsFinanceRules && calendarContext === "operator_dues";
+
+  useEffect(() => {
+    if (!token || !needsFinanceRules) return;
+    const controller = new AbortController();
+    const options = { cache: "no-store", signal: controller.signal } as const;
+
+    void authFetch("/api/finance/section-access", options, token)
+      .then(async (response) => (response.ok ? await response.json() : null))
+      .then((data) => {
+        if (!controller.signal.aborted) {
+          setFinanceSections(
+            normalizeFinanceSectionRules(data?.rules)[0]?.sections ?? [],
+          );
+        }
       })
-      .finally(() => setLoadingEvents(false));
-  }, [
-    token,
-    profile,
-    calendarScopeMode,
-    selectedVendor,
-    calendarContext,
-    selectedClientStatus,
-    travelDateRange,
-    birthdayDateRange,
-    notesDateRange,
-    dueDateRange,
-    operationsMode,
-    selectedFinanceStatuses,
-  ]);
+      .catch(() => {
+        if (!controller.signal.aborted) setFinanceSections([]);
+      });
+
+    if (needsOperatorRules) {
+      void authFetch("/api/bookings/permissions", options, token)
+        .then(async (response) => (response.ok ? await response.json() : null))
+        .then((data) => {
+          if (!controller.signal.aborted) {
+            const sections = normalizeBookingComponentRules(data?.rules)[0]
+              ?.components;
+            setOperatorPaymentsGranted(
+              sections?.includes("operator_payments") ?? false,
+            );
+          }
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setOperatorPaymentsGranted(false);
+        });
+    }
+
+    return () => controller.abort();
+  }, [needsFinanceRules, needsOperatorRules, token]);
 
   const handleViewChange = (view: ViewOption) => {
-    calendarRef.current?.getApi().changeView(view);
+    calendarRef.current?.getApi().changeView(view, selectedDate ?? undefined);
     setCurrentView(view);
-  };
-
-  const getEventKind = (event: EventApi) => {
-    const kind = (event.extendedProps as CalendarEvent["extendedProps"])?.kind;
-    if (kind) return kind;
-    if (event.id.startsWith("n-")) return "note";
-    if (event.id.startsWith("s-")) return "service";
-    if (event.id.startsWith("cp-")) return "client_payment";
-    if (event.id.startsWith("od-")) return "operator_due";
-    if (event.id.startsWith("bd-")) return "birthday";
-    return "booking";
-  };
-
-  const getBookingRouteId = (event: EventApi) => {
-    const props = event.extendedProps as CalendarEvent["extendedProps"];
-    return props?.bookingPublicId ?? props?.bookingId ?? event.id.slice(2);
   };
 
   const handleEventDidMount = ({
@@ -534,14 +577,7 @@ export default function CalendarPage() {
   }) => {
     const kind = getEventKind(event);
     const props = event.extendedProps as CalendarEvent["extendedProps"];
-    const amountLabel =
-      props?.amount != null && props?.currency
-        ? `${new Intl.NumberFormat("es-AR", {
-            style: "currency",
-            currency: String(props.currency || "ARS").toUpperCase(),
-            minimumFractionDigits: 2,
-          }).format(props.amount)}`
-        : null;
+    const amountLabel = formatEventAmount(props);
     const tooltip =
       kind === "note"
         ? `Nota: ${event.title}`
@@ -557,101 +593,160 @@ export default function CalendarPage() {
             ]
               .filter(Boolean)
               .join(" · ")
-        : kind === "service"
-          ? [
-              event.title,
-              props?.serviceType && `Servicio: ${props.serviceType}`,
-              props?.destination && `Destino: ${props.destination}`,
-              props?.description && `Detalle: ${props.description}`,
-              props?.reference && `Ref: ${props.reference}`,
-            ]
-              .filter(Boolean)
-              .join(" · ")
-          : kind === "client_payment"
+          : kind === "service"
             ? [
                 event.title,
-                props?.paymentPublicId != null &&
-                  `Cuota ${props.paymentPublicId}`,
-                amountLabel,
-                props?.status && `Estado: ${props.status}`,
+                props?.serviceType && `Servicio: ${props.serviceType}`,
+                props?.destination && `Destino: ${props.destination}`,
+                props?.description && `Detalle: ${props.description}`,
+                props?.reference && `Ref: ${props.reference}`,
               ]
                 .filter(Boolean)
                 .join(" · ")
-            : kind === "operator_due"
+            : kind === "client_payment"
               ? [
                   event.title,
-                  props?.operatorDuePublicId != null &&
-                    `Venc. ${props.operatorDuePublicId}`,
-                  props?.details && `Concepto: ${props.details}`,
+                  props?.paymentPublicId != null &&
+                    `Cuota ${props.paymentPublicId}`,
                   amountLabel,
                   props?.status && `Estado: ${props.status}`,
                 ]
                   .filter(Boolean)
                   .join(" · ")
-          : [
-              event.title,
-              props?.details && `Detalle: ${props.details}`,
-              props?.paxCount != null && `Pax: ${props.paxCount}`,
-              props?.servicesCount != null &&
-                `Servicios: ${props.servicesCount}`,
-            ]
-              .filter(Boolean)
-              .join(" · ");
+              : kind === "operator_due"
+                ? [
+                    event.title,
+                    props?.operatorDuePublicId != null &&
+                      `Venc. ${props.operatorDuePublicId}`,
+                    props?.details && `Concepto: ${props.details}`,
+                    amountLabel,
+                    props?.status && `Estado: ${props.status}`,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")
+                : [
+                    event.title,
+                    props?.details && `Detalle: ${props.details}`,
+                    props?.paxCount != null && `Pax: ${props.paxCount}`,
+                    props?.servicesCount != null &&
+                      `Servicios: ${props.servicesCount}`,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ");
     el.setAttribute("title", tooltip);
     el.style.cursor = "pointer";
   };
 
+  const openNote = (
+    event: Pick<CalendarEvent, "id" | "title" | "extendedProps">,
+    date: string,
+  ) => {
+    const id = Number(event.id.slice(2));
+    setNoteModal({
+      open: true,
+      mode: "view",
+      id,
+      date,
+      title: event.title,
+      content: event.extendedProps?.content ?? "",
+      creator: event.extendedProps?.creator ?? "",
+    });
+  };
+
   const handleEventClick = ({ event }: { event: EventApi }) => {
-    const kind = getEventKind(event);
-    if (kind === "note") {
-      const id = Number(event.id.slice(2));
-      const { content, creator } = event.extendedProps as {
-        content?: string;
-        creator?: string;
-      };
-      setNoteModal({
-        open: true,
-        mode: "view",
-        id,
-        date: event.startStr,
-        title: event.title,
-        content: content ?? "",
-        creator: creator ?? "",
-      });
+    if (getEventKind(event) === "note") {
+      openNote(event, event.startStr);
       return;
     }
-
-    if (kind === "client_payment") {
-      router.push("/finance/payment-plans");
-      return;
-    }
-    if (kind === "birthday") {
-      router.push("/clients/panel");
-      return;
-    }
-
-    const bookingId = getBookingRouteId(event);
-    if (!bookingId) {
-      if (kind === "operator_due") {
-        router.push("/operators/payments");
-      }
-      return;
-    }
-    router.push(`/bookings/services/${bookingId}`);
+    const link = getEventLink(event);
+    if (link) router.push(link.href);
   };
 
-  const handleDateClick = (arg: DateClickArg) => {
-    if (calendarContext === "notes" && canManageCalendarNotes) {
-      setNoteModal({
-        open: true,
-        mode: "create",
-        date: arg.dateStr,
-        title: "",
-        content: "",
-        creator: "",
-      });
-    }
+  const openNewNote = () => {
+    if (!selectedDate || calendarContext !== "notes" || !canManageCalendarNotes)
+      return;
+    setForm({ title: "", content: "" });
+    setNoteModal({
+      open: true,
+      mode: "create",
+      date: selectedDate,
+      title: "",
+      content: "",
+      creator: "",
+    });
   };
+
+  const dayControl = (date: string) =>
+    calendarGridRef.current?.querySelector<HTMLElement>(
+      `.fc-daygrid-day[data-date="${date}"] .fc-daygrid-day-number[data-navlink]`,
+    );
+
+  const closeDay = () => {
+    if (!selectedDate) return;
+    const control = dayControl(selectedDate) ?? previousPeriodRef.current;
+    setSelectedDate(null);
+    // The mobile dialog makes the calendar inert until it unmounts.
+    requestAnimationFrame(() => control?.focus({ preventScroll: true }));
+  };
+
+  const moveBetweenDays = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (
+      !(event.target instanceof HTMLElement) ||
+      !event.target.matches(".fc-daygrid-day-number[data-navlink]")
+    )
+      return;
+    const offsets: Record<string, number> = {
+      ArrowLeft: -1,
+      ArrowRight: 1,
+      ArrowUp: -7,
+      ArrowDown: 7,
+    };
+    const offset = offsets[event.key];
+    const date =
+      event.target.closest<HTMLElement>(".fc-daygrid-day")?.dataset.date;
+    if (!offset || !date) return;
+    const nextDate = addDaysToDateKey(date, offset);
+    const nextControl = nextDate ? dayControl(nextDate) : null;
+    if (!nextControl) return;
+    event.preventDefault();
+    nextControl.focus();
+  };
+
+  const renderDayCell = (arg: DayCellContentArg) => {
+    // FullCalendar exposes the date marker in UTC with its configured named timezone.
+    const key = arg.date.toISOString().slice(0, 10);
+    return (
+      <>
+        <span className="sr-only">Ver detalle del </span>
+        <span className="sr-only">
+          {formatDateInBuenosAires(key, { dateStyle: "full" })}
+        </span>
+        <span
+          aria-hidden="true"
+          className={`flex min-h-7 min-w-7 items-center justify-center rounded-full px-0.5 text-xs font-semibold sm:min-h-8 sm:min-w-8 sm:text-sm ${
+            selectedDate === key
+              ? "bg-sky-700 text-white dark:bg-sky-200 dark:text-sky-950"
+              : "text-sky-950 hover:bg-sky-100 dark:text-white dark:hover:bg-white/15"
+          }`}
+        >
+          {arg.dayNumberText.replace(/[^\d]/g, "") || arg.date.getUTCDate()}
+        </span>
+      </>
+    );
+  };
+
+  useEffect(() => {
+    const dialog = noteDialogRef.current;
+    if (!noteModal.open || !dialog) return;
+    dialog.showModal();
+    return () => dialog.close();
+  }, [noteModal.open]);
+
+  useEffect(() => {
+    if (noteModal.open && noteModal.mode === "edit") {
+      noteDialogRef.current?.querySelector("input")?.focus();
+    }
+  }, [noteModal.open, noteModal.mode]);
 
   // Crear nota
   const submitNote = async () => {
@@ -685,21 +780,7 @@ export default function CalendarPage() {
         return;
       }
 
-      const newNote = await res.json();
-      setEvents((prev) => [
-        ...prev,
-        {
-          id: `n-${newNote.id}`,
-          title: `${newNote.title}`,
-          start: newNote.date,
-          allDay: true,
-          extendedProps: {
-            kind: "note",
-            content: newNote.content,
-            creator: `${profile!.first_name} ${profile!.last_name}`,
-          },
-        },
-      ]);
+      setEventsRevision((revision) => revision + 1);
       setNoteModal((m) => ({ ...m, open: false }));
       setForm({ title: "", content: "" });
     } catch {
@@ -726,7 +807,7 @@ export default function CalendarPage() {
       );
 
       if (res.status === 204) {
-        setEvents((e) => e.filter((ev) => ev.id !== `n-${id}`));
+        setEventsRevision((revision) => revision + 1);
         setNoteModal((m) => ({ ...m, open: false }));
       } else {
         alert("Error al eliminar");
@@ -765,21 +846,7 @@ export default function CalendarPage() {
         return;
       }
 
-      const updated = await res.json();
-      setEvents((prev) =>
-        prev.map((ev) =>
-          ev.id === `n-${updated.id}`
-            ? {
-                ...ev,
-                title: `${updated.title}`,
-                extendedProps: {
-                  ...ev.extendedProps!,
-                  content: updated.content,
-                },
-              }
-            : ev,
-        ),
-      );
+      setEventsRevision((revision) => revision + 1);
       setNoteModal((m) => ({ ...m, open: false }));
     } catch {
       alert("Ocurrió un error al actualizar la nota");
@@ -797,14 +864,13 @@ export default function CalendarPage() {
     setNoteModal((m) => ({ ...m, mode: "edit" }));
   };
 
-  const formatShortDate = (value?: string | Date) => {
-    if (!value) return null;
-    const date = new Date(value);
-    if (Number.isNaN(date.getTime())) return null;
-    return new Intl.DateTimeFormat("es-AR", {
+  const formatShortDate = (value?: string | Date | null) => {
+    const label = formatDateOnlyInBuenosAires(value, {
       day: "2-digit",
       month: "short",
-    }).format(date);
+      year: undefined,
+    });
+    return label === "-" ? null : label;
   };
 
   const getStatusPillClass = (status: ClientStatus, selected: boolean) => {
@@ -965,14 +1031,7 @@ export default function CalendarPage() {
       props?.content && props.content.length > 80
         ? `${props.content.slice(0, 80)}…`
         : props?.content;
-    const amountLabel =
-      props?.amount != null && props?.currency
-        ? new Intl.NumberFormat("es-AR", {
-            style: "currency",
-            currency: String(props.currency || "ARS").toUpperCase(),
-            minimumFractionDigits: 2,
-          }).format(props.amount)
-        : null;
+    const amountLabel = formatEventAmount(props);
 
     const secondaryLine =
       kind === "booking"
@@ -984,17 +1043,19 @@ export default function CalendarPage() {
                 month: "short",
               })}`
             : undefined
-        : kind === "service"
-          ? [props?.serviceType, props?.destination, props?.description]
-              .filter(Boolean)
-              .join(" · ")
-          : kind === "client_payment"
-            ? [props?.serviceType, props?.description].filter(Boolean).join(" · ")
-            : kind === "operator_due"
-              ? [props?.details, props?.serviceType, props?.description]
+          : kind === "service"
+            ? [props?.serviceType, props?.destination, props?.description]
+                .filter(Boolean)
+                .join(" · ")
+            : kind === "client_payment"
+              ? [props?.serviceType, props?.description]
                   .filter(Boolean)
                   .join(" · ")
-          : noteSnippet;
+              : kind === "operator_due"
+                ? [props?.details, props?.serviceType, props?.description]
+                    .filter(Boolean)
+                    .join(" · ")
+                : noteSnippet;
 
     const badges: { label: string; tone: "sky" | "emerald" | "amber" }[] = [];
     if (kind === "booking") {
@@ -1043,7 +1104,10 @@ export default function CalendarPage() {
     }
     if (kind === "operator_due") {
       if (props?.operatorDuePublicId != null) {
-        badges.push({ label: `Venc. ${props.operatorDuePublicId}`, tone: "sky" });
+        badges.push({
+          label: `Venc. ${props.operatorDuePublicId}`,
+          tone: "sky",
+        });
       }
       if (amountLabel) {
         badges.push({ label: amountLabel, tone: "emerald" });
@@ -1229,18 +1293,23 @@ export default function CalendarPage() {
 
   return (
     <ProtectedRoute>
-      <div className="space-y-6 p-6">
+      <div className="space-y-6 p-3 sm:p-6">
         <div className="flex justify-center">
           <h1 className="text-3xl font-semibold">Calendario</h1>
         </div>
 
         <div className="rounded-3xl border border-sky-200/60 bg-white/20 p-4 text-sky-950 shadow-md shadow-sky-950/10 backdrop-blur dark:border-white/10 dark:bg-white/10 dark:text-white">
           <div className="grid grid-cols-1 items-end gap-4">
+            {calendarContext === "trips" ||
+            calendarContext === "payment_plans" ||
+            calendarContext === "operator_dues" ? (
+              <OperationOriginSelect value={origin} onChange={setOrigin} />
+            ) : null}
             <div className="flex flex-col gap-1">
               <span className="text-xs font-semibold uppercase tracking-wide text-sky-950/60 dark:text-white/60">
                 Contexto
               </span>
-              <div className="flex flex-wrap items-center gap-1 rounded-full border border-indigo-200/70 bg-indigo-100/20 p-1 shadow-inner shadow-indigo-950/5 dark:border-indigo-300/20 dark:bg-indigo-400/5 dark:shadow-none">
+              <div className="flex flex-wrap items-center gap-1 rounded-2xl border border-indigo-200/70 bg-indigo-100/20 p-1 shadow-inner shadow-indigo-950/5 dark:border-indigo-300/20 dark:bg-indigo-400/5 dark:shadow-none sm:rounded-full">
                 {availableContexts.map((option) => (
                   <button
                     key={option.value}
@@ -1268,7 +1337,7 @@ export default function CalendarPage() {
               {canShowNotesInfo && (
                 <span className="rounded-full border border-white/20 bg-white/30 px-3 py-1 dark:bg-white/10">
                   {canManageCalendarNotes
-                    ? "Click en una fecha para crear nota"
+                    ? "Elegí una fecha para ver o agregar notas"
                     : "Notas en modo solo lectura"}
                 </span>
               )}
@@ -1292,7 +1361,11 @@ export default function CalendarPage() {
                 </span>
                 <div className="grid grid-cols-3 items-center gap-1 rounded-full border border-sky-200/70 bg-sky-100/20 p-1 shadow-inner shadow-sky-950/5 dark:border-white/10 dark:bg-white/5 dark:shadow-none">
                   {(
-                    ["dayGridMonth", "dayGridWeek", "dayGridDay"] as ViewOption[]
+                    [
+                      "dayGridMonth",
+                      "dayGridWeek",
+                      "dayGridDay",
+                    ] as ViewOption[]
                   ).map((v) => (
                     <button
                       key={v}
@@ -1323,14 +1396,14 @@ export default function CalendarPage() {
                     type="date"
                     value={activeDateRange.from}
                     onChange={(e) => setActiveDateRange("from", e.target.value)}
-                    className="cursor-text rounded-2xl border border-sky-200/70 bg-white/20 px-3 py-2 text-sm outline-none transition focus:border-sky-300/80 focus:ring-2 focus:ring-sky-200/40 dark:border-white/10 dark:bg-white/10 dark:text-white dark:focus:border-white/30 dark:focus:ring-white/10"
+                    className="min-w-0 cursor-text rounded-2xl border border-sky-200/70 bg-white/20 p-2 text-sm outline-none transition focus:border-sky-300/80 focus:ring-2 focus:ring-sky-200/40 dark:border-white/10 dark:bg-white/10 dark:text-white dark:focus:border-white/30 dark:focus:ring-white/10 sm:px-3"
                   />
                   <span className="text-sky-950 dark:text-white">–</span>
                   <input
                     type="date"
                     value={activeDateRange.to}
                     onChange={(e) => setActiveDateRange("to", e.target.value)}
-                    className="cursor-text rounded-2xl border border-sky-200/70 bg-white/20 px-3 py-2 text-sm outline-none transition focus:border-sky-300/80 focus:ring-2 focus:ring-sky-200/40 dark:border-white/10 dark:bg-white/10 dark:text-white dark:focus:border-white/30 dark:focus:ring-white/10"
+                    className="min-w-0 cursor-text rounded-2xl border border-sky-200/70 bg-white/20 p-2 text-sm outline-none transition focus:border-sky-300/80 focus:ring-2 focus:ring-sky-200/40 dark:border-white/10 dark:bg-white/10 dark:text-white dark:focus:border-white/30 dark:focus:ring-white/10 sm:px-3"
                   />
                 </div>
               </div>
@@ -1473,16 +1546,16 @@ export default function CalendarPage() {
           )}
         </div>
 
-        <div className="">
-          {loadingEvents ? (
-            <div className="flex h-[400px] items-center justify-center">
-              <Spinner />
-            </div>
-          ) : (
-            <>
+        <div>
+          <div
+            className={`grid items-start gap-4 ${selectedDate ? "xl:grid-cols-[minmax(0,1fr)_minmax(18rem,24rem)]" : ""}`}
+          >
+            <div className="min-w-0">
               <div className="mb-4 flex items-center justify-center py-2">
                 <div className="flex gap-4">
                   <button
+                    ref={previousPeriodRef}
+                    type="button"
                     onClick={() => calendarRef.current?.getApi().prev()}
                     className="flex w-full items-center text-sm tracking-wide text-sky-950/60 transition-all hover:text-sky-950 dark:text-white/60 hover:dark:text-white"
                   >
@@ -1503,7 +1576,7 @@ export default function CalendarPage() {
                     anterior
                   </button>
 
-                  <p className="flex items-center gap-2 text-2xl font-semibold text-sky-950 dark:text-white">
+                  <p className="flex items-center gap-1.5 text-lg font-semibold leading-snug text-sky-950 dark:text-white sm:gap-2 sm:text-2xl">
                     {calendarTitle}
                     <span className="text-sm font-light text-sky-950/80 dark:text-white/80">
                       {calendarYear}
@@ -1532,7 +1605,11 @@ export default function CalendarPage() {
                   </button>
                 </div>
               </div>
-              <div className="overflow-hidden rounded-3xl border border-sky-200/60 bg-gradient-to-br from-white/60 via-white/10 to-sky-50/30 p-4 text-sky-950 shadow-md shadow-sky-950/10 backdrop-blur dark:border-white/10 dark:from-white/10 dark:via-white/5 dark:to-sky-900/10 dark:text-white">
+              <div
+                ref={calendarGridRef}
+                onKeyDown={moveBetweenDays}
+                className="overflow-hidden rounded-3xl border border-sky-200/60 bg-gradient-to-br from-white/60 via-white/10 to-sky-50/30 p-1 text-sky-950 shadow-md shadow-sky-950/10 backdrop-blur dark:border-white/10 dark:from-white/10 dark:via-white/5 dark:to-sky-900/10 dark:text-white sm:p-4 [&_.fc-col-header-cell-cushion]:block [&_.fc-col-header-cell-cushion]:truncate [&_.fc-col-header-cell-cushion]:text-xs sm:[&_.fc-col-header-cell-cushion]:text-sm [&_.fc-daygrid-day-number:focus-visible]:rounded-md [&_.fc-daygrid-day-number:focus-visible]:outline [&_.fc-daygrid-day-number:focus-visible]:outline-2 [&_.fc-daygrid-day-number:focus-visible]:-outline-offset-2 [&_.fc-daygrid-day-number:focus-visible]:outline-sky-600"
+              >
                 <FullCalendar
                   ref={calendarRef}
                   plugins={[dayGridPlugin, interactionPlugin]}
@@ -1542,41 +1619,50 @@ export default function CalendarPage() {
                   headerToolbar={false}
                   dayHeaderFormat={{ weekday: "long" }}
                   dayHeaderClassNames={() => ["capitalize"]}
-                  datesSet={(arg) => {
-                    if (arg.view.type !== "dayGridMonth") {
-                      const yearTitle = new Intl.DateTimeFormat("es-AR", {
-                        year: "numeric",
-                      }).format(arg.view.currentStart);
-                      if (arg.view.type === "dayGridDay") {
-                        const dayTitle = new Intl.DateTimeFormat("es-AR", {
-                          day: "numeric",
-                          month: "long",
-                        }).format(arg.view.currentStart);
-                        setCalendarTitle(
-                          dayTitle.charAt(0).toUpperCase() + dayTitle.slice(1),
-                        );
-                        setCalendarYear(yearTitle);
-                        return;
-                      }
-
-                      const monthTitle = new Intl.DateTimeFormat("es-AR", {
-                        month: "long",
-                      }).format(arg.view.currentStart);
-                      setCalendarTitle(
-                        monthTitle.charAt(0).toUpperCase() +
-                          monthTitle.slice(1),
-                      );
-                      setCalendarYear(yearTitle);
-                      return;
-                    }
-
-                    const fullTitle = arg.view.title;
-                    const onlyMonth = fullTitle.split(" ")[0];
-                    const parts = fullTitle.split(" ");
-                    setCalendarYear(parts[parts.length - 1]);
-                    setCalendarTitle(
-                      onlyMonth.charAt(0).toUpperCase() + onlyMonth.slice(1),
+                  navLinks
+                  navLinkHint="Ver detalle del $0"
+                  navLinkDayClick={(date) =>
+                    setSelectedDate(date.toISOString().slice(0, 10))
+                  }
+                  dayCellContent={renderDayCell}
+                  dayCellClassNames={({ date, isDisabled }) => {
+                    if (isDisabled) return [];
+                    return date.toISOString().slice(0, 10) === selectedDate
+                      ? [
+                          "cursor-pointer",
+                          "!bg-sky-100/70",
+                          "dark:!bg-sky-400/15",
+                        ]
+                      : [
+                          "cursor-pointer",
+                          "hover:bg-sky-50/60",
+                          "dark:hover:bg-white/5",
+                        ];
+                  }}
+                  dayCellDidMount={({ el }) => {
+                    const control = el.querySelector(
+                      ".fc-daygrid-day-number[data-navlink]",
                     );
+                    control?.setAttribute("role", "button");
+                    control?.setAttribute("aria-haspopup", "dialog");
+                  }}
+                  datesSet={({ view }) => {
+                    const first = view.currentStart.toISOString().slice(0, 10);
+                    const end = view.currentEnd.toISOString().slice(0, 10);
+                    setSelectedDate((date) =>
+                      date && date >= first && date < end ? date : null,
+                    );
+
+                    const dateFormat = new Intl.DateTimeFormat("es-AR", {
+                      timeZone: "UTC",
+                      month: "long",
+                      day: view.type === "dayGridDay" ? "numeric" : undefined,
+                    });
+                    const title = dateFormat.format(view.currentStart);
+                    setCalendarTitle(
+                      title.charAt(0).toUpperCase() + title.slice(1),
+                    );
+                    setCalendarYear(first.slice(0, 4));
                   }}
                   fixedWeekCount={false}
                   showNonCurrentDates={false}
@@ -1586,103 +1672,213 @@ export default function CalendarPage() {
                   eventContent={renderEventContent}
                   eventDidMount={handleEventDidMount}
                   eventClick={handleEventClick}
-                  dateClick={handleDateClick}
+                  dateClick={({ dateStr }) => setSelectedDate(dateStr)}
                   height="auto"
                 />
               </div>
-            </>
-          )}
+              {loadingEvents && (
+                <div
+                  role="status"
+                  aria-label="Cargando eventos"
+                  className="mt-3 flex justify-center"
+                >
+                  <Spinner />
+                </div>
+              )}
+              {eventsFailed && !selectedDate && (
+                <p
+                  role="status"
+                  className="mt-3 text-center text-sm text-sky-950 dark:text-white"
+                >
+                  No se pudieron cargar los eventos.
+                </p>
+              )}
+            </div>
+            {selectedDate && (
+              <DayDetailPanel
+                date={selectedDate}
+                events={dayEvents}
+                loading={loadingEvents}
+                failed={eventsFailed}
+                canOpenPaymentPlans={canOpenPaymentPlans}
+                canOpenOperatorPayments={canOpenOperatorPayments}
+                onClose={closeDay}
+                onOpenNote={(event) => openNote(event, event.start)}
+                onCreateNote={
+                  calendarContext === "notes" && canManageCalendarNotes
+                    ? openNewNote
+                    : undefined
+                }
+              />
+            )}
+          </div>
         </div>
 
-        {noteModal.open && noteModal.mode === "create" && (
-          <div className="fixed inset-0 z-40 flex items-center justify-center p-4">
-            <div className="w-full max-w-lg rounded-3xl border border-white/10 bg-sky-900/5 p-6 text-sky-950 shadow-md shadow-sky-950/10 backdrop-blur-2xl dark:bg-white/20 dark:text-white">
-              <h2 className="mb-2 flex justify-between text-lg font-semibold dark:text-white">
-                Nueva nota
-                <span className="text-base font-normal">
-                  {formatDateInBuenosAires(noteModal.date)}
-                </span>
-              </h2>
-              <input
-                type="text"
-                placeholder="Título"
-                value={form.title}
-                onChange={(e) =>
-                  setForm((f) => ({ ...f, title: e.target.value }))
-                }
-                disabled={loadingNote}
-                className={`mb-2 w-full rounded-2xl border border-sky-950/10 bg-white/10 px-3 py-2 outline-none dark:border-white/10 dark:bg-white/10 dark:text-white ${
-                  loadingNote ? "cursor-not-allowed opacity-50" : ""
-                }`}
-              />
-              <textarea
-                placeholder="Contenido"
-                value={form.content}
-                onChange={(e) =>
-                  setForm((f) => ({ ...f, content: e.target.value }))
-                }
-                disabled={loadingNote}
-                rows={4}
-                className={`mb-4 w-full rounded-2xl border border-sky-950/10 bg-white/10 px-3 py-2 outline-none dark:border-white/10 dark:bg-white/10 dark:text-white ${
-                  loadingNote ? "cursor-not-allowed opacity-50" : ""
-                }`}
-              />
-              <div className="flex justify-end gap-2">
-                <button
-                  onClick={() => setNoteModal((m) => ({ ...m, open: false }))}
-                  className="rounded-full bg-red-600 px-6 py-2 text-center text-red-100 shadow-sm shadow-red-950/20 transition-transform hover:scale-95 active:scale-90 dark:bg-red-800"
-                  disabled={loadingNote}
+        {noteModal.open && (
+          <dialog
+            ref={noteDialogRef}
+            aria-labelledby="calendar-note-heading"
+            onCancel={(event) => {
+              event.preventDefault();
+              if (!loadingNote)
+                setNoteModal((note) => ({ ...note, open: false }));
+            }}
+            className="m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-lg rounded-3xl border border-sky-200 bg-sky-50 p-6 text-sky-950 shadow-xl backdrop:bg-slate-950/35 dark:border-white/10 dark:bg-slate-900 dark:text-white"
+          >
+            {noteModal.mode === "create" && (
+              <>
+                <h2
+                  id="calendar-note-heading"
+                  className="mb-2 flex justify-between text-lg font-semibold dark:text-white"
                 >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    fill="none"
-                    viewBox="0 0 24 24"
-                    strokeWidth={1.5}
-                    stroke="currentColor"
-                    className="size-6"
-                  >
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      d="M6 18 18 6M6 6l12 12"
-                    />
-                  </svg>
-                </button>
-                <button
-                  onClick={submitNote}
+                  Nueva nota
+                  <span className="text-base font-normal">
+                    {formatDateInBuenosAires(noteModal.date)}
+                  </span>
+                </h2>
+                <input
+                  type="text"
+                  placeholder="Título"
+                  aria-label="Título"
+                  value={form.title}
+                  onChange={(e) =>
+                    setForm((f) => ({ ...f, title: e.target.value }))
+                  }
                   disabled={loadingNote}
-                  className={`rounded-full bg-sky-100 px-6 py-2 text-sky-950 shadow-sm shadow-sky-950/20 transition-transform hover:scale-95 active:scale-90 dark:bg-white/10 dark:text-white dark:backdrop-blur ${
-                    loadingNote
-                      ? "cursor-not-allowed bg-sky-100/80 text-sky-950/80 dark:text-white/50"
-                      : ""
+                  className={`mb-2 w-full rounded-2xl border border-sky-950/10 bg-white/10 px-3 py-2 outline-none dark:border-white/10 dark:bg-white/10 dark:text-white ${
+                    loadingNote ? "cursor-not-allowed opacity-50" : ""
                   }`}
-                >
-                  {loadingNote ? <Spinner /> : "Crear"}
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
+                />
+                <textarea
+                  placeholder="Contenido"
+                  aria-label="Contenido"
+                  value={form.content}
+                  onChange={(e) =>
+                    setForm((f) => ({ ...f, content: e.target.value }))
+                  }
+                  disabled={loadingNote}
+                  rows={4}
+                  className={`mb-4 w-full rounded-2xl border border-sky-950/10 bg-white/10 px-3 py-2 outline-none dark:border-white/10 dark:bg-white/10 dark:text-white ${
+                    loadingNote ? "cursor-not-allowed opacity-50" : ""
+                  }`}
+                />
+                <div className="flex justify-end gap-2">
+                  <button
+                    aria-label="Cerrar nota"
+                    onClick={() => setNoteModal((m) => ({ ...m, open: false }))}
+                    className="rounded-full bg-red-600 px-6 py-2 text-center text-red-100 shadow-sm shadow-red-950/20 transition-transform hover:scale-95 active:scale-90 dark:bg-red-800"
+                    disabled={loadingNote}
+                  >
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      fill="none"
+                      viewBox="0 0 24 24"
+                      strokeWidth={1.5}
+                      stroke="currentColor"
+                      className="size-6"
+                    >
+                      <path
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        d="M6 18 18 6M6 6l12 12"
+                      />
+                    </svg>
+                  </button>
+                  <button
+                    onClick={submitNote}
+                    disabled={loadingNote}
+                    className={`rounded-full bg-sky-100 px-6 py-2 text-sky-950 shadow-sm shadow-sky-950/20 transition-transform hover:scale-95 active:scale-90 dark:bg-white/10 dark:text-white dark:backdrop-blur ${
+                      loadingNote
+                        ? "cursor-not-allowed bg-sky-100/80 text-sky-950/80 dark:text-white/50"
+                        : ""
+                    }`}
+                  >
+                    {loadingNote ? <Spinner /> : "Crear"}
+                  </button>
+                </div>
+              </>
+            )}
 
-        {noteModal.open && noteModal.mode === "view" && (
-          <div className="fixed inset-0 z-40 flex items-center justify-center p-4">
-            <div className="w-full max-w-lg rounded-3xl border border-white/10 bg-sky-900/5 p-6 text-sky-950 shadow-md shadow-sky-950/10 backdrop-blur-2xl dark:bg-white/20 dark:text-white">
-              <h2 className="mb-2 text-xl font-semibold dark:text-white">
-                {noteModal.title}
-              </h2>
-              <p className="mb-1 text-sm text-gray-500 dark:text-gray-400">
-                Creada por <strong>{noteModal.creator}</strong> el{" "}
-                {formatDateInBuenosAires(noteModal.date)}
-              </p>
-              <div className="mb-6 whitespace-pre-wrap dark:text-white">
-                {noteModal.content || <em>(Sin contenido adicional)</em>}
-              </div>
-              <div className="flex gap-3">
-                {canManageCalendarNotes && (
-                  <>
+            {noteModal.mode === "view" && (
+              <>
+                <h2
+                  id="calendar-note-heading"
+                  className="mb-2 text-xl font-semibold dark:text-white"
+                >
+                  {noteModal.title}
+                </h2>
+                <p className="mb-1 text-sm text-gray-500 dark:text-gray-400">
+                  Creada por <strong>{noteModal.creator}</strong> el{" "}
+                  {formatDateInBuenosAires(noteModal.date)}
+                </p>
+                <div className="mb-6 whitespace-pre-wrap dark:text-white">
+                  {noteModal.content || <em>(Sin contenido adicional)</em>}
+                </div>
+                <div className="flex gap-3">
+                  {canManageCalendarNotes && (
+                    <>
+                      <button
+                        aria-label="Editar nota"
+                        onClick={onEditClick}
+                        className="rounded-full bg-sky-100 px-6 py-2 text-sky-950 shadow-sm shadow-sky-950/20 transition-transform hover:scale-95 active:scale-90 dark:bg-white/10 dark:text-white dark:backdrop-blur"
+                      >
+                        <svg
+                          xmlns="http://www.w3.org/2000/svg"
+                          fill="none"
+                          viewBox="0 0 24 24"
+                          strokeWidth={1.5}
+                          stroke="currentColor"
+                          className="size-6"
+                        >
+                          <path
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            d="m16.862 4.487 1.687-1.688a1.875 1.875 0 1 1 2.652 2.652L10.582 16.07a4.5 4.5 0 0 1-1.897 1.13L6 18l.8-2.685a4.5 4.5 0 0 1 1.13-1.897l8.932-8.931Zm0 0L19.5 7.125M18 14v4.75A2.25 2.25 0 0 1 15.75 21H5.25A2.25 2.25 0 0 1 3 18.75V8.25A2.25 2.25 0 0 1 5.25 6H10"
+                          />
+                        </svg>
+                      </button>
+                      <button
+                        aria-label="Eliminar nota"
+                        onClick={() =>
+                          noteModal.id !== undefined && deleteNote(noteModal.id)
+                        }
+                        className={`rounded-full bg-red-600 px-6 py-2 text-center text-red-100 shadow-sm shadow-red-950/20 transition-transform hover:scale-95 active:scale-90 dark:bg-red-800 ${
+                          loadingNote
+                            ? "cursor-not-allowed bg-red-600/80 text-red-100/80 dark:bg-red-800/80"
+                            : ""
+                        }`}
+                        disabled={loadingNote}
+                      >
+                        {loadingNote ? (
+                          <Spinner />
+                        ) : (
+                          <svg
+                            xmlns="http://www.w3.org/2000/svg"
+                            fill="none"
+                            viewBox="0 0 24 24"
+                            strokeWidth={1.5}
+                            stroke="currentColor"
+                            className="size-6"
+                          >
+                            <path
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                              d="m14.74 9-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 0 1-2.244 2.077H8.084a2.25 2.25 0 0 1-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 0 0-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 0 1 3.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 0 0-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 0 0-7.5 0"
+                            />
+                          </svg>
+                        )}
+                      </button>
+                    </>
+                  )}
+
+                  <div className="flex w-full justify-end">
                     <button
-                      onClick={onEditClick}
+                      aria-label="Cerrar nota"
+                      onClick={() =>
+                        setNoteModal((m) => ({ ...m, open: false }))
+                      }
                       className="rounded-full bg-sky-100 px-6 py-2 text-sky-950 shadow-sm shadow-sky-950/20 transition-transform hover:scale-95 active:scale-90 dark:bg-white/10 dark:text-white dark:backdrop-blur"
+                      disabled={loadingNote}
                     >
                       <svg
                         xmlns="http://www.w3.org/2000/svg"
@@ -1695,47 +1891,65 @@ export default function CalendarPage() {
                         <path
                           strokeLinecap="round"
                           strokeLinejoin="round"
-                          d="m16.862 4.487 1.687-1.688a1.875 1.875 0 1 1 2.652 2.652L10.582 16.07a4.5 4.5 0 0 1-1.897 1.13L6 18l.8-2.685a4.5 4.5 0 0 1 1.13-1.897l8.932-8.931Zm0 0L19.5 7.125M18 14v4.75A2.25 2.25 0 0 1 15.75 21H5.25A2.25 2.25 0 0 1 3 18.75V8.25A2.25 2.25 0 0 1 5.25 6H10"
+                          d="M6 18 18 6M6 6l12 12"
                         />
                       </svg>
                     </button>
-                    <button
-                      onClick={() =>
-                        noteModal.id !== undefined && deleteNote(noteModal.id)
-                      }
-                      className={`rounded-full bg-red-600 px-6 py-2 text-center text-red-100 shadow-sm shadow-red-950/20 transition-transform hover:scale-95 active:scale-90 dark:bg-red-800 ${
-                        loadingNote
-                          ? "cursor-not-allowed bg-red-600/80 text-red-100/80 dark:bg-red-800/80"
-                          : ""
-                      }`}
-                      disabled={loadingNote}
-                    >
-                      {loadingNote ? (
-                        <Spinner />
-                      ) : (
-                        <svg
-                          xmlns="http://www.w3.org/2000/svg"
-                          fill="none"
-                          viewBox="0 0 24 24"
-                          strokeWidth={1.5}
-                          stroke="currentColor"
-                          className="size-6"
-                        >
-                          <path
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                            d="m14.74 9-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 0 1-2.244 2.077H8.084a2.25 2.25 0 0 1-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 0 0-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 0 1 3.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 0 0-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 0 0-7.5 0"
-                          />
-                        </svg>
-                      )}
-                    </button>
-                  </>
-                )}
+                  </div>
+                </div>
+              </>
+            )}
 
-                <div className="flex w-full justify-end">
+            {noteModal.mode === "edit" && (
+              <>
+                <h2
+                  id="calendar-note-heading"
+                  className="mb-2 text-xl font-semibold dark:text-white"
+                >
+                  Editar nota: {noteModal.date}
+                </h2>
+                <input
+                  type="text"
+                  placeholder="Título"
+                  aria-label="Título"
+                  value={form.title}
+                  onChange={(e) =>
+                    setForm((f) => ({ ...f, title: e.target.value }))
+                  }
+                  disabled={loadingNote}
+                  className={`mb-2 w-full rounded-2xl border border-sky-950/10 bg-white/10 px-3 py-2 outline-none dark:border-white/10 dark:bg-white/10 dark:text-white ${
+                    loadingNote ? "cursor-not-allowed opacity-50" : ""
+                  }`}
+                />
+                <textarea
+                  placeholder="Contenido"
+                  aria-label="Contenido"
+                  value={form.content}
+                  onChange={(e) =>
+                    setForm((f) => ({ ...f, content: e.target.value }))
+                  }
+                  disabled={loadingNote}
+                  rows={4}
+                  className={`mb-4 w-full rounded-2xl border border-sky-950/10 bg-white/10 px-3 py-2 outline-none dark:border-white/10 dark:bg-white/10 dark:text-white ${
+                    loadingNote ? "cursor-not-allowed opacity-50" : ""
+                  }`}
+                />
+                <div className="flex justify-between">
                   <button
+                    onClick={updateNote}
+                    disabled={loadingNote}
+                    className={`rounded-full bg-sky-100 px-6 py-2 text-sky-950 shadow-sm shadow-sky-950/20 transition-transform hover:scale-95 active:scale-90 dark:bg-white/10 dark:text-white dark:backdrop-blur ${
+                      loadingNote
+                        ? "cursor-not-allowed bg-sky-100/80 text-sky-950/80 dark:text-white/50"
+                        : ""
+                    }`}
+                  >
+                    {loadingNote ? "Guardando..." : "Guardar"}
+                  </button>
+                  <button
+                    aria-label="Cerrar nota"
                     onClick={() => setNoteModal((m) => ({ ...m, open: false }))}
-                    className="rounded-full bg-sky-100 px-6 py-2 text-sky-950 shadow-sm shadow-sky-950/20 transition-transform hover:scale-95 active:scale-90 dark:bg-white/10 dark:text-white dark:backdrop-blur"
+                    className="rounded-full bg-red-600 px-6 py-2 text-center text-red-100 shadow-sm shadow-red-950/20 transition-transform hover:scale-95 active:scale-90 dark:bg-red-800"
                     disabled={loadingNote}
                   >
                     <svg
@@ -1754,76 +1968,9 @@ export default function CalendarPage() {
                     </svg>
                   </button>
                 </div>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {noteModal.open && noteModal.mode === "edit" && (
-          <div className="fixed inset-0 z-40 flex items-center justify-center p-4">
-            <div className="w-full max-w-lg rounded-3xl border border-white/10 bg-sky-900/5 p-6 text-sky-950 shadow-md shadow-sky-950/10 backdrop-blur-2xl dark:bg-white/20 dark:text-white">
-              <h2 className="mb-2 text-xl font-semibold dark:text-white">
-                Editar nota: {noteModal.date}
-              </h2>
-              <input
-                type="text"
-                placeholder="Título"
-                value={form.title}
-                onChange={(e) =>
-                  setForm((f) => ({ ...f, title: e.target.value }))
-                }
-                disabled={loadingNote}
-                className={`mb-2 w-full rounded-2xl border border-sky-950/10 bg-white/10 px-3 py-2 outline-none dark:border-white/10 dark:bg-white/10 dark:text-white ${
-                  loadingNote ? "cursor-not-allowed opacity-50" : ""
-                }`}
-              />
-              <textarea
-                placeholder="Contenido"
-                value={form.content}
-                onChange={(e) =>
-                  setForm((f) => ({ ...f, content: e.target.value }))
-                }
-                disabled={loadingNote}
-                rows={4}
-                className={`mb-4 w-full rounded-2xl border border-sky-950/10 bg-white/10 px-3 py-2 outline-none dark:border-white/10 dark:bg-white/10 dark:text-white ${
-                  loadingNote ? "cursor-not-allowed opacity-50" : ""
-                }`}
-              />
-              <div className="flex justify-between">
-                <button
-                  onClick={updateNote}
-                  disabled={loadingNote}
-                  className={`rounded-full bg-sky-100 px-6 py-2 text-sky-950 shadow-sm shadow-sky-950/20 transition-transform hover:scale-95 active:scale-90 dark:bg-white/10 dark:text-white dark:backdrop-blur ${
-                    loadingNote
-                      ? "cursor-not-allowed bg-sky-100/80 text-sky-950/80 dark:text-white/50"
-                      : ""
-                  }`}
-                >
-                  {loadingNote ? "Guardando..." : "Guardar"}
-                </button>
-                <button
-                  onClick={() => setNoteModal((m) => ({ ...m, open: false }))}
-                  className="rounded-full bg-red-600 px-6 py-2 text-center text-red-100 shadow-sm shadow-red-950/20 transition-transform hover:scale-95 active:scale-90 dark:bg-red-800"
-                  disabled={loadingNote}
-                >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    fill="none"
-                    viewBox="0 0 24 24"
-                    strokeWidth={1.5}
-                    stroke="currentColor"
-                    className="size-6"
-                  >
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      d="M6 18 18 6M6 6l12 12"
-                    />
-                  </svg>
-                </button>
-              </div>
-            </div>
-          </div>
+              </>
+            )}
+          </dialog>
         )}
       </div>
     </ProtectedRoute>

@@ -7,15 +7,11 @@ import { useAuth } from "@/context/AuthContext";
 import { authFetch } from "@/utils/authFetch";
 import { formatMoneyInput, shouldPreferDotDecimal } from "@/utils/moneyInput";
 import {
-  IVA_RATE,
+  EXTRA_USER_PRICE_USD,
+  INCLUDED_USERS,
   PLAN_DATA,
   STORAGE_PLAN_DATA,
-  applyVat,
-  calcStorageAddon,
-  calcExtraUsersCost,
-  calcInfraCost,
-  calcMonthlyBaseWithVat,
-  calcVatFromTotal,
+  calcMonthlyTotal,
   type PlanKey,
 } from "@/lib/billing/pricing";
 
@@ -444,7 +440,7 @@ export default function BillingAdminCard({ agencyId }: Props) {
     "w-full cursor-pointer rounded-xl border border-white/10 bg-white/50 px-3 py-2 text-sm outline-none transition-colors hover:border-sky-400/40 focus:border-sky-400/50 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-white/10 dark:text-white";
 
   const monthlyBase = useMemo(() => {
-    return calcMonthlyBaseWithVat(config.plan_key, config.billing_users, {
+    return calcMonthlyTotal(config.plan_key, config.billing_users, {
       storageEnabled: hasStorageContract,
     });
   }, [config.plan_key, config.billing_users, hasStorageContract]);
@@ -452,27 +448,9 @@ export default function BillingAdminCard({ agencyId }: Props) {
     return calcTotals(monthlyBase, adjustments, new Date());
   }, [monthlyBase, adjustments]);
   const monthlyTotal = monthlyTotals.total;
-  const monthlyVat = useMemo(() => {
-    return calcVatFromTotal(monthlyTotal);
-  }, [monthlyTotal]);
-  const basePlanVat = useMemo(() => {
-    return applyVat(PLAN_DATA[config.plan_key].base);
-  }, [config.plan_key]);
-  const extraUsersVat = useMemo(() => {
-    return applyVat(calcExtraUsersCost(config.billing_users));
-  }, [config.billing_users]);
-  const infraVat = useMemo(() => {
-    return applyVat(calcInfraCost(config.billing_users));
-  }, [config.billing_users]);
   const storagePlan = useMemo(() => {
     return STORAGE_PLAN_DATA[config.plan_key];
   }, [config.plan_key]);
-  const storageAddonBase = useMemo(() => {
-    return calcStorageAddon(config.plan_key, hasStorageContract);
-  }, [config.plan_key, hasStorageContract]);
-  const storageAddonVat = useMemo(() => {
-    return applyVat(storageAddonBase);
-  }, [storageAddonBase]);
   const chargeDiscountValue = useMemo(() => {
     if (chargeDiscountMode === "percent") {
       const base = Number(chargeForm.base_amount_usd || 0);
@@ -504,9 +482,6 @@ export default function BillingAdminCard({ agencyId }: Props) {
     const base = Number(extraForm.amount_usd || 0);
     return Number.isFinite(base) ? base : 0;
   }, [extraForm.amount_usd]);
-  const extraVat = useMemo(() => {
-    return calcVatFromTotal(extraTotal);
-  }, [extraTotal]);
   const chargePaidAmountParsed = useMemo(() => {
     return parseMoneyInputValue(chargeForm.paid_amount);
   }, [chargeForm.paid_amount]);
@@ -1658,12 +1633,12 @@ export default function BillingAdminCard({ agencyId }: Props) {
                     Definir plan y usuarios
                   </h4>
                   <p className="text-xs text-sky-950/60 dark:text-white/60">
-                    Base mensual con IVA incluido. Ajusta usuarios cobrados y
-                    limite interno.
+                    {INCLUDED_USERS} usuarios incluidos y USD {EXTRA_USER_PRICE_USD}
+                    {" "}por cada usuario extra al mes. Impuestos incluidos.
                   </p>
                   <p className="mt-1 text-[11px] text-sky-950/60 dark:text-white/60">
                     {hasStorageContract
-                      ? `Storage activo (${storagePlan.label}): USD ${storagePlan.base} + IVA. Incluye ${formatStorageUnits(storagePlan.storage_gb)} + ${formatStorageUnits(storagePlan.transfer_gb)} de transferencia/mes.`
+                      ? `Almacenamiento opcional activo (${storagePlan.label}), incluido en el total. Incluye ${formatStorageUnits(storagePlan.storage_gb)} + ${formatStorageUnits(storagePlan.transfer_gb)} de transferencia/mes.`
                       : "El storage se factura por separado y solo aplica cuando esta activado en la seccion Storage."}
                   </p>
                 </div>
@@ -1770,38 +1745,11 @@ export default function BillingAdminCard({ agencyId }: Props) {
                 )}
 
                 <div className="rounded-xl border border-white/10 bg-white/30 p-3 text-xs text-sky-950/70 dark:bg-white/10 dark:text-white/70">
-                  <div className="flex justify-between">
-                    <span>Plan base</span>
-                    <span>{formatMoney(basePlanVat)}</span>
-                  </div>
-                  {hasStorageContract && (
-                    <div className="flex justify-between">
-                      <span>Storage ({storagePlan.label})</span>
-                      <span>{formatMoney(storageAddonVat)}</span>
-                    </div>
-                  )}
-                  <div className="flex justify-between">
-                    <span>Usuarios extra</span>
-                    <span>
-                      {formatMoney(extraUsersVat)}
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span>Infra</span>
-                    <span>{formatMoney(infraVat)}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span>Descuentos activos</span>
-                    <span>-{formatMoney(monthlyTotals.discountUsd)}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span>IVA incluido ({Math.round(IVA_RATE * 100)}%)</span>
-                    <span>{formatMoney(monthlyVat)}</span>
-                  </div>
-                  <div className="mt-2 flex justify-between font-medium">
+                  <div className="flex justify-between font-medium">
                     <span>Total mensual estimado</span>
                     <span>{formatMoney(monthlyTotal)}</span>
                   </div>
+                  <p className="mt-1">Impuestos incluidos.</p>
                 </div>
 
                 <div className="flex justify-end gap-2">
@@ -2106,8 +2054,8 @@ export default function BillingAdminCard({ agencyId }: Props) {
               </p>
               {hasStorageContract && (
                 <p className="text-[11px] text-sky-950/60 dark:text-white/60">
-                  Storage activo ({storagePlan.label}): USD {storagePlan.base} + IVA (
-                  {formatMoney(storageAddonVat)}), incluye{" "}
+                  Almacenamiento opcional activo ({storagePlan.label}), incluido
+                  en el total. Incluye{" "}
                   {formatStorageUnits(storagePlan.storage_gb)} +{" "}
                   {formatStorageUnits(storagePlan.transfer_gb)} de transferencia.
                 </p>
@@ -2207,9 +2155,7 @@ export default function BillingAdminCard({ agencyId }: Props) {
               </div>
 
               <p className="text-[11px] text-sky-950/60 dark:text-white/60">
-                Total USD actual: {formatMoney(chargeTotal)}. Se calcula como
-                base - descuento. IVA incluido:{" "}
-                {formatMoney(calcVatFromTotal(chargeTotal))}.
+                Total USD actual: {formatMoney(chargeTotal)}. Impuestos incluidos.
               </p>
 
               <div className="grid gap-3 md:grid-cols-2">
@@ -2587,8 +2533,7 @@ export default function BillingAdminCard({ agencyId }: Props) {
               </div>
 
               <p className="text-[11px] text-sky-950/60 dark:text-white/60">
-                Total USD actual: {formatMoney(extraTotal)}. IVA incluido:{" "}
-                {formatMoney(extraVat)}.
+                Total USD actual: {formatMoney(extraTotal)}. Impuestos incluidos.
               </p>
 
               <div className="grid gap-3 md:grid-cols-2">

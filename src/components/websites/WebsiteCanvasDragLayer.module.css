@@ -1,0 +1,137 @@
+.handle {
+  position: fixed;
+  z-index: 110;
+  width: 22px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 1px solid #cddde6;
+  border-radius: 5px;
+  background: #fff;
+  color: #537487;
+  box-shadow: 0 2px 5px #12354610;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+.handle:hover,
+.handle:focus-visible {
+  color: #02779c;
+  background: #edf7fc;
+  border-color: #7ebbd4;
+}
+.handle:focus-visible {
+  outline: 2px solid #0284c7;
+  outline-offset: 2px;
+}
+.handleLabel {
+  position: absolute;
+  left: 28px;
+  top: 0;
+  width: max-content;
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+  padding: 6px 9px;
+  border: 1px solid #dce7ed;
+  border-radius: 5px;
+  background: #fff;
+  color: #315361;
+  box-shadow: 0 3px 12px #12354610;
+  font:
+    11px var(--font-poppins),
+    sans-serif;
+  opacity: 0;
+  transition: opacity 100ms;
+}
+.handle:hover .handleLabel,
+.handle:focus-visible .handleLabel {
+  opacity: 1;
+}
+.grabbing {
+  cursor: grabbing;
+}
+.highlight {
+  position: fixed;
+  z-index: 80;
+  pointer-events: none;
+  outline: 2px solid #53a9ca;
+  outline-offset: -2px;
+  background: #1593c00b;
+  border-radius: 2px;
+}
+.invalidHighlight {
+  outline-color: #d79580;
+  background: #b7442209;
+}
+.marker {
+  position: fixed;
+  z-index: 90;
+  pointer-events: none;
+  background: #0284c7;
+  border-radius: 3px;
+  box-shadow: 0 0 0 2px #ffffffb3;
+}
+.noop {
+  background: #9ab2bf;
+}
+.ghost {
+  position: fixed;
+  z-index: 120;
+  pointer-events: none;
+  width: 250px;
+  display: grid;
+  gap: 4px;
+  padding: 10px 13px;
+  border: 1px solid #a8cadb;
+  border-radius: 8px;
+  background: #fff;
+  color: #1e485b;
+  box-shadow: 0 8px 26px #12354626;
+  font:
+    11px var(--font-poppins),
+    sans-serif;
+}
+.ghost strong {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.ghost span {
+  color: #64808e;
+  line-height: 1.5;
+}
+.ghost small {
+  font-size: 10px;
+  line-height: 1.6;
+  color: #7d939e;
+  border-top: 1px solid #e8eff3;
+  padding-top: 5px;
+}
+.invalid {
+  border-color: #d9ad9e;
+}
+.invalid span {
+  color: #9b634e;
+}
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+@media (prefers-reduced-motion: reduce) {
+  .handleLabel {
+    transition: none;
+  }
+}

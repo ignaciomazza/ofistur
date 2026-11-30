@@ -8,12 +8,16 @@ import {
 } from "@/lib/groups/apiShared";
 import { groupApiError } from "@/lib/groups/apiErrors";
 import prisma from "@/lib/prisma";
+import { getGroupFinancePermissions } from "@/lib/groups/financePermissions.server";
+import type { GroupFinancePermissions } from "@/lib/groups/financePermissions";
 import {
   parseDateInputInBuenosAires,
   toDateKeyInBuenosAiresLegacySafe,
 } from "@/lib/buenosAiresDate";
+export { normalizeCurrencyCode, toAmountNumber } from "@/lib/groups/currency";
 
 export type GroupFinanceContext = {
+  permissions: GroupFinancePermissions;
   auth: Awaited<ReturnType<typeof requireAuth>> extends infer T
     ? T extends null
       ? never
@@ -30,7 +34,11 @@ export type GroupFinanceContext = {
 export async function requireGroupFinanceContext(
   req: NextApiRequest,
   res: NextApiResponse,
-  opts: { write?: boolean } = {},
+  opts: {
+    write?: boolean;
+    groupId?: number;
+    operation?: "permissions" | "context" | "receipts" | "billing" | "operator_payments" | "payment_plans" | "summary";
+  } = {},
 ): Promise<GroupFinanceContext | null> {
   const auth = await requireAuth(req, res);
   if (!auth) return null;
@@ -47,7 +55,7 @@ export async function requireGroupFinanceContext(
     return null;
   }
 
-  const rawGroupId = Array.isArray(req.query.id) ? req.query.id[0] : req.query.id;
+  const rawGroupId = opts.groupId ?? (Array.isArray(req.query.id) ? req.query.id[0] : req.query.id);
   if (!rawGroupId) {
     groupApiError(res, 400, "El identificador de la grupal es inválido.", {
       code: "GROUP_ID_INVALID",
@@ -82,7 +90,25 @@ export async function requireGroupFinanceContext(
     return null;
   }
 
-  return { auth, group };
+  const permissions = await getGroupFinancePermissions(auth);
+  const operation = opts.operation ?? "context";
+  const allowed = operation === "permissions" || (
+    operation === "receipts" ? (opts.write ? permissions.receipts : permissions.receiptsRead)
+    : operation === "billing" ? permissions.billing
+    : operation === "operator_payments" ? permissions.operatorPayments
+    : operation === "payment_plans" ? permissions.paymentPlans
+    : operation === "summary" ? permissions.summary
+    : permissions.receiptsRead || permissions.billing || permissions.operatorPayments || permissions.paymentPlans
+  );
+  if (!allowed) {
+    groupApiError(res, 403, "No tenés permisos para esta operación financiera.", {
+      code: "GROUP_FINANCE_FORBIDDEN",
+      solution: "Solicitá el permiso correspondiente en la configuración de finanzas o reservas.",
+    });
+    return null;
+  }
+
+  return { auth, group, permissions };
 }
 
 export type ScopeFilter = {
@@ -115,16 +141,6 @@ export function parseOptionalPositiveInt(raw: unknown): number | null {
   return parsePositiveInt(raw);
 }
 
-export function normalizeCurrencyCode(raw: unknown): string {
-  const base = String(raw || "ARS")
-    .trim()
-    .toUpperCase();
-  if (!base) return "ARS";
-  if (["$", "AR$", "PES"].includes(base)) return "ARS";
-  if (["U$S", "US$", "USD$"].includes(base)) return "USD";
-  return base;
-}
-
 export function parseDateInput(raw: unknown): Date | null {
   if (typeof raw !== "string" || !raw.trim()) return null;
   return parseDateInputInBuenosAires(raw);
@@ -134,16 +150,6 @@ export function toDecimal(value: number | string): Prisma.Decimal {
   const parsed =
     typeof value === "number" ? value : Number(String(value).replace(",", "."));
   return new Prisma.Decimal(Number.isFinite(parsed) ? parsed : 0);
-}
-
-export function toAmountNumber(value: unknown): number {
-  if (typeof value === "number") return Number.isFinite(value) ? value : 0;
-  if (typeof value === "string") {
-    const parsed = Number(value);
-    return Number.isFinite(parsed) ? parsed : 0;
-  }
-  if (value instanceof Prisma.Decimal) return value.toNumber();
-  return 0;
 }
 
 export function isoDateKey(value: Date): string {

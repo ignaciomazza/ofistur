@@ -14,6 +14,10 @@ type Charge = {
   id_agency: number;
   idempotency_key: string | null;
   cycle_id: number | null;
+  base_amount_usd: number;
+  adjustments_total_usd: number;
+  total_usd: number;
+  amount_ars_due: number;
 };
 
 type Attempt = {
@@ -76,6 +80,9 @@ const txMock = {
   agencyBillingAdjustment: {
     findMany: vi.fn(async () => []),
   },
+  agencyStorageConfig: {
+    findUnique: vi.fn(async () => ({ enabled: false })),
+  },
   agencyBillingCycle: {
     findUnique: vi.fn(async ({ where }: { where: { agency_billing_cycle_unique: { subscription_id: number; anchor_date: Date } } }) =>
       cycles.find(
@@ -111,6 +118,10 @@ const txMock = {
         id_agency: Number(data.id_agency),
         idempotency_key: (data.idempotency_key as string | null) ?? null,
         cycle_id: (data.cycle_id as number | null) ?? null,
+        base_amount_usd: Number(data.base_amount_usd),
+        adjustments_total_usd: Number(data.adjustments_total_usd),
+        total_usd: Number(data.total_usd),
+        amount_ars_due: Number(data.amount_ars_due),
       };
       charges.push(row);
       return row;
@@ -153,31 +164,6 @@ vi.mock("@/lib/agencyCounters", () => ({
 vi.mock("@/services/billing/events", () => ({
   logBillingEvent: vi.fn(async () => undefined),
 }));
-vi.mock("@/services/collections/core/pricing", () => ({
-  buildCyclePricingSnapshot: vi.fn(async () => ({
-    planSnapshot: {
-      plan_key: "basico",
-      plan_label: "Basico",
-      billing_users: 3,
-      user_limit: null,
-      base_plan_usd: 20,
-    },
-    addonsSnapshot: [],
-    baseAmountUsd: 20,
-    addonsTotalUsd: 0,
-    preDiscountNetUsd: 20,
-    discountPct: 10,
-    discountAmountUsd: 2,
-    netAmountUsd: 18,
-    vatRate: 0.21,
-    vatAmountUsd: 3.78,
-    totalUsd: 21.78,
-    totalArs: 28314,
-    fxRateDate: new Date("2026-02-08T03:00:00.000Z"),
-    fxRateArsPerUsd: 1300,
-  })),
-}));
-
 describe("runAnchor idempotency", () => {
   beforeEach(() => {
     cycles = [];
@@ -204,5 +190,8 @@ describe("runAnchor idempotency", () => {
     expect(cycles).toHaveLength(1);
     expect(charges).toHaveLength(1);
     expect(attempts).toHaveLength(3);
+    expect(charges[0].total_usd).toBe(18);
+    expect(charges[0].amount_ars_due).toBe(23400);
+    expect(charges[0].base_amount_usd + charges[0].adjustments_total_usd).toBeCloseTo(18, 2);
   });
 });

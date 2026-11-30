@@ -1,10 +1,15 @@
-// src/components/groups/collections/GroupReceiptForm.tsx
 "use client";
+import ReceiptServiceAllocationSection from "@/components/receipts/receipt-form/ReceiptServiceAllocationSection";
+import { useManualServiceAllocations } from "@/hooks/receipts/useManualServiceAllocations";
+import { OPERATOR_CREDIT_METHOD as CREDIT_METHOD, VIRTUAL_OPERATOR_CREDIT_METHOD_ID as VIRTUAL_CREDIT_METHOD_ID, isOperatorCreditMethodName } from "@/lib/groups/groupReceiptMetadata";
+import { validateGroupReceiptServiceAllocations } from "@/lib/groups/receiptServiceAllocations";
+import { buildServiceAllocationAvailabilityByCurrency } from "@/utils/receipts/serviceAllocationBudget";
 
 import React, {
   FormEvent,
   useEffect,
   useMemo,
+  useRef,
   useState,
   useCallback,
 } from "react";
@@ -25,12 +30,12 @@ import type {
   SubmitResult,
   ReceiptPaymentFeeMode,
   ReceiptPaymentLine,
+  ReceiptServiceAllocationLine,
 } from "@/types/receipts";
 
 import {
   asArray,
   parseAmountInput,
-  resolveReceiptIdFrom,
 } from "@/utils/receipts/receiptForm";
 import { formatMoneyInput } from "@/utils/moneyInput";
 import { filterAccountsByCurrency } from "@/utils/receipts/accounts";
@@ -46,10 +51,6 @@ import { useGroupContextSearch } from "@/components/groups/collections/receipt-f
 import { useGroupReceiptSearch } from "@/components/groups/collections/receipt-form/hooks/useGroupReceiptSearch";
 import { useServicesForGroupContext } from "@/components/groups/collections/receipt-form/hooks/useServicesForGroupContext";
 
-import {
-  createCreditEntryForReceipt,
-  createFinanceEntryForReceipt,
-} from "@/services/receipts/entries";
 import { attachExistingReceipt } from "@/services/receipts/attach";
 
 import GroupReceiptHeader from "@/components/groups/collections/receipt-form/GroupReceiptHeader";
@@ -59,18 +60,12 @@ import GroupCreateReceiptFields from "@/components/groups/collections/receipt-fo
 
 type Mode = "agency" | "context";
 
-const CREDIT_METHOD = "Crédito operador";
-const VIRTUAL_CREDIT_METHOD_ID = 999_000_000;
-
-// 👇 Cambiá esto si tu endpoint es otro
 const CREDIT_ACCOUNTS_ENDPOINT = "/api/credit/account";
 
 type CreditAccountOption = {
   id_credit_account: number;
   name: string;
-  currency?: string; // "ARS" | "USD" ...
-  enabled?: boolean;
-  operator_id?: number;
+  currency: string;
 };
 
 type OperatorLite = {
@@ -117,6 +112,8 @@ type ReceiptForDebt = {
   payment_fee_amount?: number | string | null;
   payment_fee_currency?: string | null;
   serviceIds?: number[] | null;
+  service_allocations?: ReceiptServiceAllocationLine[];
+  service_allocations_enabled?: boolean;
   payments?: Array<{
     amount?: number | string | null;
     payment_currency?: string | null;
@@ -318,6 +315,9 @@ export interface ReceiptFormProps {
   lockedClientLabel?: string | null;
   initialPayments?: ReceiptPaymentLine[];
   initialPdfItems?: InitialGroupReceiptPdfItems;
+  initialServiceAllocations?: ReceiptServiceAllocationLine[];
+  serviceAllocationsEnabled?: boolean;
+  operatorCreditEnabled?: boolean;
 
   onSubmit: (payload: ReceiptPayload) => Promise<SubmitResult> | SubmitResult;
   onCancel?: () => void;
@@ -395,6 +395,9 @@ export default function GroupReceiptForm({
   lockedClientLabel = null,
   initialPayments = [],
   initialPdfItems = null,
+  initialServiceAllocations = [],
+  serviceAllocationsEnabled = false,
+  operatorCreditEnabled = !editingReceiptId,
   onSubmit,
   onCancel,
   enableAttachAction = false,
@@ -423,30 +426,34 @@ export default function GroupReceiptForm({
   const accountsTyped: FinanceAccount[] = accounts;
   const currenciesTyped: FinanceCurrency[] = currencies;
 
-  /* ===== Crédito: método ID real (si existe) o virtual (0) ===== */
-  const creditMethodId = useMemo(() => {
-    const m = paymentMethodsTyped.find(
-      (pm) => (pm.name || "").toLowerCase() === CREDIT_METHOD.toLowerCase(),
-    );
-    return m?.id_method ?? VIRTUAL_CREDIT_METHOD_ID;
-  }, [paymentMethodsTyped]);
-
+  const creditMethodId = paymentMethodsTyped.find((method) =>
+    isOperatorCreditMethodName(method.name),
+  )?.id_method ?? VIRTUAL_CREDIT_METHOD_ID;
+  const savedCreditMethodIds = useMemo(() => new Set(initialPayments.flatMap((line) =>
+    line.credit_account_id && line.payment_method_id != null ? [line.payment_method_id] : [],
+  )), [initialPayments]);
+  const isCreditMethod = useCallback((methodId: number | null) =>
+    methodId === VIRTUAL_CREDIT_METHOD_ID || methodId === creditMethodId ||
+    (methodId != null && savedCreditMethodIds.has(methodId)), [creditMethodId, savedCreditMethodIds]);
   const paymentMethodsUi = useMemo(() => {
-    const hasCreditInDb = paymentMethodsTyped.some(
-      (pm) => (pm.name || "").toLowerCase() === CREDIT_METHOD.toLowerCase(),
+    const methods = paymentMethodsTyped.filter((method) =>
+      !isCreditMethod(method.id_method) || (method.id_method === creditMethodId &&
+        (operatorCreditEnabled || initialPayments.some((line) => line.payment_method_id === method.id_method))),
     );
-
-    if (hasCreditInDb) return paymentMethodsTyped;
-
-    const virtualCredit = {
-      id_method: VIRTUAL_CREDIT_METHOD_ID,
-      name: CREDIT_METHOD,
-      requires_account: false,
-      enabled: true,
-    } as FinancePaymentMethod;
-
-    return [virtualCredit, ...paymentMethodsTyped];
-  }, [paymentMethodsTyped]);
+    const retainedCreditMethodIds = new Set([...savedCreditMethodIds].filter((id) => id !== creditMethodId));
+    if (
+      initialPayments.some((line) => line.payment_method_id === VIRTUAL_CREDIT_METHOD_ID) ||
+      (operatorCreditEnabled && creditMethodId === VIRTUAL_CREDIT_METHOD_ID)
+    ) {
+      retainedCreditMethodIds.add(VIRTUAL_CREDIT_METHOD_ID);
+    }
+    return [
+      ...Array.from(retainedCreditMethodIds, (id) => ({
+        id_method: id, name: CREDIT_METHOD, requires_account: false, enabled: true,
+      })),
+      ...methods,
+    ];
+  }, [paymentMethodsTyped, creditMethodId, initialPayments, isCreditMethod, operatorCreditEnabled, savedCreditMethodIds]);
 
   /* ===== Mode ===== */
   const forcedContextMode = !!contextId;
@@ -514,6 +521,13 @@ export default function GroupReceiptForm({
     () => services.filter((s) => serviceIdsForContext.includes(s.id_service)),
     [services, serviceIdsForContext],
   );
+
+  const serviceAdjustment = useManualServiceAllocations(
+    selectedServices,
+    initialServiceAllocations,
+  );
+  const showServiceAllocationSection =
+    !editingReceiptId || serviceAllocationsEnabled;
 
   const selectedContextDisplayId = useMemo(() => {
     if (!selectedContextId) return null;
@@ -637,21 +651,25 @@ export default function GroupReceiptForm({
         fee_mode:
           p.fee_mode === "FIXED" || p.fee_mode === "PERCENT"
             ? p.fee_mode
-            : !hasPerLineFee &&
-                idx === 0 &&
-                initialFeeAmount != null &&
-                initialFeeAmount > 0
+            : Number(p.fee_amount) > 0
               ? "FIXED"
-              : "NONE",
+              : !hasPerLineFee &&
+                  idx === 0 &&
+                  initialFeeAmount != null &&
+                  initialFeeAmount > 0
+                ? "FIXED"
+                : "NONE",
         fee_value:
           p.fee_mode === "FIXED" || p.fee_mode === "PERCENT"
             ? String(p.fee_value ?? 0)
-            : !hasPerLineFee &&
-                idx === 0 &&
-                initialFeeAmount != null &&
-                initialFeeAmount > 0
-              ? String(initialFeeAmount)
-              : "",
+            : Number(p.fee_amount) > 0
+              ? String(p.fee_amount)
+              : !hasPerLineFee &&
+                  idx === 0 &&
+                  initialFeeAmount != null &&
+                  initialFeeAmount > 0
+                ? String(initialFeeAmount)
+                : "",
         fee_label: normalizeReceiptAdjustmentLabel(
           p.fee_label ?? DEFAULT_RECEIPT_ADJUSTMENT_LABEL,
         ),
@@ -814,7 +832,9 @@ export default function GroupReceiptForm({
     const nextCurrency = normalizeCurrencyCodeLoose(currencyCode);
     setPaymentLines((prev) =>
       prev.map((l) =>
-        l.key === key ? { ...l, payment_currency: nextCurrency } : l,
+        l.key === key && l.payment_currency !== nextCurrency
+          ? { ...l, payment_currency: nextCurrency, credit_account_id: null }
+          : l,
       ),
     );
     setFreeCurrency(nextCurrency);
@@ -865,122 +885,82 @@ export default function GroupReceiptForm({
   const [loadingCreditAccountsByOperator, setLoadingCreditAccountsByOperator] =
     useState<Record<number, boolean>>({});
 
-  // si cambia moneda efectiva, limpiamos cache (para no mezclar cuentas por moneda)
+  const creditAccountRequests = useRef(new Map<number, Promise<CreditAccountOption[]>>());
+
   useEffect(() => {
+    creditAccountRequests.current = new Map();
     setCreditAccountsByOperator({});
     setLoadingCreditAccountsByOperator({});
-    setPaymentLines((prev) =>
-      prev.map((l) => ({ ...l, credit_account_id: null })),
-    );
-  }, [effectiveCurrency]);
+  }, [token]);
 
-  const fetchCreditAccountsForOperator = useCallback(
-    async (operatorId: number): Promise<CreditAccountOption[]> => {
-      if (!token) return [];
-      if (!operatorId || operatorId <= 0) return [];
+  const fetchCreditAccountsForOperator = useCallback((operatorId: number) => {
+    if (!token) return Promise.resolve([]);
+    const pending = creditAccountRequests.current;
+    const cached = pending.get(operatorId);
+    if (cached) return cached;
 
-      if (creditAccountsByOperator[operatorId]?.length)
-        return creditAccountsByOperator[operatorId];
-
-      if (loadingCreditAccountsByOperator[operatorId])
-        return creditAccountsByOperator[operatorId] ?? [];
-
-      setLoadingCreditAccountsByOperator((m) => ({ ...m, [operatorId]: true }));
-      try {
-        const qs = new URLSearchParams();
-        const cur = String(effectiveCurrency || "").toUpperCase();
-        qs.set("operator_id", String(operatorId));
-        qs.set("operatorId", String(operatorId)); // compat backend viejo
-        if (cur) qs.set("currency", cur);
-        qs.set("enabled", "true");
-
+    setLoadingCreditAccountsByOperator((byOperator) => ({ ...byOperator, [operatorId]: true }));
+    const request = (async () => {
+      const qs = new URLSearchParams({ operator_id: String(operatorId), enabled: "true", take: "100" });
+      const items: CreditAccountOption[] = [];
+      do {
         const res = await authFetch(
           `${CREDIT_ACCOUNTS_ENDPOINT}?${qs.toString()}`,
           { cache: "no-store" },
           token,
         );
-
-        const data = await safeJson<unknown>(res);
-
-        if (!res.ok) {
-          const msg =
-            isRecord(data) && typeof data["error"] === "string"
-              ? String(data["error"])
-              : isRecord(data) && typeof data["message"] === "string"
-                ? String(data["message"])
-                : "No se pudieron cargar las cuentas crédito.";
-          throw new Error(msg);
+        const data = await safeJson<{
+          items?: Array<{ id_credit_account: number; currency: string }>;
+          nextCursor?: number | null;
+          error?: string;
+        }>(res);
+        if (!res.ok) throw new Error(data?.error || "No se pudieron cargar las cuentas crédito.");
+        for (const account of data?.items ?? []) {
+          items.push({
+            id_credit_account: account.id_credit_account,
+            name: `Cuenta Nº ${account.id_credit_account}`,
+            currency: account.currency,
+          });
         }
-
-        const rawList: unknown[] = Array.isArray(data)
-          ? data
-          : isRecord(data) && Array.isArray(data["items"])
-            ? (data["items"] as unknown[])
-            : isRecord(data) && Array.isArray(data["accounts"])
-              ? (data["accounts"] as unknown[])
-              : [];
-
-        const items: CreditAccountOption[] = rawList
-          .filter(isRecord)
-          .map((x) => {
-            const id = Number(x["id_credit_account"]);
-            const rawName = typeof x["name"] === "string" ? x["name"] : "";
-
-            return {
-              id_credit_account: id,
-              name:
-                rawName && rawName.trim().length > 0
-                  ? rawName
-                  : `Cuenta Nº ${id}`,
-              currency:
-                typeof x["currency"] === "string"
-                  ? String(x["currency"])
-                  : undefined,
-              enabled:
-                typeof x["enabled"] === "boolean"
-                  ? Boolean(x["enabled"])
-                  : undefined,
-              operator_id:
-                typeof x["operator_id"] === "number"
-                  ? Number(x["operator_id"])
-                  : undefined,
-            };
-          })
-          .filter(
-            (a) =>
-              Number.isFinite(a.id_credit_account) && a.id_credit_account > 0,
-          );
-
-        const filtered = items.filter((a) => {
-          const okEnabled = a.enabled === undefined ? true : !!a.enabled;
-          const okCur = a.currency
-            ? String(a.currency).toUpperCase() ===
-              String(effectiveCurrency).toUpperCase()
-            : true;
-          return okEnabled && okCur;
-        });
-
-        setCreditAccountsByOperator((m) => ({ ...m, [operatorId]: filtered }));
-        return filtered;
-      } finally {
-        setLoadingCreditAccountsByOperator((m) => ({
-          ...m,
-          [operatorId]: false,
-        }));
+        if (!data?.nextCursor) break;
+        qs.set("cursor", String(data.nextCursor));
+      } while (true);
+      if (pending === creditAccountRequests.current) {
+        setCreditAccountsByOperator((byOperator) => ({ ...byOperator, [operatorId]: items }));
       }
-    },
-    [
-      token,
-      effectiveCurrency,
-      creditAccountsByOperator,
-      loadingCreditAccountsByOperator,
-    ],
-  );
+      return items;
+    })().catch((err) => {
+      pending.delete(operatorId);
+      if (pending === creditAccountRequests.current) {
+        toast.error(err instanceof Error ? err.message : "No se pudieron cargar las cuentas crédito.");
+      }
+      return [];
+    }).finally(() => {
+      if (pending === creditAccountRequests.current) {
+        setLoadingCreditAccountsByOperator((byOperator) => ({ ...byOperator, [operatorId]: false }));
+      }
+    });
+    pending.set(operatorId, request);
+    return request;
+  }, [token]);
+
+  const creditOperators = [...new Set(paymentLines.flatMap(({ operator_id }) => operator_id ? [operator_id] : []))]
+    .sort((a, b) => a - b).join(",");
+  useEffect(() => {
+    if (!visible || !operatorCreditEnabled || !creditOperators) return;
+    for (const id of creditOperators.split(",")) void fetchCreditAccountsForOperator(Number(id));
+  }, [visible, creditOperators, operatorCreditEnabled, fetchCreditAccountsForOperator]);
+
+  const creditAccountsForLine = (line: PaymentDraft) => {
+    const currency = normalizeCurrencyCodeLoose(line.payment_currency || effectiveCurrency);
+    return (creditAccountsByOperator[line.operator_id ?? 0] ?? []).filter(
+      (account) => account.currency === currency,
+    );
+  };
 
   const setPaymentLineMethod = (key: string, methodId: number | null) => {
     const method = paymentMethodsUi.find((m) => m.id_method === methodId);
-    const isCredit =
-      methodId != null && Number(methodId) === Number(creditMethodId);
+    const isCredit = isCreditMethod(methodId);
 
     setPaymentLines((prev) =>
       prev.map((l) => {
@@ -1042,37 +1022,6 @@ export default function GroupReceiptForm({
       ),
     );
 
-    if (!operatorId) return;
-
-    fetchCreditAccountsForOperator(operatorId)
-      .then((items) => {
-        const validIds = items.map((a) => a.id_credit_account);
-        setPaymentLines((prev) =>
-          prev.map((l) => {
-            if (l.key !== key) return l;
-            if (l.operator_id !== operatorId) return l;
-
-            const hasCurrent =
-              l.credit_account_id != null &&
-              validIds.includes(l.credit_account_id);
-
-            if (hasCurrent) return l;
-
-            if (items.length === 1) {
-              return { ...l, credit_account_id: items[0].id_credit_account };
-            }
-
-            return { ...l, credit_account_id: null };
-          }),
-        );
-      })
-      .catch((err) => {
-        toast.error(
-          err instanceof Error
-            ? err.message
-            : "Error cargando cuentas crédito.",
-        );
-      });
   };
 
   // aplicar sugeridos: ajusta la ÚLTIMA línea para que el total matchee
@@ -1251,12 +1200,10 @@ export default function GroupReceiptForm({
     [accountsTyped, currenciesTyped],
   );
 
-  const [agencyId, setAgencyId] = useState<number | null>(null);
   const [operators, setOperators] = useState<OperatorLite[]>([]);
 
   useEffect(() => {
     if (!token) {
-      setAgencyId(null);
       setOperators([]);
       return;
     }
@@ -1272,7 +1219,6 @@ export default function GroupReceiptForm({
         );
         const profileJson = await safeJson<{ id_agency?: number }>(profileRes);
         const ag = profileJson?.id_agency ?? null;
-        setAgencyId(ag ?? null);
 
         if (ag == null) {
           setOperators([]);
@@ -1319,8 +1265,7 @@ export default function GroupReceiptForm({
       if (!amt || amt <= 0) continue;
 
       const isCredit =
-        l.payment_method_id != null &&
-        Number(l.payment_method_id) === Number(creditMethodId);
+        isCreditMethod(l.payment_method_id);
 
       const m = paymentMethodsUi.find(
         (pm) => pm.id_method === l.payment_method_id,
@@ -1360,7 +1305,7 @@ export default function GroupReceiptForm({
     paymentMethodsUi,
     effectiveCurrency,
     paymentLineFeeByKey,
-    creditMethodId,
+    isCreditMethod,
   ]);
 
   /* ===== Conversión (opcional) ===== */
@@ -1484,6 +1429,22 @@ export default function GroupReceiptForm({
 
     const paidByServiceId: Record<number, number> = {};
     contextReceipts.forEach((receipt) => {
+      if (receipt.service_allocations?.length) {
+        for (const allocation of receipt.service_allocations) {
+          const service = serviceById.get(allocation.service_id);
+          if (
+            !service ||
+            normalizeCurrencyCodeLoose(service.currency) !==
+              normalizeCurrencyCodeLoose(allocation.service_currency)
+          )
+            continue;
+          paidByServiceId[allocation.service_id] =
+            (paidByServiceId[allocation.service_id] || 0) +
+            Number(allocation.amount_service);
+        }
+        return;
+      }
+      if (receipt.service_allocations_enabled) return;
       const refs = Array.isArray(receipt.serviceIds)
         ? Array.from(
             new Set(
@@ -1602,6 +1563,27 @@ export default function GroupReceiptForm({
     paymentsFeeByCurrency,
     effectiveCurrency,
   ]);
+
+  const allocationReceiptBudget = {
+    amount: paymentLines.reduce(
+      (sum, line) => sum + (parseAmountInput(line.amount) || 0),
+      0,
+    ),
+    amount_currency: effectiveCurrency,
+    payment_fee_amount: Object.values(paymentLineFeeByKey).reduce(
+      (sum, fee) => sum + fee,
+      0,
+    ),
+    base_amount: conversionEnabled ? parseAmountInput(baseAmount) : null,
+    base_currency: conversionEnabled ? baseCurrency : null,
+    payments: paymentLines.map((line) => ({
+      amount: parseAmountInput(line.amount) || 0,
+      payment_currency: line.payment_currency,
+      fee_amount: paymentLineFeeByKey[line.key] || 0,
+    })),
+  };
+  const paymentAvailableForAllocationByCurrency =
+    buildServiceAllocationAvailabilityByCurrency(allocationReceiptBudget);
 
   const debtByCurrency = useMemo(() => {
     const acc: Record<string, number> = {};
@@ -1764,8 +1746,7 @@ export default function GroupReceiptForm({
     } else {
       paymentLines.forEach((l, idx) => {
         const isCredit =
-          l.payment_method_id != null &&
-          Number(l.payment_method_id) === Number(creditMethodId);
+          isCreditMethod(l.payment_method_id);
 
         const m = paymentMethodsUi.find(
           (pm) => pm.id_method === l.payment_method_id,
@@ -1792,16 +1773,13 @@ export default function GroupReceiptForm({
         if (l.payment_method_id == null)
           e[`payment_method_${idx}`] = "Elegí método.";
 
-        if (isCredit) {
+        if (isCredit && operatorCreditEnabled) {
           const lineCurrencyForError = normalizeCurrencyCodeLoose(
             l.payment_currency || effectiveCurrency,
           );
           if (!l.operator_id) e[`payment_operator_${idx}`] = "Elegí operador.";
-          const accountsForOperator =
-            l.operator_id != null
-              ? creditAccountsByOperator[l.operator_id] || []
-              : [];
-          if (!l.credit_account_id) {
+          const accountsForOperator = creditAccountsForLine(l);
+          if (!l.credit_account_id && accountsForOperator.length !== 1) {
             e[`payment_credit_account_${idx}`] =
               accountsForOperator.length === 0
                 ? `El operador no tiene cuentas crédito en ${
@@ -1869,6 +1847,30 @@ export default function GroupReceiptForm({
     ) {
       e.pdf_items =
         "Cargá al menos un ítem manual, un texto libre, o desactivá la carga manual del PDF.";
+    }
+    if (showServiceAllocationSection && serviceAdjustment.enabled) {
+      if (!serviceAdjustment.lines.length)
+        e.service_allocations =
+          "Cargá al menos un monto por servicio o desactivá el ajuste.";
+      else
+        try {
+          validateGroupReceiptServiceAllocations({
+            raw: serviceAdjustment.lines,
+            selectedServiceIds: serviceIdsForContext,
+            services: selectedServices.map((service) => ({
+              id: service.id_service,
+              currency: service.currency,
+              operatorId: null,
+            })),
+            receipt: allocationReceiptBudget,
+            creditedByCurrency: currentPaidByCurrency,
+          });
+        } catch (error) {
+          e.service_allocations =
+            error instanceof Error
+              ? error.message
+              : "Revisá el ajuste por servicio.";
+        }
     }
     setErrors(e);
     if (Object.keys(e).length > 0) {
@@ -1938,7 +1940,7 @@ export default function GroupReceiptForm({
       .map((l): ReceiptPaymentLine => {
         const pmId =
           l.payment_method_id == null ? -1 : Number(l.payment_method_id);
-        const isCredit = pmId === Number(creditMethodId);
+        const isCredit = isCreditMethod(pmId);
         const feeValue = parseAmountInput(l.fee_value);
         const feeAmount = paymentLineFeeByKey[l.key] ?? calcPaymentLineFee(l);
         return {
@@ -1963,12 +1965,14 @@ export default function GroupReceiptForm({
               ? normalizeReceiptAdjustmentLabel(l.fee_label)
               : undefined,
           operator_id: l.operator_id ?? null,
-          credit_account_id: l.credit_account_id ?? null,
+          credit_account_id: l.credit_account_id ?? (isCredit && creditAccountsForLine(l).length === 1
+            ? creditAccountsForLine(l)[0].id_credit_account
+            : null),
         };
       })
       .filter((p) => {
         const pmId = Number(p.payment_method_id ?? NaN);
-        const isCredit = pmId === Number(creditMethodId);
+        const isCredit = isCreditMethod(pmId);
         return p.amount > 0 && (pmId > 0 || isCredit);
       });
 
@@ -1993,7 +1997,7 @@ export default function GroupReceiptForm({
     // para los campos legacy: preferí un pago real (>0), sino el primero (puede ser crédito)
     const primaryPayment =
       normalizedPayments.find(
-        (p) => p.payment_method_id !== Number(creditMethodId),
+        (p) => !isCreditMethod(p.payment_method_id),
       ) ??
       normalizedPayments[0] ??
       null;
@@ -2002,7 +2006,7 @@ export default function GroupReceiptForm({
       normalizedPayments.length === 1 ? normalizedPayments[0] : null;
 
     const singleMethodName = single
-      ? single.payment_method_id === Number(creditMethodId)
+      ? isCreditMethod(single.payment_method_id)
         ? CREDIT_METHOD
         : paymentMethodsUi.find((m) => m.id_method === single.payment_method_id)
             ?.name
@@ -2082,6 +2086,9 @@ export default function GroupReceiptForm({
           }
         : {}),
 
+      ...(showServiceAllocationSection
+        ? { serviceAllocations: serviceAdjustment.lines }
+        : {}),
       issue_date: issueDate || undefined,
       concept: normalizedConcept,
       amount: payloadAmount,
@@ -2117,112 +2124,8 @@ export default function GroupReceiptForm({
 
     setSubmitting(true);
     try {
-      const submitRes = await Promise.resolve(onSubmit(apiBody));
-      const rid = await resolveReceiptIdFrom(submitRes);
-
-      if (editingReceiptId) {
-        toast.success("Recibo actualizado correctamente.");
-        setVisible(false);
-        return;
-      }
-
-      if (!rid) {
-        toast.success(
-          "Recibo creado (sin Nº interno detectable para movimientos).",
-        );
-        setVisible(false);
-        return;
-      }
-
-      const creditEntryErrors: string[] = [];
-      const financeEntryErrors: string[] = [];
-
-      for (const [idx, p] of normalizedPayments.entries()) {
-        const lineLabel = `línea ${idx + 1}`;
-        const isCredit = p.payment_method_id === Number(creditMethodId);
-
-        if (isCredit) {
-          const opId = p.operator_id ?? null;
-          const caId = p.credit_account_id ?? null;
-
-          if (!opId) {
-            creditEntryErrors.push(
-              `Crédito operador (${lineLabel}): falta operador.`,
-            );
-          } else if (!caId) {
-            creditEntryErrors.push(
-              `Crédito operador (${lineLabel}): falta cuenta crédito.`,
-            );
-          } else {
-            try {
-              await createCreditEntryForReceipt({
-                token: token!,
-                receiptId: rid,
-                amount: p.amount,
-                currency: p.payment_currency || apiBody.amountCurrency || "ARS",
-                concept: apiBody.concept,
-                bookingId: selectedContextId ?? contextId ?? undefined,
-                operatorId: opId,
-                agencyId,
-                creditAccountId: caId,
-              });
-            } catch (err) {
-              creditEntryErrors.push(
-                `Crédito operador (${lineLabel}): ${
-                  err instanceof Error
-                    ? err.message
-                    : "error creando movimiento de crédito."
-                }`,
-              );
-            }
-          }
-        }
-
-        if (!isCredit && p.account_id != null) {
-          try {
-            await createFinanceEntryForReceipt({
-              token: token!,
-              accountId: p.account_id,
-              receiptId: rid,
-              amount: p.amount,
-              currency: p.payment_currency || apiBody.amountCurrency || "ARS",
-              concept: apiBody.concept,
-              bookingId: selectedContextId ?? contextId ?? undefined,
-              agencyId,
-            });
-          } catch (err) {
-            financeEntryErrors.push(
-              `Cuenta financiera (${lineLabel}): ${
-                err instanceof Error
-                  ? err.message
-                  : "error creando movimiento de cuenta."
-              }`,
-            );
-          }
-        }
-      }
-
-      if (creditEntryErrors.length || financeEntryErrors.length) {
-        const creditDetails = creditEntryErrors.join(" | ");
-        const financeDetails = financeEntryErrors.join(" | ");
-
-        if (creditEntryErrors.length && financeEntryErrors.length) {
-          toast.warn(
-            `Recibo creado, pero hubo problemas al impactar movimientos de crédito y de cuenta financiera: ${creditDetails} | ${financeDetails}`,
-          );
-        } else if (creditEntryErrors.length) {
-          toast.warn(
-            `Recibo creado, pero no se pudieron impactar movimientos de crédito operador: ${creditDetails}`,
-          );
-        } else {
-          toast.warn(
-            `Recibo creado, pero no se pudieron impactar movimientos de cuenta financiera: ${financeDetails}`,
-          );
-        }
-      } else {
-        toast.success("Recibo creado correctamente.");
-      }
-
+      await onSubmit(apiBody);
+      toast.success(editingReceiptId ? "Recibo actualizado correctamente." : "Recibo creado correctamente.");
       setVisible(false);
     } catch (err) {
       toast.error(
@@ -2322,7 +2225,7 @@ export default function GroupReceiptForm({
               {action === "create" && (
                 <GroupCreateReceiptFields
                   token={token}
-                  creditMethodId={creditMethodId}
+                  isCreditMethod={isCreditMethod}
                   issueDate={issueDate}
                   setIssueDate={setIssueDate}
                   clientsCount={clientsCount}
@@ -2394,6 +2297,24 @@ export default function GroupReceiptForm({
                   setCounterAmount={setCounterAmount}
                   counterCurrency={counterCurrency}
                   setCounterCurrency={setCounterCurrency}
+                  serviceAllocationSection={
+                    <ReceiptServiceAllocationSection
+                      {...serviceAdjustment.section}
+                      showServiceAllocationSection={
+                        showServiceAllocationSection
+                      }
+                      allocationPaymentCurrencyOptions={Object.keys(
+                        paymentAvailableForAllocationByCurrency,
+                      )}
+                      paymentAvailableForAllocationByCurrency={
+                        paymentAvailableForAllocationByCurrency
+                      }
+                      currencies={currenciesTyped}
+                      effectiveCurrency={effectiveCurrency}
+                      formatNum={formatNum}
+                      errors={errors}
+                    />
+                  }
                   errors={errors}
                 />
               )}

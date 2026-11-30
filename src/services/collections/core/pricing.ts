@@ -2,7 +2,7 @@ import type { Prisma } from "@prisma/client";
 import type { BillingMethodType } from "@prisma/client";
 import { getBillingConfig } from "@/lib/billingConfig";
 import {
-  calcMonthlyBase,
+  calcMonthlyTotal,
   isPlanKey,
   normalizeUsersCount,
   PLAN_DATA,
@@ -29,6 +29,7 @@ type AddonSnapshot = {
   currency: string | null;
   value: number;
   computed_usd: number;
+  computed_total_usd: number;
   applied: boolean;
   reason: string | null;
 };
@@ -143,14 +144,18 @@ export async function buildCyclePricingSnapshot(
       ? billingConfig.plan_key
       : "basico";
   const billingUsers = normalizeUsersCount(billingConfig?.billing_users ?? 3);
-  const basePlanUsd = round2(
-    calcMonthlyBase(planKey, billingUsers, {
+  const vatRate = Number.isFinite(config.defaultVatRate) ? config.defaultVatRate : 0.21;
+  const monthlyTotalUsd = round2(
+    calcMonthlyTotal(planKey, billingUsers, {
       storageEnabled: Boolean(storageConfig?.enabled),
+      vatRate,
     }),
   );
+  const basePlanUsd = round2(monthlyTotalUsd / (1 + vatRate));
 
   const addonsSnapshot: AddonSnapshot[] = adjustments.map((item) => {
-    const computed = adjustmentToUsd(basePlanUsd, {
+    // Adjustments use final prices, matching the manual billing estimate.
+    const computed = adjustmentToUsd(monthlyTotalUsd, {
       kind: item.kind,
       mode: item.mode,
       value: item.value,
@@ -164,17 +169,20 @@ export async function buildCyclePricingSnapshot(
       mode: item.mode,
       currency: item.currency,
       value: Number(item.value || 0),
-      computed_usd: computed.amount,
+      computed_usd: round2(computed.amount / (1 + vatRate)),
+      computed_total_usd: computed.amount,
       applied: computed.applied,
       reason: computed.reason,
     };
   });
 
-  const addonsTotalUsd = round2(
-    addonsSnapshot.reduce((acc, item) => acc + item.computed_usd, 0),
+  const addonsTotalWithVatUsd = round2(
+    addonsSnapshot.reduce((acc, item) => acc + item.computed_total_usd, 0),
   );
 
-  const preDiscountNetUsd = Math.max(0, round2(basePlanUsd + addonsTotalUsd));
+  const preDiscountTotalUsd = Math.max(0, round2(monthlyTotalUsd + addonsTotalWithVatUsd));
+  const preDiscountNetUsd = round2(preDiscountTotalUsd / (1 + vatRate));
+  const addonsTotalUsd = round2(preDiscountNetUsd - basePlanUsd);
 
   const discountPct =
     input.methodType === "DIRECT_DEBIT_CBU_GALICIA"
@@ -185,12 +193,12 @@ export async function buildCyclePricingSnapshot(
         )
       : 0;
 
-  const discountAmountUsd = round2((preDiscountNetUsd * discountPct) / 100);
-  const netAmountUsd = Math.max(0, round2(preDiscountNetUsd - discountAmountUsd));
-
-  const vatRate = Number.isFinite(config.defaultVatRate) ? config.defaultVatRate : 0.21;
-  const vatAmountUsd = round2(netAmountUsd * vatRate);
-  const totalUsd = round2(netAmountUsd + vatAmountUsd);
+  const discountTotalUsd = round2((preDiscountTotalUsd * discountPct) / 100);
+  // Freeze the final amount first, then extract tax so rounding never changes the price.
+  const totalUsd = Math.max(0, round2(preDiscountTotalUsd - discountTotalUsd));
+  const netAmountUsd = round2(totalUsd / (1 + vatRate));
+  const discountAmountUsd = round2(preDiscountNetUsd - netAmountUsd);
+  const vatAmountUsd = round2(totalUsd - netAmountUsd);
   const totalArs = round2(totalUsd * input.fxRateArsPerUsd);
 
   return {

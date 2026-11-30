@@ -1,6 +1,12 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import ProtectedRoute from "@/components/ProtectedRoute";
 import Spinner from "@/components/Spinner";
 import Link from "next/link";
@@ -25,9 +31,10 @@ import {
 } from "@/utils/csv";
 import ExportSheetButton from "@/components/ui/ExportSheetButton";
 import DetailedBalancesPanel from "@/components/balances/DetailedBalancesPanel";
-import {
-  buildServiceFinancialRows,
-} from "@/app/balances/serviceRows";
+import OperationOriginSelect from "@/components/finance/OperationOriginSelect";
+import GroupFinancialReport from "@/components/groups/finance/GroupFinancialReport";
+import type { OperationOrigin } from "@/lib/operationOrigin";
+import { buildServiceFinancialRows } from "@/app/balances/serviceRows";
 
 /* ================= Tipos ================= */
 
@@ -431,6 +438,7 @@ const OPERATOR_STATUSES = ["Pendiente", "Pago"];
 /* ================= Page ================= */
 export default function BalancesPage() {
   const { token, role: ctxRole } = useAuth();
+  const [origin, setOrigin] = useState<OperationOrigin>("standard");
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
   const role = useMemo(
     () => (ctxRole || currentUser?.role || "").toLowerCase(),
@@ -788,7 +796,10 @@ export default function BalancesPage() {
     (b: Booking, saleTotals: Record<CurrencyCode, number>) => {
       const costTotals: Record<CurrencyCode, number> = { ARS: 0, USD: 0 };
       const taxTotals: Record<CurrencyCode, number> = { ARS: 0, USD: 0 };
-      const grossIncomeTaxTotals: Record<CurrencyCode, number> = { ARS: 0, USD: 0 };
+      const grossIncomeTaxTotals: Record<CurrencyCode, number> = {
+        ARS: 0,
+        USD: 0,
+      };
 
       b.services.forEach((s) => {
         const cur = normCurrency(s.currency);
@@ -956,10 +967,14 @@ export default function BalancesPage() {
           ) ?? "";
         const serviceRetDateKey =
           toDateKeyInBuenosAiresLegacySafe(
-            typeof service.return_date === "string" ? service.return_date : null,
+            typeof service.return_date === "string"
+              ? service.return_date
+              : null,
           ) ?? "";
         const serviceIdPart =
-          service.agency_service_id ?? service.id_service ?? service.serviceIndex;
+          service.agency_service_id ??
+          service.id_service ??
+          service.serviceIndex;
 
         return {
           _rowKey: `service-${booking.id_booking}-${serviceIdPart}-${service.serviceIndex}`,
@@ -1119,7 +1134,9 @@ export default function BalancesPage() {
     try {
       const rawBooking = localStorage.getItem(STORAGE_KEY_COLS_BOOKING);
       if (rawBooking) {
-        const parsedBooking = JSON.parse(rawBooking) as { visible?: VisibleKey[] };
+        const parsedBooking = JSON.parse(rawBooking) as {
+          visible?: VisibleKey[];
+        };
         if (Array.isArray(parsedBooking.visible)) {
           setVisibleBooking(parsedBooking.visible);
         }
@@ -1127,7 +1144,9 @@ export default function BalancesPage() {
 
       const rawService = localStorage.getItem(STORAGE_KEY_COLS_SERVICE);
       if (rawService) {
-        const parsedService = JSON.parse(rawService) as { visible?: VisibleKey[] };
+        const parsedService = JSON.parse(rawService) as {
+          visible?: VisibleKey[];
+        };
         if (Array.isArray(parsedService.visible)) {
           setVisibleService(parsedService.visible);
         }
@@ -1166,7 +1185,8 @@ export default function BalancesPage() {
     () => columnsForMode.filter((col) => col.always).map((col) => col.key),
     [columnsForMode],
   );
-  const visibleCurrent = viewMode === "booking" ? visibleBooking : visibleService;
+  const visibleCurrent =
+    viewMode === "booking" ? visibleBooking : visibleService;
   const visibleCols = useMemo(
     () =>
       columnsForMode.filter(
@@ -1206,7 +1226,12 @@ export default function BalancesPage() {
         keys:
           viewMode === "booking"
             ? ["clientStatus", "operatorStatus", "creation_date", "travel"]
-            : ["clientStatus", "operatorStatus", "creation_date", "service_travel"],
+            : [
+                "clientStatus",
+                "operatorStatus",
+                "creation_date",
+                "service_travel",
+              ],
       },
       ...(viewMode === "service"
         ? ([
@@ -1225,7 +1250,13 @@ export default function BalancesPage() {
       {
         id: "amounts",
         title: "Montos",
-        keys: ["sale_total", "cost_total", "paid_total", "debt_total", "operator_debt"],
+        keys: [
+          "sale_total",
+          "cost_total",
+          "paid_total",
+          "debt_total",
+          "operator_debt",
+        ],
       },
       {
         id: "taxes",
@@ -1360,150 +1391,152 @@ export default function BalancesPage() {
 
   const compareRowsByCurrentSort = useCallback(
     (a: BalanceRow, b: BalanceRow) => {
-    const dirMul = sortDir === "asc" ? 1 : -1;
-    let va: number | string = 0;
-    let vb: number | string = 0;
+      const dirMul = sortDir === "asc" ? 1 : -1;
+      let va: number | string = 0;
+      let vb: number | string = 0;
 
-    switch (sortKey) {
-      case "id_booking":
-        va = a.agency_booking_id ?? a.id_booking;
-        vb = b.agency_booking_id ?? b.id_booking;
-        break;
-      case "titular":
-        va = a._titularFull || "";
-        vb = b._titularFull || "";
-        break;
-      case "owner":
-        va = a._ownerFull || "";
-        vb = b._ownerFull || "";
-        break;
-      case "clientStatus":
-        va = a.clientStatus || "";
-        vb = b.clientStatus || "";
-        break;
-      case "operatorStatus":
-        va = a.operatorStatus || "";
-        vb = b.operatorStatus || "";
-        break;
-      case "creation_date":
-        va = toDateKeyInBuenosAiresLegacySafe(a.creation_date) ?? "";
-        vb = toDateKeyInBuenosAiresLegacySafe(b.creation_date) ?? "";
-        break;
-      case "travel":
-        va = a._depDateKey || "";
-        vb = b._depDateKey || "";
-        break;
-      case "service_type":
-        va = isServiceRow(a) ? a._serviceType || "" : "";
-        vb = isServiceRow(b) ? b._serviceType || "" : "";
-        break;
-      case "service_description":
-        va = isServiceRow(a) ? a._serviceDescription || "" : "";
-        vb = isServiceRow(b) ? b._serviceDescription || "" : "";
-        break;
-      case "service_reference":
-        va = isServiceRow(a) ? a._serviceReference || "" : "";
-        vb = isServiceRow(b) ? b._serviceReference || "" : "";
-        break;
-      case "service_operator":
-        va = isServiceRow(a) ? a._serviceOperator || "" : "";
-        vb = isServiceRow(b) ? b._serviceOperator || "" : "";
-        break;
-      case "service_travel":
-        va = isServiceRow(a) ? a._serviceDepDateKey || "" : "";
-        vb = isServiceRow(b) ? b._serviceDepDateKey || "" : "";
-        break;
-      case "sale_total":
-        va = (a._saleNoInt.ARS || 0) * 1e6 + (a._saleNoInt.USD || 0);
-        vb = (b._saleNoInt.ARS || 0) * 1e6 + (b._saleNoInt.USD || 0);
-        break;
-      case "cost_total":
-        va = (a._cost.ARS || 0) * 1e6 + (a._cost.USD || 0);
-        vb = (b._cost.ARS || 0) * 1e6 + (b._cost.USD || 0);
-        break;
-      case "paid_total":
-        va = (a._paid.ARS || 0) * 1e6 + (a._paid.USD || 0);
-        vb = (b._paid.ARS || 0) * 1e6 + (b._paid.USD || 0);
-        break;
-      case "debt_total":
-        va = (a._debt.ARS || 0) * 1e6 + (a._debt.USD || 0);
-        vb = (b._debt.ARS || 0) * 1e6 + (b._debt.USD || 0);
-        break;
-      case "operator_debt":
-        va = (a._operatorDebt.ARS || 0) * 1e6 + (a._operatorDebt.USD || 0);
-        vb = (b._operatorDebt.ARS || 0) * 1e6 + (b._operatorDebt.USD || 0);
-        break;
-      case "tax_iva21":
-        va = getTaxFieldSum(a, "iva21");
-        vb = getTaxFieldSum(b, "iva21");
-        break;
-      case "tax_iva105":
-        va = getTaxFieldSum(a, "iva105");
-        vb = getTaxFieldSum(b, "iva105");
-        break;
-      case "tax_iva21_comm":
-        va = getTaxFieldSum(a, "iva21Comm");
-        vb = getTaxFieldSum(b, "iva21Comm");
-        break;
-      case "tax_iva105_comm":
-        va = getTaxFieldSum(a, "iva105Comm");
-        vb = getTaxFieldSum(b, "iva105Comm");
-        break;
-      case "tax_base21":
-        va = getTaxFieldSum(a, "base21");
-        vb = getTaxFieldSum(b, "base21");
-        break;
-      case "tax_base105":
-        va = getTaxFieldSum(a, "base105");
-        vb = getTaxFieldSum(b, "base105");
-        break;
-      case "tax_exento":
-        va = getTaxFieldSum(a, "exento");
-        vb = getTaxFieldSum(b, "exento");
-        break;
-      case "tax_otros":
-        va = getTaxFieldSum(a, "otros");
-        vb = getTaxFieldSum(b, "otros");
-        break;
-      case "tax_noComp":
-        va = getTaxFieldSum(a, "noComp");
-        vb = getTaxFieldSum(b, "noComp");
-        break;
-      case "tax_transf":
-        va = getTaxFieldSum(a, "transf");
-        vb = getTaxFieldSum(b, "transf");
-        break;
-      case "tax_cardBase":
-        va = getTaxFieldSum(a, "cardIntBase");
-        vb = getTaxFieldSum(b, "cardIntBase");
-        break;
-      case "tax_cardIVA":
-        va = getTaxFieldSum(a, "cardIntIVA");
-        vb = getTaxFieldSum(b, "cardIntIVA");
-        break;
-      case "tax_commNoVAT":
-        va = getTaxFieldSum(a, "commSinIVA");
-        vb = getTaxFieldSum(b, "commSinIVA");
-        break;
-      case "tax_commNet":
-        va = getTaxFieldSum(a, "commNet");
-        vb = getTaxFieldSum(b, "commNet");
-        break;
-      case "tax_commWithVAT":
-        va = getTaxFieldSum(a, "commWithVAT");
-        vb = getTaxFieldSum(b, "commWithVAT");
-        break;
-      case "tax_total":
-        va = getTaxFieldSum(a, "total");
-        vb = getTaxFieldSum(b, "total");
-        break;
-    }
+      switch (sortKey) {
+        case "id_booking":
+          va = a.agency_booking_id ?? a.id_booking;
+          vb = b.agency_booking_id ?? b.id_booking;
+          break;
+        case "titular":
+          va = a._titularFull || "";
+          vb = b._titularFull || "";
+          break;
+        case "owner":
+          va = a._ownerFull || "";
+          vb = b._ownerFull || "";
+          break;
+        case "clientStatus":
+          va = a.clientStatus || "";
+          vb = b.clientStatus || "";
+          break;
+        case "operatorStatus":
+          va = a.operatorStatus || "";
+          vb = b.operatorStatus || "";
+          break;
+        case "creation_date":
+          va = toDateKeyInBuenosAiresLegacySafe(a.creation_date) ?? "";
+          vb = toDateKeyInBuenosAiresLegacySafe(b.creation_date) ?? "";
+          break;
+        case "travel":
+          va = a._depDateKey || "";
+          vb = b._depDateKey || "";
+          break;
+        case "service_type":
+          va = isServiceRow(a) ? a._serviceType || "" : "";
+          vb = isServiceRow(b) ? b._serviceType || "" : "";
+          break;
+        case "service_description":
+          va = isServiceRow(a) ? a._serviceDescription || "" : "";
+          vb = isServiceRow(b) ? b._serviceDescription || "" : "";
+          break;
+        case "service_reference":
+          va = isServiceRow(a) ? a._serviceReference || "" : "";
+          vb = isServiceRow(b) ? b._serviceReference || "" : "";
+          break;
+        case "service_operator":
+          va = isServiceRow(a) ? a._serviceOperator || "" : "";
+          vb = isServiceRow(b) ? b._serviceOperator || "" : "";
+          break;
+        case "service_travel":
+          va = isServiceRow(a) ? a._serviceDepDateKey || "" : "";
+          vb = isServiceRow(b) ? b._serviceDepDateKey || "" : "";
+          break;
+        case "sale_total":
+          va = (a._saleNoInt.ARS || 0) * 1e6 + (a._saleNoInt.USD || 0);
+          vb = (b._saleNoInt.ARS || 0) * 1e6 + (b._saleNoInt.USD || 0);
+          break;
+        case "cost_total":
+          va = (a._cost.ARS || 0) * 1e6 + (a._cost.USD || 0);
+          vb = (b._cost.ARS || 0) * 1e6 + (b._cost.USD || 0);
+          break;
+        case "paid_total":
+          va = (a._paid.ARS || 0) * 1e6 + (a._paid.USD || 0);
+          vb = (b._paid.ARS || 0) * 1e6 + (b._paid.USD || 0);
+          break;
+        case "debt_total":
+          va = (a._debt.ARS || 0) * 1e6 + (a._debt.USD || 0);
+          vb = (b._debt.ARS || 0) * 1e6 + (b._debt.USD || 0);
+          break;
+        case "operator_debt":
+          va = (a._operatorDebt.ARS || 0) * 1e6 + (a._operatorDebt.USD || 0);
+          vb = (b._operatorDebt.ARS || 0) * 1e6 + (b._operatorDebt.USD || 0);
+          break;
+        case "tax_iva21":
+          va = getTaxFieldSum(a, "iva21");
+          vb = getTaxFieldSum(b, "iva21");
+          break;
+        case "tax_iva105":
+          va = getTaxFieldSum(a, "iva105");
+          vb = getTaxFieldSum(b, "iva105");
+          break;
+        case "tax_iva21_comm":
+          va = getTaxFieldSum(a, "iva21Comm");
+          vb = getTaxFieldSum(b, "iva21Comm");
+          break;
+        case "tax_iva105_comm":
+          va = getTaxFieldSum(a, "iva105Comm");
+          vb = getTaxFieldSum(b, "iva105Comm");
+          break;
+        case "tax_base21":
+          va = getTaxFieldSum(a, "base21");
+          vb = getTaxFieldSum(b, "base21");
+          break;
+        case "tax_base105":
+          va = getTaxFieldSum(a, "base105");
+          vb = getTaxFieldSum(b, "base105");
+          break;
+        case "tax_exento":
+          va = getTaxFieldSum(a, "exento");
+          vb = getTaxFieldSum(b, "exento");
+          break;
+        case "tax_otros":
+          va = getTaxFieldSum(a, "otros");
+          vb = getTaxFieldSum(b, "otros");
+          break;
+        case "tax_noComp":
+          va = getTaxFieldSum(a, "noComp");
+          vb = getTaxFieldSum(b, "noComp");
+          break;
+        case "tax_transf":
+          va = getTaxFieldSum(a, "transf");
+          vb = getTaxFieldSum(b, "transf");
+          break;
+        case "tax_cardBase":
+          va = getTaxFieldSum(a, "cardIntBase");
+          vb = getTaxFieldSum(b, "cardIntBase");
+          break;
+        case "tax_cardIVA":
+          va = getTaxFieldSum(a, "cardIntIVA");
+          vb = getTaxFieldSum(b, "cardIntIVA");
+          break;
+        case "tax_commNoVAT":
+          va = getTaxFieldSum(a, "commSinIVA");
+          vb = getTaxFieldSum(b, "commSinIVA");
+          break;
+        case "tax_commNet":
+          va = getTaxFieldSum(a, "commNet");
+          vb = getTaxFieldSum(b, "commNet");
+          break;
+        case "tax_commWithVAT":
+          va = getTaxFieldSum(a, "commWithVAT");
+          vb = getTaxFieldSum(b, "commWithVAT");
+          break;
+        case "tax_total":
+          va = getTaxFieldSum(a, "total");
+          vb = getTaxFieldSum(b, "total");
+          break;
+      }
 
-    if (typeof va === "string" && typeof vb === "string") {
-      return va.localeCompare(vb, "es") * dirMul;
-    }
-    return ((va as number) - (vb as number)) * dirMul;
-  }, [sortDir, sortKey]);
+      if (typeof va === "string" && typeof vb === "string") {
+        return va.localeCompare(vb, "es") * dirMul;
+      }
+      return ((va as number) - (vb as number)) * dirMul;
+    },
+    [sortDir, sortKey],
+  );
 
   const sortRowsByCurrentSort = useCallback(
     (rows: BalanceRow[]) => [...rows].sort(compareRowsByCurrentSort),
@@ -1632,8 +1665,7 @@ export default function BalancesPage() {
           token || undefined,
         );
         const json: BookingsAPI = await res.json();
-        if (!res.ok)
-          throw new Error(json?.error || "Error al cargar totales");
+        if (!res.ok) throw new Error(json?.error || "Error al cargar totales");
 
         const items = Array.isArray(json.items) ? json.items : [];
 
@@ -1727,10 +1759,7 @@ export default function BalancesPage() {
 
   /* ---------- Helpers de impuestos para UI / CSV ---------- */
 
-  function formatTaxField(
-    b: BalanceRow,
-    field: keyof TaxBucket,
-  ): string {
+  function formatTaxField(b: BalanceRow, field: keyof TaxBucket): string {
     const parts: string[] = [];
     for (const code of TAX_CURRENCIES) {
       const bucket = b._taxByCurrency[code];
@@ -1759,9 +1788,10 @@ export default function BalancesPage() {
 
   const formatCurrencyTotals = useCallback(
     (values: Record<CurrencyCode, number>) =>
-      (
-        [values.ARS ? fmtARS(values.ARS) : "", values.USD ? fmtUSD(values.USD) : ""]
-      )
+      [
+        values.ARS ? fmtARS(values.ARS) : "",
+        values.USD ? fmtUSD(values.USD) : "",
+      ]
         .filter(Boolean)
         .join(" y ") || "—",
     [fmtARS, fmtUSD],
@@ -1859,9 +1889,15 @@ export default function BalancesPage() {
     if (exportingCsv) return;
     setExportingCsv(true);
     try {
-      const textColumns = visibleCols.filter((col) => !isNumericColumnKey(col.key));
-      const numericColumns = visibleCols.filter((col) => isNumericColumnKey(col.key));
-      const numericKeys = numericColumns.map((col) => col.key as NumericColumnKey);
+      const textColumns = visibleCols.filter(
+        (col) => !isNumericColumnKey(col.key),
+      );
+      const numericColumns = visibleCols.filter((col) =>
+        isNumericColumnKey(col.key),
+      );
+      const numericKeys = numericColumns.map(
+        (col) => col.key as NumericColumnKey,
+      );
       const headers = [
         ...textColumns.map((col) => col.label),
         "Moneda",
@@ -1909,7 +1945,9 @@ export default function BalancesPage() {
         const currencies = getExportCurrencies(row, numericKeys);
         for (const currency of currencies) {
           const rowCells: CsvRowCell[] = [
-            ...textColumns.map((col) => ({ value: toTextCellValue(col.key, row) })),
+            ...textColumns.map((col) => ({
+              value: toTextCellValue(col.key, row),
+            })),
             { value: currency },
             ...numericColumns.map((col) => {
               const key = col.key as NumericColumnKey;
@@ -1995,8 +2033,41 @@ export default function BalancesPage() {
   return (
     <ProtectedRoute>
       <div>
+        {origin === "groups" ? (
+          <h1 className="mb-4 text-xl font-semibold">Saldos grupales</h1>
+        ) : null}
+        <div className="mb-4">
+          <OperationOriginSelect value={origin} onChange={setOrigin} />
+        </div>
+        {appliedListQuery ? (
+          <GroupFinancialReport
+            token={token}
+            origin={origin}
+            context="balances"
+            query={appliedListQuery}
+            standardReady={!!kpisForHeader && !fullKpisLoading}
+            standard={Object.fromEntries(
+              (["ARS", "USD"] as const).map((currency) => [
+                currency,
+                {
+                  sale: kpisForHeader?.sale[currency] ?? 0,
+                  paid: kpisForHeader?.paid[currency] ?? 0,
+                  balance: kpisForHeader?.debt[currency] ?? 0,
+                },
+              ]),
+            )}
+          />
+        ) : null}
+        {origin === "all" ? (
+          <p className="mb-3 text-sm font-semibold">
+            Detalle y exportación de reservas habituales
+          </p>
+        ) : null}
         {/* Title + KPIs */}
-        <div className="mb-6 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+        <div
+          style={origin === "groups" ? { display: "none" } : undefined}
+          className="mb-6 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between"
+        >
           <div>
             <h1 className="text-xl font-semibold text-sky-950 dark:text-white">
               Saldos / Reservas
@@ -2105,7 +2176,10 @@ export default function BalancesPage() {
 
         {/* Toolbar */}
         <div className="mb-6 flex flex-wrap items-center gap-4">
-          <div className="flex items-center gap-1 rounded-3xl border border-white/30 bg-white/10 p-1 dark:border-white/10">
+          <div
+            style={origin === "groups" ? { display: "none" } : undefined}
+            className="flex items-center gap-1 rounded-3xl border border-white/30 bg-white/10 p-1 dark:border-white/10"
+          >
             <button
               onClick={() => setViewMode("booking")}
               className={`${ICON_BTN} px-3 py-1 ${viewMode === "booking" ? "ring-1 ring-sky-400/60" : "opacity-80"}`}
@@ -2135,13 +2209,20 @@ export default function BalancesPage() {
 
           <div className="hidden h-5 w-px bg-sky-950/30 dark:bg-white/30 sm:block" />
 
-          <button onClick={() => setPickerOpen(true)} className={ICON_BTN}>
+          <button
+            style={origin === "groups" ? { display: "none" } : undefined}
+            onClick={() => setPickerOpen(true)}
+            className={ICON_BTN}
+          >
             Columnas
           </button>
 
           <div className="hidden h-5 w-px bg-sky-950/30 dark:bg-white/30 sm:block" />
 
-          <div className="flex items-center gap-1">
+          <div
+            style={origin === "groups" ? { display: "none" } : undefined}
+            className="flex items-center gap-1"
+          >
             <button
               onClick={() => setDensity("comfortable")}
               className={`${ICON_BTN} ${density === "comfortable" ? "ring-1 ring-sky-400/60" : ""}`}
@@ -2160,11 +2241,14 @@ export default function BalancesPage() {
 
           <div className="hidden h-5 w-px bg-sky-950/30 dark:bg-white/30 sm:block" />
 
-          <ExportSheetButton
-            onClick={downloadCSV}
-            loading={exportingCsv}
-            disabled={exportingCsv}
-          />
+          {origin !== "groups" ? (
+            <ExportSheetButton
+              onClick={downloadCSV}
+              label={origin === "all" ? "Exportar habituales" : undefined}
+              loading={exportingCsv}
+              disabled={exportingCsv}
+            />
+          ) : null}
           {activeFilterCount > 0 && (
             <button onClick={clearFilters} className={ICON_BTN}>
               Limpiar filtros
@@ -2315,7 +2399,10 @@ export default function BalancesPage() {
         )}
 
         {/* Tabla */}
-        <div className={`${GLASS} mb-8 overflow-x-auto`}>
+        <div
+          style={origin === "groups" ? { display: "none" } : undefined}
+          className={`${GLASS} mb-8 overflow-x-auto`}
+        >
           <table className="w-full text-sm">
             <thead className="sticky top-0 z-10 bg-white/40 backdrop-blur dark:bg-zinc-900/40">
               <tr className="text-zinc-700 dark:text-zinc-200">
@@ -2638,7 +2725,9 @@ export default function BalancesPage() {
           </div>
         </div>
 
-        <DetailedBalancesPanel token={token || undefined} />
+        {origin !== "groups" ? (
+          <DetailedBalancesPanel token={token || undefined} />
+        ) : null}
 
         {/* Modal de columnas */}
         <ColumnPickerModal

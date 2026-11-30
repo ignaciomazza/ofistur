@@ -5,6 +5,7 @@ export type GroupApiErrorBody = {
   code?: string;
   details?: string;
   solution?: string;
+  canStartAgain?: boolean;
 };
 
 type ErrorMeta = Omit<GroupApiErrorBody, "error">;

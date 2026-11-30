@@ -1,9 +1,27 @@
+import type { Role } from "@/utils/permissions";
+
 export type StudioNavGroup = {
   title: string;
-  links: Array<{ href: string; label: string }>;
+  roles?: Role[];
+  requiresWebsiteAccess?: boolean;
+  links: Array<{ href: string; label: string; roles?: Role[] }>;
 };
 
 export const STUDIO_NAV_GROUPS: StudioNavGroup[] = [
+  {
+    title: "Mi web",
+    requiresWebsiteAccess: true,
+    roles: ["desarrollador", "gerente", "administrativo"],
+    links: [
+      { href: "/websites", label: "Diseñar mi web" },
+      { href: "/websites/packages", label: "Paquetes web" },
+      {
+        href: "/websites/domain",
+        label: "Dominio propio",
+        roles: ["desarrollador", "gerente"],
+      },
+    ],
+  },
   {
     title: "General",
     links: [

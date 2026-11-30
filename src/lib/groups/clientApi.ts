@@ -4,9 +4,23 @@ export type GroupApiError = {
   details?: string;
   solution?: string;
   code?: string;
+  canStartAgain?: boolean;
 };
 
+export class GroupApiRequestError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code?: string,
+    readonly canStartAgain?: boolean,
+  ) {
+    super(message);
+    this.name = "GroupApiRequestError";
+  }
+}
+
 const GROUP_API_TIMEOUT_MS = 30000;
+export const GROUP_FISCAL_REQUEST_TIMEOUT_MS = 65_000;
 
 function trimOrEmpty(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
@@ -44,6 +58,7 @@ export async function requestGroupApi<T>(
   input: RequestInfo | URL,
   init: RequestInit,
   fallbackError: string,
+  { timeoutMs = GROUP_API_TIMEOUT_MS }: { timeoutMs?: number } = {},
 ): Promise<T> {
   const requestLabel =
     typeof input === "string"
@@ -53,13 +68,10 @@ export async function requestGroupApi<T>(
         : "endpoint";
   const timeoutController = new AbortController();
   let timedOut = false;
-  const timeoutId = setTimeout(
-    () => {
-      timedOut = true;
-      timeoutController.abort();
-    },
-    GROUP_API_TIMEOUT_MS,
-  );
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    timeoutController.abort();
+  }, timeoutMs);
   const externalSignal = init.signal;
   const abortFromExternal = () => timeoutController.abort();
   if (externalSignal) {
@@ -79,7 +91,12 @@ export async function requestGroupApi<T>(
     });
     const body = await readJsonSafe<T & GroupApiError>(res);
     if (!res.ok) {
-      throw new Error(getGroupApiErrorMessage(body, fallbackError));
+      throw new GroupApiRequestError(
+        getGroupApiErrorMessage(body, fallbackError),
+        res.status,
+        body?.code,
+        body?.canStartAgain,
+      );
     }
     if (body == null) {
       throw new Error(fallbackError);

@@ -2,7 +2,8 @@
 
 import type { NextApiRequest, NextApiResponse } from "next";
 import prisma from "@/lib/prisma";
-import { decodePublicId, encodePublicId } from "@/lib/publicIds";
+import { decodePublicId } from "@/lib/publicIds";
+import { creditNotePublicId } from "@/services/creditNotes";
 import { jwtVerify, type JWTPayload } from "jose";
 import {
   canAccessBookingByRole,
@@ -179,14 +180,7 @@ export default async function handler(
     return res.status(403).json({ success: false, message: "Sin permisos" });
   }
 
-  const public_id =
-    creditNote.agency_credit_note_id != null
-      ? encodePublicId({
-          t: "credit_note",
-          a: creditNote.id_agency,
-          i: creditNote.agency_credit_note_id,
-        })
-      : null;
+  const public_id = creditNotePublicId(creditNote);
 
   return res
     .status(200)

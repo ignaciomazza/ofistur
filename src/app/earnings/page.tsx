@@ -9,6 +9,9 @@ import React, {
   useRef,
 } from "react";
 import Link from "next/link";
+import OperationOriginSelect from "@/components/finance/OperationOriginSelect";
+import GroupFinancialReport from "@/components/groups/finance/GroupFinancialReport";
+import type { OperationOrigin } from "@/lib/operationOrigin";
 import ProtectedRoute from "@/components/ProtectedRoute";
 import Spinner from "@/components/Spinner";
 import { toast } from "react-toastify";
@@ -117,7 +120,7 @@ interface BookingServiceDetail {
   sellerCommission: number;
   leaderCommission: number;
   agencyCommission: number;
-};
+}
 
 type UserDetailGroup = {
   userId: number;
@@ -241,7 +244,8 @@ function downloadJsonFile(payload: unknown, filename: string) {
 }
 
 function bookingInternalLabel(agencyBookingId: number | null) {
-  if (agencyBookingId && agencyBookingId > 0) return `Reserva N° ${agencyBookingId}`;
+  if (agencyBookingId && agencyBookingId > 0)
+    return `Reserva N° ${agencyBookingId}`;
   return "Reserva sin N° interno";
 }
 
@@ -257,7 +261,9 @@ function formatCreationDate(value: string | null | undefined) {
 }
 
 function currencyStackClass(currency: string) {
-  const cur = String(currency || "").trim().toUpperCase();
+  const cur = String(currency || "")
+    .trim()
+    .toUpperCase();
   if (cur === "ARS") {
     return `${MINI_STACK_BASE} border-emerald-200/60 bg-emerald-100/20 text-emerald-950 shadow-emerald-900/10 dark:border-emerald-400/35 dark:bg-emerald-900/20 dark:text-emerald-100`;
   }
@@ -372,7 +378,8 @@ const AgencyCommissionSummary: React.FC<AgencyCommissionSummaryProps> = ({
           const seller = data.totals?.sellerComm?.[cur] || 0;
           const leader = data.totals?.leaderComm?.[cur] || 0;
           const agency = data.totals?.agencyShare?.[cur] || 0;
-          const commissionTotal = stats?.commissionTotal ?? seller + leader + agency;
+          const commissionTotal =
+            stats?.commissionTotal ?? seller + leader + agency;
           const commissionVat =
             stats?.commissionVatTotal ??
             Math.max(commissionTotal, 0) * COMMISSION_VAT_TOTAL_RATE;
@@ -478,7 +485,9 @@ const AgencyCommissionSummary: React.FC<AgencyCommissionSummaryProps> = ({
                 </div>
 
                 <div>
-                  <p className={COMMISSION_PANEL_TITLE}>Distribucion de comision</p>
+                  <p className={COMMISSION_PANEL_TITLE}>
+                    Distribucion de comision
+                  </p>
                   <div className="grid gap-1.5 sm:grid-cols-3">
                     <div className={COMMISSION_PANEL_TILE}>
                       <p className="text-[10px] uppercase tracking-wide opacity-70">
@@ -546,6 +555,8 @@ export default function EarningsPage() {
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [viewMode, setViewMode] = useState<"charts" | "details">("charts");
   const [data, setData] = useState<EarningsResponse | null>(null);
+  const [origin, setOrigin] = useState<OperationOrigin>("standard");
+  const [appliedGroupQuery, setAppliedGroupQuery] = useState("");
   const [loading, setLoading] = useState(false);
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
   const [exportingSheet, setExportingSheet] = useState(false);
@@ -603,7 +614,10 @@ export default function EarningsPage() {
   }, [loadFilters]);
 
   const loadNonOperatorExpenses = useCallback(
-    async (paidFrom: string, paidTo: string): Promise<Record<string, number>> => {
+    async (
+      paidFrom: string,
+      paidTo: string,
+    ): Promise<Record<string, number>> => {
       if (!token) return {};
       const totals: Record<string, number> = {};
       let cursor: number | null = null;
@@ -636,7 +650,9 @@ export default function EarningsPage() {
         };
 
         for (const row of payload.items ?? []) {
-          const cur = String(row.currency || "ARS").trim().toUpperCase();
+          const cur = String(row.currency || "ARS")
+            .trim()
+            .toUpperCase();
           if (!cur) continue;
           totals[cur] = (totals[cur] || 0) + toSafeNumber(row.amount);
         }
@@ -696,6 +712,7 @@ export default function EarningsPage() {
       if (!res.ok) throw new Error("Error al cargar ganancias");
       const json: EarningsResponse = await res.json();
       setData(json);
+      setAppliedGroupQuery(qs.toString());
       setNonOperatorExpenseByCurrency(nonOperator);
       setExpandedUsers(new Set());
       setAppliedRange({
@@ -710,7 +727,15 @@ export default function EarningsPage() {
     } finally {
       setLoading(false);
     }
-  }, [from, to, token, dateField, minPaidPct, filters, loadNonOperatorExpenses]);
+  }, [
+    from,
+    to,
+    token,
+    dateField,
+    minPaidPct,
+    filters,
+    loadNonOperatorExpenses,
+  ]);
 
   const didRunInitial = useRef(false);
   useEffect(() => {
@@ -785,7 +810,9 @@ export default function EarningsPage() {
       );
       const gastosMes = toSafeNumber(nonOperatorExpenseByCurrency[cur]);
       const gananciaTotal = comisionDelRango - gastosMes;
-      const tasaPagoPorcentaje = Math.round(toSafeNumber(stats?.paymentRate) * 100);
+      const tasaPagoPorcentaje = Math.round(
+        toSafeNumber(stats?.paymentRate) * 100,
+      );
       return {
         moneda: cur,
         comision_del_rango: comisionDelRango,
@@ -903,7 +930,9 @@ export default function EarningsPage() {
                 const n = Math.trunc(toSafeNumber(svc.agencyBookingId));
                 return n > 0 ? n : null;
               })(),
-              currency: String(svc.currency || "").trim().toUpperCase(),
+              currency: String(svc.currency || "")
+                .trim()
+                .toUpperCase(),
               type: String(svc.type || "").trim(),
               description: String(svc.description || "").trim(),
               destination: String(svc.destination || "").trim(),
@@ -938,19 +967,27 @@ export default function EarningsPage() {
   const detailGroups = useMemo<UserDetailGroup[]>(() => {
     const map = new Map<number, UserDetailGroup>();
     (data?.items ?? []).forEach((item) => {
-      const fallbackRefs = (Array.isArray(item.bookingIds) ? item.bookingIds : [])
+      const fallbackRefs = (
+        Array.isArray(item.bookingIds) ? item.bookingIds : []
+      )
         .map((bid) => Math.trunc(toSafeNumber(bid)))
         .filter((bid) => bid > 0)
-        .map((bid) => ({ bookingId: bid, agencyBookingId: null as number | null }));
+        .map((bid) => ({
+          bookingId: bid,
+          agencyBookingId: null as number | null,
+        }));
 
-      const sourceRefs = Array.isArray(item.bookingRefs) && item.bookingRefs.length
-        ? item.bookingRefs
-        : fallbackRefs;
+      const sourceRefs =
+        Array.isArray(item.bookingRefs) && item.bookingRefs.length
+          ? item.bookingRefs
+          : fallbackRefs;
 
       const normalizedRefs = sourceRefs
         .map((ref) => {
           const bookingId = Math.trunc(toSafeNumber(ref.bookingId));
-          const agencyBookingIdRaw = Math.trunc(toSafeNumber(ref.agencyBookingId));
+          const agencyBookingIdRaw = Math.trunc(
+            toSafeNumber(ref.agencyBookingId),
+          );
           if (bookingId <= 0) return null;
           return {
             bookingId,
@@ -987,7 +1024,10 @@ export default function EarningsPage() {
       }
 
       existing.rows.push(item);
-      const mergedById = new Map<number, { bookingId: number; agencyBookingId: number | null }>();
+      const mergedById = new Map<
+        number,
+        { bookingId: number; agencyBookingId: number | null }
+      >();
       existing.bookings.forEach((ref) => mergedById.set(ref.bookingId, ref));
       normalizedRefs.forEach((ref) => {
         const current = mergedById.get(ref.bookingId);
@@ -1002,7 +1042,7 @@ export default function EarningsPage() {
       existing.bookings = Array.from(mergedById.values()).sort(
         (a, b) =>
           (a.agencyBookingId ?? Number.MAX_SAFE_INTEGER) -
-          (b.agencyBookingId ?? Number.MAX_SAFE_INTEGER) ||
+            (b.agencyBookingId ?? Number.MAX_SAFE_INTEGER) ||
           a.bookingId - b.bookingId,
       );
       existing.bookingDetailsById = Object.fromEntries(
@@ -1023,17 +1063,14 @@ export default function EarningsPage() {
     );
   }, [bookingDetailsByBooking, data]);
 
-  const toggleUserDetails = useCallback(
-    (userId: number) => {
-      setExpandedUsers((prev) => {
-        const next = new Set(prev);
-        if (next.has(userId)) next.delete(userId);
-        else next.add(userId);
-        return next;
-      });
-    },
-    [],
-  );
+  const toggleUserDetails = useCallback((userId: number) => {
+    setExpandedUsers((prev) => {
+      const next = new Set(prev);
+      if (next.has(userId)) next.delete(userId);
+      else next.add(userId);
+      return next;
+    });
+  }, []);
 
   const breakdownSeries = useCallback(
     (breakdown: Record<string, Record<string, number>>, cur: string) => {
@@ -1069,6 +1106,9 @@ export default function EarningsPage() {
   return (
     <ProtectedRoute>
       <section className="text-sky-950 dark:text-white">
+        <div className="mb-4">
+          <OperationOriginSelect value={origin} onChange={setOrigin} />
+        </div>
         <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
           <div>
             <h1 className="text-2xl font-semibold">Ganancias</h1>
@@ -1077,7 +1117,10 @@ export default function EarningsPage() {
               fechas de viaje o creacion.
             </p>
           </div>
-          <div className="flex flex-wrap items-center justify-end gap-2 text-xs">
+          <div
+            style={origin === "groups" ? { display: "none" } : undefined}
+            className="flex flex-wrap items-center justify-end gap-2 text-xs"
+          >
             <div className="inline-flex rounded-full border border-white/20 bg-white/20 p-1 backdrop-blur">
               <button
                 type="button"
@@ -1314,9 +1357,7 @@ export default function EarningsPage() {
                   </div>
                 </div>
                 <div className="flex flex-col gap-2">
-                  <label className="block text-xs opacity-70">
-                    Estado pax
-                  </label>
+                  <label className="block text-xs opacity-70">Estado pax</label>
                   <div className="flex flex-wrap gap-2">
                     {STATUS_OPTIONS.map((opt) => (
                       <button
@@ -1432,477 +1473,568 @@ export default function EarningsPage() {
           </div>
         </form>
 
-        {data && currencyOrder.length > 0 && (
-          <AgencyCommissionSummary
-            data={data}
-            currencyOrder={currencyOrder}
-            nonOperatorExpenseByCurrency={nonOperatorExpenseByCurrency}
-          />
-        )}
-
-        {viewMode === "charts" && (
-          <>
-            {currencyOrder.map((cur) => {
-              const dataCur = itemsByCurrency[cur] || [];
-              if (dataCur.length === 0) return null;
-              return (
-                <ChartSection
-                  key={`chart-${cur}`}
-                  title={cur}
-                  data={dataCur}
-                  colors={[
-                    "rgba(14, 165, 233, 0.85)",
-                    "rgba(56, 189, 248, 0.8)",
-                    "rgba(125, 211, 252, 0.75)",
-                  ]}
-                />
-              );
-            })}
-
-            {data && currencyOrder.length > 0 && (
-              <div className="mb-8 grid grid-cols-1 gap-4 lg:grid-cols-2">
-                {currencyOrder.map((cur) => {
-                  const byCountry = breakdownSeries(data.breakdowns.byCountry, cur);
-                  if (!byCountry.length) return null;
-                  return (
-                    <div key={`country-${cur}`} className={GLASS}>
-                      <h3 className="mb-3 text-base font-medium">
-                        Ganancia por pais · {cur}
-                      </h3>
-                      <ResponsiveContainer width="100%" height={260}>
-                        <BarChart data={byCountry} margin={{ left: 8, right: 8 }}>
-                          <CartesianGrid
-                            stroke="currentColor"
-                            strokeOpacity={0.15}
-                          />
-                          <XAxis dataKey="label" hide />
-                          <YAxis tick={{ fill: "currentColor", fontSize: 12 }} />
-                          <Tooltip
-                            content={({ active, payload }) => {
-                              if (!active || !payload?.length) return null;
-                              const row = payload[0];
-                              return (
-                                <div className="rounded-2xl border border-white/10 bg-white/80 px-3 py-2 text-xs text-sky-950 shadow-sm backdrop-blur dark:bg-sky-950/70 dark:text-white">
-                                  <p className="font-medium">
-                                    {row.payload?.label}
-                                  </p>
-                                  <p>{formatMoney(Number(row.value || 0), cur)}</p>
-                                </div>
-                              );
-                            }}
-                          />
-                          <Bar
-                            dataKey="value"
-                            fill="rgba(14, 165, 233, 0.75)"
-                            radius={[10, 10, 0, 0]}
-                          />
-                        </BarChart>
-                      </ResponsiveContainer>
-                    </div>
-                  );
-                })}
-
-                {currencyOrder.map((cur) => {
-                  const byMethod = breakdownSeries(data.breakdowns.byMethod, cur);
-                  if (!byMethod.length) return null;
-                  return (
-                    <div key={`method-${cur}`} className={GLASS}>
-                      <h3 className="mb-3 text-base font-medium">
-                        Cobrado por metodo · {cur}
-                      </h3>
-                      <ResponsiveContainer width="100%" height={260}>
-                        <BarChart data={byMethod} margin={{ left: 8, right: 8 }}>
-                          <CartesianGrid
-                            stroke="currentColor"
-                            strokeOpacity={0.15}
-                          />
-                          <XAxis dataKey="label" hide />
-                          <YAxis tick={{ fill: "currentColor", fontSize: 12 }} />
-                          <Tooltip
-                            content={({ active, payload }) => {
-                              if (!active || !payload?.length) return null;
-                              const row = payload[0];
-                              return (
-                                <div className="rounded-2xl border border-white/10 bg-white/80 px-3 py-2 text-xs text-sky-950 shadow-sm backdrop-blur dark:bg-sky-950/70 dark:text-white">
-                                  <p className="font-medium">
-                                    {row.payload?.label}
-                                  </p>
-                                  <p>{formatMoney(Number(row.value || 0), cur)}</p>
-                                </div>
-                              );
-                            }}
-                          />
-                          <Bar
-                            dataKey="value"
-                            fill="rgba(56, 189, 248, 0.8)"
-                            radius={[10, 10, 0, 0]}
-                          />
-                        </BarChart>
-                      </ResponsiveContainer>
-                    </div>
-                  );
-                })}
-              </div>
+        {appliedGroupQuery ? (
+          <GroupFinancialReport
+            token={token}
+            origin={origin}
+            context="earnings"
+            query={appliedGroupQuery}
+            standardReady={!!data && !loading}
+            standard={Object.fromEntries(
+              Object.entries(data?.statsByCurrency ?? {}).map(
+                ([currency, row]) => [
+                  currency,
+                  {
+                    sale: row.saleTotal,
+                    paid: row.paidTotal,
+                    balance: row.debtTotal,
+                  },
+                ],
+              ),
             )}
+          />
+        ) : null}
+        {origin === "all" ? (
+          <p className="mb-4 text-sm font-semibold">
+            Detalle y exportación de comisiones habituales
+          </p>
+        ) : null}
+        <div style={origin === "groups" ? { display: "none" } : undefined}>
+          {data && currencyOrder.length > 0 && (
+            <AgencyCommissionSummary
+              data={data}
+              currencyOrder={currencyOrder}
+              nonOperatorExpenseByCurrency={nonOperatorExpenseByCurrency}
+            />
+          )}
 
-            {currencyOrder.map((cur) => {
-              const dataCur = itemsByCurrency[cur] || [];
-              if (dataCur.length === 0) return null;
-              return (
-                <div key={`tbl-${cur}`} className={`${GLASS} mb-8 overflow-x-auto`}>
-                  <h3 className="mb-2 font-medium">{cur}</h3>
-                  <table className="w-full text-center text-sm">
-                    <thead>
-                      <tr className="text-sky-700 dark:text-sky-200">
-                        <th className="px-4 py-2 font-medium">Equipo</th>
-                        <th className="px-4 py-2 font-medium">Vendedor</th>
-                        <th className="px-4 py-2 font-medium">
-                          Comision vendedor
-                        </th>
-                        <th className="px-4 py-2 font-medium">Comision lider</th>
-                        <th className="px-4 py-2 font-medium">Agencia</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {dataCur.map((it) => (
-                        <tr
-                          key={`${cur}-${it.teamId}-${it.userId}`}
-                          className="border-b font-light dark:border-white/10"
-                        >
-                          <td className="px-4 py-2">{it.teamName}</td>
-                          <td className="px-4 py-2">{it.userName}</td>
-                          <td className="px-4 py-2">
-                            {formatMoney(it.totalSellerComm, cur)}
-                          </td>
-                          <td className="px-4 py-2">
-                            {formatMoney(it.totalLeaderComm, cur)}
-                          </td>
-                          <td className="px-4 py-2">
-                            {formatMoney(it.totalAgencyShare, cur)}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+          {viewMode === "charts" && (
+            <>
+              {currencyOrder.map((cur) => {
+                const dataCur = itemsByCurrency[cur] || [];
+                if (dataCur.length === 0) return null;
+                return (
+                  <ChartSection
+                    key={`chart-${cur}`}
+                    title={cur}
+                    data={dataCur}
+                    colors={[
+                      "rgba(14, 165, 233, 0.85)",
+                      "rgba(56, 189, 248, 0.8)",
+                      "rgba(125, 211, 252, 0.75)",
+                    ]}
+                  />
+                );
+              })}
+
+              {data && currencyOrder.length > 0 && (
+                <div className="mb-8 grid grid-cols-1 gap-4 lg:grid-cols-2">
+                  {currencyOrder.map((cur) => {
+                    const byCountry = breakdownSeries(
+                      data.breakdowns.byCountry,
+                      cur,
+                    );
+                    if (!byCountry.length) return null;
+                    return (
+                      <div key={`country-${cur}`} className={GLASS}>
+                        <h3 className="mb-3 text-base font-medium">
+                          Ganancia por pais · {cur}
+                        </h3>
+                        <ResponsiveContainer width="100%" height={260}>
+                          <BarChart
+                            data={byCountry}
+                            margin={{ left: 8, right: 8 }}
+                          >
+                            <CartesianGrid
+                              stroke="currentColor"
+                              strokeOpacity={0.15}
+                            />
+                            <XAxis dataKey="label" hide />
+                            <YAxis
+                              tick={{ fill: "currentColor", fontSize: 12 }}
+                            />
+                            <Tooltip
+                              content={({ active, payload }) => {
+                                if (!active || !payload?.length) return null;
+                                const row = payload[0];
+                                return (
+                                  <div className="rounded-2xl border border-white/10 bg-white/80 px-3 py-2 text-xs text-sky-950 shadow-sm backdrop-blur dark:bg-sky-950/70 dark:text-white">
+                                    <p className="font-medium">
+                                      {row.payload?.label}
+                                    </p>
+                                    <p>
+                                      {formatMoney(Number(row.value || 0), cur)}
+                                    </p>
+                                  </div>
+                                );
+                              }}
+                            />
+                            <Bar
+                              dataKey="value"
+                              fill="rgba(14, 165, 233, 0.75)"
+                              radius={[10, 10, 0, 0]}
+                            />
+                          </BarChart>
+                        </ResponsiveContainer>
+                      </div>
+                    );
+                  })}
+
+                  {currencyOrder.map((cur) => {
+                    const byMethod = breakdownSeries(
+                      data.breakdowns.byMethod,
+                      cur,
+                    );
+                    if (!byMethod.length) return null;
+                    return (
+                      <div key={`method-${cur}`} className={GLASS}>
+                        <h3 className="mb-3 text-base font-medium">
+                          Cobrado por metodo · {cur}
+                        </h3>
+                        <ResponsiveContainer width="100%" height={260}>
+                          <BarChart
+                            data={byMethod}
+                            margin={{ left: 8, right: 8 }}
+                          >
+                            <CartesianGrid
+                              stroke="currentColor"
+                              strokeOpacity={0.15}
+                            />
+                            <XAxis dataKey="label" hide />
+                            <YAxis
+                              tick={{ fill: "currentColor", fontSize: 12 }}
+                            />
+                            <Tooltip
+                              content={({ active, payload }) => {
+                                if (!active || !payload?.length) return null;
+                                const row = payload[0];
+                                return (
+                                  <div className="rounded-2xl border border-white/10 bg-white/80 px-3 py-2 text-xs text-sky-950 shadow-sm backdrop-blur dark:bg-sky-950/70 dark:text-white">
+                                    <p className="font-medium">
+                                      {row.payload?.label}
+                                    </p>
+                                    <p>
+                                      {formatMoney(Number(row.value || 0), cur)}
+                                    </p>
+                                  </div>
+                                );
+                              }}
+                            />
+                            <Bar
+                              dataKey="value"
+                              fill="rgba(56, 189, 248, 0.8)"
+                              radius={[10, 10, 0, 0]}
+                            />
+                          </BarChart>
+                        </ResponsiveContainer>
+                      </div>
+                    );
+                  })}
                 </div>
-              );
-            })}
-          </>
-        )}
+              )}
 
-        {viewMode === "details" && data && detailGroups.length > 0 && (
-          <div className="mb-8 space-y-4">
-            {detailGroups.map((group) => {
-              const isExpanded = expandedUsers.has(group.userId);
-
-              return (
-                <div
-                  key={`detail-user-${group.userId}-${group.teamId}`}
-                  className={GLASS}
-                >
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div>
-                      <h3 className="text-lg font-semibold">{group.userName}</h3>
-                      <p className="text-xs opacity-70">
-                        Equipo: {group.teamName || "Sin equipo"} · Reservas:{" "}
-                        {group.bookings.length}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => toggleUserDetails(group.userId)}
-                      className={PILL_SKY}
-                      aria-expanded={isExpanded}
-                    >
-                      {isExpanded ? "Ocultar detalle" : "Ver detalle"}
-                    </button>
-                  </div>
-
-                  <div className="mt-3 overflow-x-auto">
-                    <div className="flex w-max flex-row flex-nowrap gap-1.5 pr-1">
-                      {group.rows.map((row) => {
-                        const tone = currencyStackClass(row.currency);
-                        return (
-                          <React.Fragment
-                            key={`summary-${group.userId}-${row.currency}`}
+              {currencyOrder.map((cur) => {
+                const dataCur = itemsByCurrency[cur] || [];
+                if (dataCur.length === 0) return null;
+                return (
+                  <div
+                    key={`tbl-${cur}`}
+                    className={`${GLASS} mb-8 overflow-x-auto`}
+                  >
+                    <h3 className="mb-2 font-medium">{cur}</h3>
+                    <table className="w-full text-center text-sm">
+                      <thead>
+                        <tr className="text-sky-700 dark:text-sky-200">
+                          <th className="px-4 py-2 font-medium">Equipo</th>
+                          <th className="px-4 py-2 font-medium">Vendedor</th>
+                          <th className="px-4 py-2 font-medium">
+                            Comision vendedor
+                          </th>
+                          <th className="px-4 py-2 font-medium">
+                            Comision lider
+                          </th>
+                          <th className="px-4 py-2 font-medium">Agencia</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {dataCur.map((it) => (
+                          <tr
+                            key={`${cur}-${it.teamId}-${it.userId}`}
+                            className="border-b font-light dark:border-white/10"
                           >
-                            <div className={tone}>
-                              <span className="whitespace-nowrap text-[9px] uppercase opacity-70">
-                                Comision vendedor
-                              </span>
-                              <span className="whitespace-nowrap text-[11px] font-semibold">
-                                {formatMoney(row.totalSellerComm, row.currency)}
-                              </span>
-                            </div>
-                            <div className={tone}>
-                              <span className="whitespace-nowrap text-[9px] uppercase opacity-70">
-                                Comision lider
-                              </span>
-                              <span className="whitespace-nowrap text-[11px] font-semibold">
-                                {formatMoney(row.totalLeaderComm, row.currency)}
-                              </span>
-                            </div>
-                            <div className={tone}>
-                              <span className="whitespace-nowrap text-[9px] uppercase opacity-70">
-                                Comision agencia
-                              </span>
-                              <span className="whitespace-nowrap text-[11px] font-semibold">
-                                {formatMoney(row.totalAgencyShare, row.currency)}
-                              </span>
-                            </div>
-                          </React.Fragment>
-                        );
-                      })}
-                    </div>
+                            <td className="px-4 py-2">{it.teamName}</td>
+                            <td className="px-4 py-2">{it.userName}</td>
+                            <td className="px-4 py-2">
+                              {formatMoney(it.totalSellerComm, cur)}
+                            </td>
+                            <td className="px-4 py-2">
+                              {formatMoney(it.totalLeaderComm, cur)}
+                            </td>
+                            <td className="px-4 py-2">
+                              {formatMoney(it.totalAgencyShare, cur)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
                   </div>
+                );
+              })}
+            </>
+          )}
 
-                  {isExpanded && (
-                    <div className="mt-4 space-y-3 border-t border-white/10 pt-4">
-                      {group.bookings.length === 0 && (
-                        <p className="rounded-2xl border border-white/10 bg-white/5 p-3 text-sm opacity-80">
-                          No hay reservas asociadas a este usuario en el rango actual.
+          {viewMode === "details" && data && detailGroups.length > 0 && (
+            <div className="mb-8 space-y-4">
+              {detailGroups.map((group) => {
+                const isExpanded = expandedUsers.has(group.userId);
+
+                return (
+                  <div
+                    key={`detail-user-${group.userId}-${group.teamId}`}
+                    className={GLASS}
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div>
+                        <h3 className="text-lg font-semibold">
+                          {group.userName}
+                        </h3>
+                        <p className="text-xs opacity-70">
+                          Equipo: {group.teamName || "Sin equipo"} · Reservas:{" "}
+                          {group.bookings.length}
                         </p>
-                      )}
-                      {group.bookings.map((bookingRef) => {
-                        const bookingId = bookingRef.bookingId;
-                        const services = group.bookingDetailsById[bookingId] || [];
-                        const bookingHref = `/bookings/services/${bookingId}`;
-                        const bookingTitle = bookingInternalLabel(
-                          bookingRef.agencyBookingId,
-                        );
-                        const bookingCreation = formatCreationDate(
-                          bookingCreationByBooking.get(bookingId),
-                        );
-                        const totalsByCurrency = services.reduce(
-                          (acc, svc) => {
-                            const cur = svc.currency || "ARS";
-                            const prev = acc[cur] || { sale: 0, paid: 0, pending: 0 };
-                            prev.sale += svc.sale;
-                            prev.paid += svc.paid;
-                            prev.pending += svc.pending;
-                            acc[cur] = prev;
-                            return acc;
-                          },
-                          {} as Record<
-                            string,
-                            { sale: number; paid: number; pending: number }
-                          >,
-                        );
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => toggleUserDetails(group.userId)}
+                        className={PILL_SKY}
+                        aria-expanded={isExpanded}
+                      >
+                        {isExpanded ? "Ocultar detalle" : "Ver detalle"}
+                      </button>
+                    </div>
 
-                        return (
-                          <div
-                            key={`booking-detail-${group.userId}-${bookingId}`}
-                            className="rounded-2xl border border-white/15 bg-white/5 p-3"
-                          >
-                            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                              <div className="min-w-0">
-                                <p className="font-medium">{bookingTitle}</p>
-                                <p className="text-[11px] opacity-70">{bookingCreation}</p>
-                              </div>
-                              <div className="flex flex-wrap items-center gap-2">
-                                <Link
-                                  href={bookingHref}
-                                  className={PILL_SKY}
-                                  aria-label={`Abrir ${bookingTitle}`}
-                                >
-                                  Ir a reserva
-                                </Link>
-                              </div>
-                            </div>
-
-                            {Object.keys(totalsByCurrency).length > 0 && (
-                              <div className="mb-3 overflow-x-auto">
-                                <div className="flex w-max flex-row flex-nowrap gap-1.5 pr-1">
-                                  {Object.entries(totalsByCurrency).flatMap(
-                                    ([cur, totals]) => {
-                                      const tone = currencyStackClass(cur);
-                                      return [
-                                        <div
-                                          key={`booking-total-sale-${bookingId}-${cur}`}
-                                          className={tone}
-                                        >
-                                          <span className="whitespace-nowrap text-[9px] uppercase opacity-70">
-                                            Venta
-                                          </span>
-                                          <span className="whitespace-nowrap text-[11px] font-semibold">
-                                            {formatMoney(totals.sale, cur)}
-                                          </span>
-                                        </div>,
-                                        <div
-                                          key={`booking-total-paid-${bookingId}-${cur}`}
-                                          className={tone}
-                                        >
-                                          <span className="whitespace-nowrap text-[9px] uppercase opacity-70">
-                                            Cobrado
-                                          </span>
-                                          <span className="whitespace-nowrap text-[11px] font-semibold">
-                                            {formatMoney(totals.paid, cur)}
-                                          </span>
-                                        </div>,
-                                        <div
-                                          key={`booking-total-pending-${bookingId}-${cur}`}
-                                          className={tone}
-                                        >
-                                          <span className="whitespace-nowrap text-[9px] uppercase opacity-70">
-                                            Saldo
-                                          </span>
-                                          <span className="whitespace-nowrap text-[11px] font-semibold">
-                                            {formatMoney(totals.pending, cur)}
-                                          </span>
-                                        </div>,
-                                      ];
-                                    },
+                    <div className="mt-3 overflow-x-auto">
+                      <div className="flex w-max flex-row flex-nowrap gap-1.5 pr-1">
+                        {group.rows.map((row) => {
+                          const tone = currencyStackClass(row.currency);
+                          return (
+                            <React.Fragment
+                              key={`summary-${group.userId}-${row.currency}`}
+                            >
+                              <div className={tone}>
+                                <span className="whitespace-nowrap text-[9px] uppercase opacity-70">
+                                  Comision vendedor
+                                </span>
+                                <span className="whitespace-nowrap text-[11px] font-semibold">
+                                  {formatMoney(
+                                    row.totalSellerComm,
+                                    row.currency,
                                   )}
+                                </span>
+                              </div>
+                              <div className={tone}>
+                                <span className="whitespace-nowrap text-[9px] uppercase opacity-70">
+                                  Comision lider
+                                </span>
+                                <span className="whitespace-nowrap text-[11px] font-semibold">
+                                  {formatMoney(
+                                    row.totalLeaderComm,
+                                    row.currency,
+                                  )}
+                                </span>
+                              </div>
+                              <div className={tone}>
+                                <span className="whitespace-nowrap text-[9px] uppercase opacity-70">
+                                  Comision agencia
+                                </span>
+                                <span className="whitespace-nowrap text-[11px] font-semibold">
+                                  {formatMoney(
+                                    row.totalAgencyShare,
+                                    row.currency,
+                                  )}
+                                </span>
+                              </div>
+                            </React.Fragment>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {isExpanded && (
+                      <div className="mt-4 space-y-3 border-t border-white/10 pt-4">
+                        {group.bookings.length === 0 && (
+                          <p className="rounded-2xl border border-white/10 bg-white/5 p-3 text-sm opacity-80">
+                            No hay reservas asociadas a este usuario en el rango
+                            actual.
+                          </p>
+                        )}
+                        {group.bookings.map((bookingRef) => {
+                          const bookingId = bookingRef.bookingId;
+                          const services =
+                            group.bookingDetailsById[bookingId] || [];
+                          const bookingHref = `/bookings/services/${bookingId}`;
+                          const bookingTitle = bookingInternalLabel(
+                            bookingRef.agencyBookingId,
+                          );
+                          const bookingCreation = formatCreationDate(
+                            bookingCreationByBooking.get(bookingId),
+                          );
+                          const totalsByCurrency = services.reduce(
+                            (acc, svc) => {
+                              const cur = svc.currency || "ARS";
+                              const prev = acc[cur] || {
+                                sale: 0,
+                                paid: 0,
+                                pending: 0,
+                              };
+                              prev.sale += svc.sale;
+                              prev.paid += svc.paid;
+                              prev.pending += svc.pending;
+                              acc[cur] = prev;
+                              return acc;
+                            },
+                            {} as Record<
+                              string,
+                              { sale: number; paid: number; pending: number }
+                            >,
+                          );
+
+                          return (
+                            <div
+                              key={`booking-detail-${group.userId}-${bookingId}`}
+                              className="rounded-2xl border border-white/15 bg-white/5 p-3"
+                            >
+                              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                                <div className="min-w-0">
+                                  <p className="font-medium">{bookingTitle}</p>
+                                  <p className="text-[11px] opacity-70">
+                                    {bookingCreation}
+                                  </p>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <Link
+                                    href={bookingHref}
+                                    className={PILL_SKY}
+                                    aria-label={`Abrir ${bookingTitle}`}
+                                  >
+                                    Ir a reserva
+                                  </Link>
                                 </div>
                               </div>
-                            )}
 
-                            {services.length === 0 ? (
-                              <p className="text-xs opacity-70">
-                                No hay servicios cargados para esta reserva.
-                              </p>
-                            ) : (
-                              <div className="overflow-x-auto">
-                                <table className="w-full text-left text-sm">
-                                  <thead>
-                                    <tr className="border-b border-white/10 text-xs uppercase tracking-wide opacity-70">
-                                      <th className="p-2 font-medium">Servicio</th>
-                                      <th className="p-2 font-medium">Venta</th>
-                                      <th className="p-2 font-medium">Cobrado</th>
-                                      <th className="p-2 font-medium">Saldo</th>
-                                      <th className="p-2 font-medium">
-                                        Comision vendedor
-                                      </th>
-                                      <th className="p-2 font-medium">
-                                        Comision lider
-                                      </th>
-                                      <th className="p-2 font-medium">
-                                        Comision agencia
-                                      </th>
-                                    </tr>
-                                  </thead>
-                                  <tbody>
-                                    {services.map((svc) => {
-                                      const serviceLabel =
-                                        svc.agencyServiceId &&
-                                        svc.agencyServiceId > 0
-                                          ? `Servicio N° ${svc.agencyServiceId}`
-                                          : "Servicio sin N° interno";
-                                      const serviceDesc = [
-                                        svc.type,
-                                        svc.destination,
-                                        svc.description,
-                                      ]
-                                        .filter(Boolean)
-                                        .join(" · ");
-                                      return (
-                                        <tr
-                                          key={`svc-${group.userId}-${bookingId}-${svc.idService}`}
-                                          className="border-b border-white/10"
-                                        >
-                                          <td className="p-2">
-                                            <p className="font-medium">
-                                              {serviceLabel}
-                                            </p>
-                                            {serviceDesc && (
-                                              <p className="text-xs opacity-70">
-                                                {serviceDesc}
+                              {Object.keys(totalsByCurrency).length > 0 && (
+                                <div className="mb-3 overflow-x-auto">
+                                  <div className="flex w-max flex-row flex-nowrap gap-1.5 pr-1">
+                                    {Object.entries(totalsByCurrency).flatMap(
+                                      ([cur, totals]) => {
+                                        const tone = currencyStackClass(cur);
+                                        return [
+                                          <div
+                                            key={`booking-total-sale-${bookingId}-${cur}`}
+                                            className={tone}
+                                          >
+                                            <span className="whitespace-nowrap text-[9px] uppercase opacity-70">
+                                              Venta
+                                            </span>
+                                            <span className="whitespace-nowrap text-[11px] font-semibold">
+                                              {formatMoney(totals.sale, cur)}
+                                            </span>
+                                          </div>,
+                                          <div
+                                            key={`booking-total-paid-${bookingId}-${cur}`}
+                                            className={tone}
+                                          >
+                                            <span className="whitespace-nowrap text-[9px] uppercase opacity-70">
+                                              Cobrado
+                                            </span>
+                                            <span className="whitespace-nowrap text-[11px] font-semibold">
+                                              {formatMoney(totals.paid, cur)}
+                                            </span>
+                                          </div>,
+                                          <div
+                                            key={`booking-total-pending-${bookingId}-${cur}`}
+                                            className={tone}
+                                          >
+                                            <span className="whitespace-nowrap text-[9px] uppercase opacity-70">
+                                              Saldo
+                                            </span>
+                                            <span className="whitespace-nowrap text-[11px] font-semibold">
+                                              {formatMoney(totals.pending, cur)}
+                                            </span>
+                                          </div>,
+                                        ];
+                                      },
+                                    )}
+                                  </div>
+                                </div>
+                              )}
+
+                              {services.length === 0 ? (
+                                <p className="text-xs opacity-70">
+                                  No hay servicios cargados para esta reserva.
+                                </p>
+                              ) : (
+                                <div className="overflow-x-auto">
+                                  <table className="w-full text-left text-sm">
+                                    <thead>
+                                      <tr className="border-b border-white/10 text-xs uppercase tracking-wide opacity-70">
+                                        <th className="p-2 font-medium">
+                                          Servicio
+                                        </th>
+                                        <th className="p-2 font-medium">
+                                          Venta
+                                        </th>
+                                        <th className="p-2 font-medium">
+                                          Cobrado
+                                        </th>
+                                        <th className="p-2 font-medium">
+                                          Saldo
+                                        </th>
+                                        <th className="p-2 font-medium">
+                                          Comision vendedor
+                                        </th>
+                                        <th className="p-2 font-medium">
+                                          Comision lider
+                                        </th>
+                                        <th className="p-2 font-medium">
+                                          Comision agencia
+                                        </th>
+                                      </tr>
+                                    </thead>
+                                    <tbody>
+                                      {services.map((svc) => {
+                                        const serviceLabel =
+                                          svc.agencyServiceId &&
+                                          svc.agencyServiceId > 0
+                                            ? `Servicio N° ${svc.agencyServiceId}`
+                                            : "Servicio sin N° interno";
+                                        const serviceDesc = [
+                                          svc.type,
+                                          svc.destination,
+                                          svc.description,
+                                        ]
+                                          .filter(Boolean)
+                                          .join(" · ");
+                                        return (
+                                          <tr
+                                            key={`svc-${group.userId}-${bookingId}-${svc.idService}`}
+                                            className="border-b border-white/10"
+                                          >
+                                            <td className="p-2">
+                                              <p className="font-medium">
+                                                {serviceLabel}
                                               </p>
-                                            )}
-                                          </td>
-                                          <td className="p-2">
-                                            {formatMoney(svc.sale, svc.currency)}
-                                          </td>
-                                          <td className="p-2">
-                                            {formatMoney(svc.paid, svc.currency)}
-                                          </td>
-                                          <td className="p-2">
-                                            {formatMoney(svc.pending, svc.currency)}
-                                          </td>
-                                          <td className="p-2">
-                                            {formatMoney(
-                                              svc.sellerCommission,
-                                              svc.currency,
-                                            )}
-                                          </td>
-                                          <td className="p-2">
-                                            {formatMoney(
-                                              svc.leaderCommission,
-                                              svc.currency,
-                                            )}
-                                          </td>
-                                          <td className="p-2">
-                                            {formatMoney(
-                                              svc.agencyCommission,
-                                              svc.currency,
-                                            )}
-                                          </td>
-                                        </tr>
-                                      );
-                                    })}
-                                  </tbody>
-                                </table>
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
+                                              {serviceDesc && (
+                                                <p className="text-xs opacity-70">
+                                                  {serviceDesc}
+                                                </p>
+                                              )}
+                                            </td>
+                                            <td className="p-2">
+                                              {formatMoney(
+                                                svc.sale,
+                                                svc.currency,
+                                              )}
+                                            </td>
+                                            <td className="p-2">
+                                              {formatMoney(
+                                                svc.paid,
+                                                svc.currency,
+                                              )}
+                                            </td>
+                                            <td className="p-2">
+                                              {formatMoney(
+                                                svc.pending,
+                                                svc.currency,
+                                              )}
+                                            </td>
+                                            <td className="p-2">
+                                              {formatMoney(
+                                                svc.sellerCommission,
+                                                svc.currency,
+                                              )}
+                                            </td>
+                                            <td className="p-2">
+                                              {formatMoney(
+                                                svc.leaderCommission,
+                                                svc.currency,
+                                              )}
+                                            </td>
+                                            <td className="p-2">
+                                              {formatMoney(
+                                                svc.agencyCommission,
+                                                svc.currency,
+                                              )}
+                                            </td>
+                                          </tr>
+                                        );
+                                      })}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {data && data.items.length === 0 && !loading && (
+            <p className="text-center opacity-80">
+              No hay datos para ese rango.
+            </p>
+          )}
+
+          {exportDialogOpen && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+              <button
+                type="button"
+                onClick={closeExportDialog}
+                className="absolute inset-0 bg-black/45 backdrop-blur-[2px]"
+                aria-label="Cerrar selector de formato"
+              />
+              <div
+                className={`${GLASS} relative z-10 w-full max-w-md border-white/20 p-5`}
+              >
+                <h3 className="text-base font-semibold">Descargar planilla</h3>
+                <p className="mt-1 text-sm opacity-75">
+                  Elegi el formato de descarga para el periodo en pantalla.
+                </p>
+                <div className="mt-4 flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => exportSheet("csv")}
+                    disabled={exportingSheet}
+                    className={BTN_SKY}
+                  >
+                    Excel / CSV
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => exportSheet("json")}
+                    disabled={exportingSheet}
+                    className={BTN_SKY}
+                  >
+                    JSON
+                  </button>
+                  <button
+                    type="button"
+                    onClick={closeExportDialog}
+                    disabled={exportingSheet}
+                    className={BTN_ROSE}
+                  >
+                    Cancelar
+                  </button>
                 </div>
-              );
-            })}
-          </div>
-        )}
-
-        {data && data.items.length === 0 && !loading && (
-          <p className="text-center opacity-80">No hay datos para ese rango.</p>
-        )}
-
-        {exportDialogOpen && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-            <button
-              type="button"
-              onClick={closeExportDialog}
-              className="absolute inset-0 bg-black/45 backdrop-blur-[2px]"
-              aria-label="Cerrar selector de formato"
-            />
-            <div
-              className={`${GLASS} relative z-10 w-full max-w-md border-white/20 p-5`}
-            >
-              <h3 className="text-base font-semibold">Descargar planilla</h3>
-              <p className="mt-1 text-sm opacity-75">
-                Elegi el formato de descarga para el periodo en pantalla.
-              </p>
-              <div className="mt-4 flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={() => exportSheet("csv")}
-                  disabled={exportingSheet}
-                  className={BTN_SKY}
-                >
-                  Excel / CSV
-                </button>
-                <button
-                  type="button"
-                  onClick={() => exportSheet("json")}
-                  disabled={exportingSheet}
-                  className={BTN_SKY}
-                >
-                  JSON
-                </button>
-                <button
-                  type="button"
-                  onClick={closeExportDialog}
-                  disabled={exportingSheet}
-                  className={BTN_ROSE}
-                >
-                  Cancelar
-                </button>
               </div>
             </div>
-          </div>
-        )}
+          )}
+        </div>
       </section>
     </ProtectedRoute>
   );

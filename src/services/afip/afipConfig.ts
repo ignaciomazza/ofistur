@@ -60,9 +60,23 @@ export interface AfipClient {
   };
 }
 
+export type AfipIssuerIdentity = {
+  cuit: string;
+  environment: "production" | "testing";
+};
+
 type AfipCtor = new (opts: AfipCtorOptions) => AfipClient;
 // eslint-disable-next-line @typescript-eslint/consistent-type-assertions
 const Afip = AfipLib as unknown as AfipCtor;
+
+type GenericWsfeClient = AfipClient & Pick<AfipLib, "WebService" | "ElectronicBilling">;
+
+export type AfipIssuanceSession = {
+  client: AfipClient;
+  issuer: AfipIssuerIdentity;
+  submitCreditNote: (voucher: Record<string, unknown>) => Promise<unknown>;
+  submitInvoice?: (voucher: Record<string, unknown>) => Promise<unknown>;
+};
 
 /** ------------------------------------------------------------------------
  *  Cifrado — AES-256-GCM "iv:ct:tag" (hex) para cert/key en DB
@@ -154,6 +168,7 @@ type AfipMaterials = {
 
 async function loadArcaMaterials(
   agencyId: number,
+  strictAgencyCredentials = false,
 ): Promise<AfipMaterials | null> {
   const cfg = await prisma.agencyArcaConfig.findUnique({
     where: { agencyId },
@@ -163,7 +178,12 @@ async function loadArcaMaterials(
       keyEncrypted: true,
     },
   });
-  if (!cfg?.certEncrypted || !cfg?.keyEncrypted) return null;
+  if (!cfg?.certEncrypted || !cfg?.keyEncrypted) {
+    if (strictAgencyCredentials && (cfg?.certEncrypted || cfg?.keyEncrypted)) {
+      throw new Error("La agencia tiene un certificado ARCA incompleto.");
+    }
+    return null;
+  }
 
   const CUIT = parseCUIT(cfg.taxIdRepresentado);
   if (!CUIT) throw new Error("CUIT inválido o faltante en ARCA");
@@ -174,8 +194,33 @@ async function loadArcaMaterials(
   return { CUIT, cert, key, production: true };
 }
 
-async function loadAgencyMaterials(agencyId: number): Promise<AfipMaterials> {
-  const arca = await loadArcaMaterials(agencyId);
+function globalMaterialsForIssuer(CUIT: number) {
+  const cert = pemFromEnvBase64("AFIP_CERT_BASE64");
+  const key = pemFromEnvBase64("AFIP_KEY_BASE64");
+  if (!cert || !key) return null;
+
+  try {
+    const certificate = new crypto.X509Certificate(cert);
+    const serial = certificate.subject.match(
+      /^serialNumber\s*=\s*(?:CUIT\s*)?((?:\d[ -]*){11})\s*$/im,
+    )?.[1];
+    // A server-configured represented CUIT binds a delegated certificate to one issuer.
+    const assigned = parseCUIT(process.env.AFIP_GLOBAL_ISSUER_CUIT);
+    const matchesIssuer = assigned ? assigned === CUIT : parseCUIT(serial) === CUIT;
+    if (matchesIssuer && certificate.checkPrivateKey(crypto.createPrivateKey(key))) {
+      return { cert, key };
+    }
+  } catch {
+    // Malformed certificates or non-matching keys cannot authorize a new invoice.
+  }
+  return null;
+}
+
+async function loadAgencyMaterials(
+  agencyId: number,
+  strictAgencyCredentials = false,
+): Promise<AfipMaterials> {
+  const arca = await loadArcaMaterials(agencyId, strictAgencyCredentials);
   if (arca) return arca;
 
   const a = await prisma.agency.findUnique({
@@ -187,11 +232,18 @@ async function loadAgencyMaterials(agencyId: number): Promise<AfipMaterials> {
   const CUIT = parseCUIT(a.tax_id);
   if (!CUIT) throw new Error("CUIT inválido o faltante para la agencia");
 
-  const cert =
-    pemFromEncrypted(a.afip_cert_base64) ??
-    pemFromEnvBase64("AFIP_CERT_BASE64");
-  const key =
-    pemFromEncrypted(a.afip_key_base64) ?? pemFromEnvBase64("AFIP_KEY_BASE64");
+  const savedCert = pemFromEncrypted(a.afip_cert_base64);
+  const savedKey = pemFromEncrypted(a.afip_key_base64);
+  if (strictAgencyCredentials) {
+    if (savedCert && savedKey) return { CUIT, cert: savedCert, key: savedKey };
+    if (savedCert || savedKey) throw new Error("La agencia tiene un certificado AFIP incompleto.");
+    const global = globalMaterialsForIssuer(CUIT);
+    if (global) return { CUIT, ...global };
+    throw new Error("Faltan cert/key de AFIP verificables para la agencia.");
+  }
+
+  const cert = savedCert ?? pemFromEnvBase64("AFIP_CERT_BASE64");
+  const key = savedKey ?? pemFromEnvBase64("AFIP_KEY_BASE64");
   if (!cert || !key) throw new Error("Faltan cert/key de AFIP para la agencia");
 
   return { CUIT, cert, key };
@@ -281,6 +333,64 @@ export async function getAfipForAgency(agencyId: number): Promise<AfipClient> {
   const inst = buildAfip(mats);
   cacheByAgency.set(agencyId, inst);
   return inst;
+}
+
+/** Bind the client and its identity to the same configuration snapshot. */
+export async function getAfipIssuanceSession(
+  agencyId: number,
+  options: { strictAgencyCredentials?: boolean } = {},
+): Promise<AfipIssuanceSession> {
+  const connection = await prisma.agencyArcaConfig.findUnique({
+    where: { agencyId },
+    select: { status: true },
+  });
+  if (connection?.status === "disconnected" || connection?.status === "error") {
+    throw new Error("ARCA está desconectada. Reconectá la agencia para continuar.");
+  }
+  const materials = await loadAgencyMaterials(agencyId, options.strictAgencyCredentials);
+  const production = materials.production ?? process.env.AFIP_ENV === "production";
+  if (options.strictAgencyCredentials && !/^\d{11}$/.test(String(materials.CUIT))) {
+    throw new Error("El CUIT fiscal de la agencia no es válido.");
+  }
+  if (options.strictAgencyCredentials && !production &&
+      (process.env.VERCEL_ENV === "production" || process.env.AFIP_ENV !== "testing")) {
+    throw new Error("La facturación requiere una conexión de producción de esta agencia.");
+  }
+  const client = buildAfip({ ...materials, production }) as GenericWsfeClient;
+
+  // The specialized SDK client throws for rejected details. Keep the full WSFE
+  // envelope to distinguish an exact rejection from an interrupted response.
+  const submitVoucher = async (voucher: Record<string, unknown>) => {
+    const { WSDL, URL, WSDL_TEST, URL_TEST, soapv12 } = client.ElectronicBilling;
+    const wsfe = client.WebService("wsfe", {
+      WSDL, URL, WSDL_TEST, URL_TEST, soapV1_2: soapv12,
+    });
+    const { token, sign } = await wsfe.getTokenAuthorization();
+    const { CantReg, PtoVta, CbteTipo, Iva, CbtesAsoc, ...detail } = voucher;
+    return wsfe.executeRequest("FECAESolicitar", {
+      Auth: { Token: token, Sign: sign, Cuit: materials.CUIT },
+      FeCAEReq: {
+        FeCabReq: { CantReg, PtoVta, CbteTipo },
+        FeDetReq: {
+          FECAEDetRequest: {
+            ...detail,
+            ...(Iva ? { Iva: { AlicIva: Iva } } : {}),
+            ...(CbtesAsoc ? { CbtesAsoc: { CbteAsoc: CbtesAsoc } } : {}),
+          },
+        },
+      },
+    });
+  };
+
+  return {
+    client,
+    issuer: {
+      cuit: String(materials.CUIT),
+      environment: production ? "production" : "testing",
+    },
+    submitCreditNote: submitVoucher,
+    submitInvoice: submitVoucher,
+  };
 }
 
 export async function getAfipFromRequest(

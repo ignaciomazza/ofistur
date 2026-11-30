@@ -1,3 +1,8 @@
+import { validateGroupReceiptReferences } from "@/services/groups/receiptReferences";
+import { resolveReceiptOperatorCredit, syncReceiptOperatorCredit } from "@/services/groups/receiptOperatorCredit";
+import { asGroupReceiptMetadata } from "@/lib/groups/groupReceiptMetadata";
+import { readGroupReceiptServiceAllocations } from "@/lib/groups/receiptServiceAllocations";
+import { resolveGroupReceiptServiceAllocations } from "@/services/groups/receiptServiceAllocations";
 import type { NextApiRequest, NextApiResponse } from "next";
 import { Prisma } from "@prisma/client";
 import prisma from "@/lib/prisma";
@@ -39,31 +44,43 @@ async function findReceipt(
   const rows = await prisma.$queryRaw<
     Array<{
       id_travel_group_receipt: number;
+      agency_travel_group_receipt_id: number | null;
       travel_group_passenger_id: number;
       client_id: number;
       client_ids: number[] | null;
       service_refs: number[] | null;
       metadata: Prisma.JsonValue | null;
+      edit_version: string;
+      issue_date: Date;
       amount: Prisma.Decimal | number | string;
       amount_currency: string;
+      payment_method: string | null;
       payment_fee_amount: Prisma.Decimal | number | string | null;
       base_amount: Prisma.Decimal | number | string | null;
       base_currency: string | null;
+      counter_amount: Prisma.Decimal | number | string | null;
+      counter_currency: string | null;
       booking_id: number | null;
     }>
   >(Prisma.sql`
     SELECT
       r."id_travel_group_receipt",
+      r."agency_travel_group_receipt_id",
       r."travel_group_passenger_id",
       r."client_id",
       r."client_ids",
       r."service_refs",
       r."metadata",
+      r."updated_at"::TEXT AS "edit_version",
+      r."issue_date",
       r."amount",
       r."amount_currency",
+      r."payment_method",
       r."payment_fee_amount",
       r."base_amount",
       r."base_currency",
+      r."counter_amount",
+      r."counter_currency",
       p."booking_id"
     FROM "TravelGroupReceipt" r
     LEFT JOIN "TravelGroupPassenger" p
@@ -77,7 +94,10 @@ async function findReceipt(
 }
 
 async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
-  const ctx = await requireGroupFinanceContext(req, res, { write: true });
+  const ctx = await requireGroupFinanceContext(req, res, {
+    write: true,
+    operation: "receipts",
+  });
   if (!ctx) return;
   if (!req.body || typeof req.body !== "object") {
     return groupApiError(res, 400, "Body inválido o vacío.", {
@@ -123,6 +143,8 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
     counter_currency?: unknown;
     clientIds?: unknown;
     serviceIds?: unknown;
+    serviceAllocations?: unknown;
+    service_allocations?: unknown;
     payments?: unknown;
     pdf_items?: unknown;
   };
@@ -143,7 +165,7 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
     );
   }
 
-  const issueDate = parseDateInput(body.issue_date) ?? new Date();
+  const issueDate = parseDateInput(body.issue_date) ?? existing.issue_date;
   const amountString =
     typeof body.amountString === "string" && body.amountString.trim()
       ? body.amountString.trim().slice(0, 300)
@@ -155,7 +177,10 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
     body.payment_fee_amount === ""
       ? null
       : toDecimal(Number(body.payment_fee_amount)).toDecimalPlaces(2);
+  const hasPayments = Object.prototype.hasOwnProperty.call(body, "payments");
+  const operatorCreditEnabled = asGroupReceiptMetadata(existing.metadata).operator_credit_version === 1;
   const paymentMethod =
+    body.payment_method === undefined && (!hasPayments || !operatorCreditEnabled) ? existing.payment_method :
     typeof body.payment_method === "string" && body.payment_method.trim()
       ? body.payment_method.trim().slice(0, 120)
       : null;
@@ -206,7 +231,6 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
         .map((item) => parseOptionalPositiveInt(item))
         .filter((item): item is number => !!item)
     : [];
-  const hasPayments = Object.prototype.hasOwnProperty.call(body, "payments");
   if (hasPayments && !Array.isArray(body.payments)) {
     return groupApiError(res, 400, "payments inválidos.", {
       code: "GROUP_FINANCE_RECEIPT_PAYMENTS_INVALID",
@@ -271,8 +295,8 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
           : [],
     ),
   );
-  const nextMetadata = withGroupReceiptPdfItemsInMetadata(
-    withGroupReceiptPaymentsInMetadata(existing.metadata, effectivePayments),
+  let nextMetadata = withGroupReceiptPdfItemsInMetadata(
+    hasPayments ? withGroupReceiptPaymentsInMetadata(existing.metadata, effectivePayments) : existing.metadata,
     effectivePdfItems,
   );
   const previousPayments = readGroupReceiptPaymentsFromMetadata(
@@ -291,9 +315,7 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
     {
       amount: toAmountNumber(amount),
       amountCurrency,
-      paymentFeeAmount: paymentFeeAmount
-        ? toAmountNumber(paymentFeeAmount)
-        : 0,
+      paymentFeeAmount: paymentFeeAmount ? toAmountNumber(paymentFeeAmount) : 0,
       baseAmount: baseAmount ? toAmountNumber(baseAmount) : null,
       baseCurrency,
       payments: effectivePayments,
@@ -317,6 +339,25 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
 
   try {
     await prisma.$transaction(async (tx) => {
+      const { payments, postings } = await resolveReceiptOperatorCredit(tx, {
+        agencyId: ctx.auth.id_agency,
+        payments: effectivePayments,
+        paymentMethod,
+        previousPayments: operatorCreditEnabled ? previousPayments : undefined,
+        historical: operatorCreditEnabled ? undefined : {
+          payments: previousPayments,
+          paymentMethod: existing.payment_method,
+          financialsChanged: !creditsAreEquivalent ||
+            toAmountNumber(counterAmount) !== toAmountNumber(existing.counter_amount) ||
+            counterCurrency !== existing.counter_currency,
+        },
+      });
+      if (operatorCreditEnabled) nextMetadata = withGroupReceiptPaymentsInMetadata(nextMetadata, payments);
+      await validateGroupReceiptReferences(tx, {
+        agencyId: ctx.auth.id_agency,
+        clientIds: finalClientIds,
+        payments,
+      });
       const validation = await validateGroupReceiptDebtForPassenger(tx, {
         agencyId: ctx.auth.id_agency,
         groupId: ctx.group.id_travel_group,
@@ -334,7 +375,7 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
             : 0,
           baseAmount: baseAmount ? toAmountNumber(baseAmount) : null,
           baseCurrency,
-          payments: effectivePayments,
+          payments,
         },
         excludeReceiptId: receiptId,
       });
@@ -346,6 +387,50 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
         });
       }
       finalServiceIds = validation.normalizedServiceIds;
+      const hasAllocationField =
+        Object.prototype.hasOwnProperty.call(body, "serviceAllocations") ||
+        Object.prototype.hasOwnProperty.call(body, "service_allocations");
+      const supportsAdjustment =
+        asGroupReceiptMetadata(existing.metadata)
+          .service_allocations_version === 1;
+      const previousAllocations = readGroupReceiptServiceAllocations(
+        existing.metadata,
+      );
+      if (hasAllocationField && !supportsAdjustment) {
+        throw new GroupFinanceRequestError({
+          status: 409,
+          code: "GROUP_FINANCE_HISTORICAL_RECEIPT_ALLOCATION_LOCKED",
+          message:
+            "Este recibo es anterior al ajuste por servicio. Se conserva sin reparto.",
+        });
+      }
+      if (supportsAdjustment) {
+        const allocations = await resolveGroupReceiptServiceAllocations(tx, {
+          agencyId: ctx.auth.id_agency,
+          groupId: ctx.group.id_travel_group,
+          passengerId: existing.travel_group_passenger_id,
+          selectedServiceIds: finalServiceIds,
+          raw: hasAllocationField
+            ? Object.prototype.hasOwnProperty.call(body, "serviceAllocations")
+              ? body.serviceAllocations
+              : body.service_allocations
+            : previousAllocations,
+          previous: previousAllocations,
+          receipt: {
+            amount: toAmountNumber(amount),
+            amount_currency: amountCurrency,
+            payment_fee_amount: toAmountNumber(paymentFeeAmount),
+            base_amount: baseAmount == null ? null : toAmountNumber(baseAmount),
+            base_currency: baseCurrency,
+            payments,
+          },
+        });
+        nextMetadata = {
+          ...nextMetadata,
+          service_allocations_version: 1,
+          service_allocations: allocations,
+        };
+      }
 
       if (shouldResettle) {
         await releaseGroupReceiptClientPayments(tx, {
@@ -374,10 +459,11 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
           "client_ids" = ${finalClientIds},
           "service_refs" = ${finalServiceIds},
           "metadata" = ${nextMetadata}::jsonb,
-          "updated_at" = NOW()
+          "updated_at" = GREATEST(clock_timestamp(), "updated_at" + INTERVAL '1 millisecond')
       WHERE "id_travel_group_receipt" = ${receiptId}
         AND "id_agency" = ${ctx.auth.id_agency}
         AND "travel_group_id" = ${ctx.group.id_travel_group}
+        AND "updated_at"::TEXT = ${existing.edit_version}
     `);
       if (updatedReceiptCount !== 1) {
         throw new GroupFinanceRequestError({
@@ -387,6 +473,12 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
           solution: "Refrescá la grupal y volvé a intentarlo.",
         });
       }
+
+      await syncReceiptOperatorCredit(tx, {
+        auth: ctx.auth,
+        receiptId,
+        receipt: { number: existing.agency_travel_group_receipt_id, concept, issueDate, postings },
+      });
 
       if (shouldResettle) {
         await settleGroupReceiptClientPayments(tx, {
@@ -402,7 +494,7 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
           paymentFeeAmount,
           baseAmount,
           baseCurrency,
-          payments: effectivePayments,
+          payments,
         });
       } else {
         await tx.travelGroupClientPayment.updateMany({
@@ -433,7 +525,10 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
 }
 
 async function handleDelete(req: NextApiRequest, res: NextApiResponse) {
-  const ctx = await requireGroupFinanceContext(req, res, { write: true });
+  const ctx = await requireGroupFinanceContext(req, res, {
+    write: true,
+    operation: "receipts",
+  });
   if (!ctx) return;
 
   const receiptId = parseOptionalPositiveInt(
@@ -481,12 +576,25 @@ async function handleDelete(req: NextApiRequest, res: NextApiResponse) {
         reason: "Recibo de grupal eliminado",
       });
 
-      await tx.$executeRaw(Prisma.sql`
+      await syncReceiptOperatorCredit(tx, {
+        auth: ctx.auth,
+        receiptId,
+      });
+      const deleted = await tx.$executeRaw(Prisma.sql`
         DELETE FROM "TravelGroupReceipt"
         WHERE "id_travel_group_receipt" = ${receiptId}
           AND "id_agency" = ${ctx.auth.id_agency}
           AND "travel_group_id" = ${ctx.group.id_travel_group}
+          AND "updated_at"::TEXT = ${existing.edit_version}
       `);
+      if (deleted !== 1) {
+        throw new GroupFinanceRequestError({
+          status: 409,
+          code: "GROUP_FINANCE_RECEIPT_CHANGED",
+          message: "El recibo cambió mientras intentabas eliminarlo.",
+          solution: "Refrescá la grupal y volvé a intentarlo.",
+        });
+      }
     });
   } catch (error) {
     if (isGroupFinanceRequestError(error)) {

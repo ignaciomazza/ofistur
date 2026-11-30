@@ -93,7 +93,7 @@ function splitAmounts(
 }
 
 async function handleGet(req: NextApiRequest, res: NextApiResponse) {
-  const ctx = await requireGroupFinanceContext(req, res);
+  const ctx = await requireGroupFinanceContext(req, res, { operation: "payment_plans" });
   if (!ctx) return;
 
   const passengerId = parseOptionalPositiveInt(
@@ -186,7 +186,7 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
 }
 
 async function handlePost(req: NextApiRequest, res: NextApiResponse) {
-  const ctx = await requireGroupFinanceContext(req, res, { write: true });
+  const ctx = await requireGroupFinanceContext(req, res, { write: true, operation: "payment_plans" });
   if (!ctx) return;
   if (!req.body || typeof req.body !== "object") {
     return groupApiError(res, 400, "Body inválido o vacío.", {

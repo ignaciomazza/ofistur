@@ -1,5 +1,6 @@
 import { Prisma } from "@prisma/client";
 import { decodeInventoryServiceId } from "@/lib/groups/inventoryServiceRefs";
+import { countGroupFiscalActivity } from "@/lib/groups/fiscalActivity";
 
 export class GroupFinanceRequestError extends Error {
   readonly status: number;
@@ -148,7 +149,8 @@ export async function findGroupServiceFinancialReferences(
       },
     }),
   ]);
-  return { receipts, invoices };
+  const fiscal = await countGroupFiscalActivity(tx,args);
+  return { receipts, invoices: invoices + fiscal.invoices + fiscal.attempts };
 }
 
 export async function assertGroupServiceHasNoFinancialReferences(
@@ -170,7 +172,7 @@ export async function assertGroupServiceHasNoFinancialReferences(
     message:
       "No se puede modificar el servicio porque tiene recibos o facturas vinculadas.",
     solution:
-      "Revisá o eliminá primero los documentos financieros asociados al servicio.",
+      "Revisá los documentos vinculados. Los comprobantes fiscales deben conservarse.",
   });
 }
 
@@ -200,9 +202,10 @@ export async function assertGroupPassengerDepartureCanChange(
       tx.travelGroupOperatorDue.count({ where: sharedWhere }),
       tx.travelGroupOperatorPayment.count({ where: sharedWhere }),
     ]);
+  const fiscal = await countGroupFiscalActivity(tx,args);
 
   if (
-    clientPayments + receipts + invoices + operatorDues + operatorPayments ===
+    clientPayments + receipts + invoices + operatorDues + operatorPayments + fiscal.invoices + fiscal.attempts ===
     0
   ) {
     return;

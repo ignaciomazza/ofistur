@@ -3,6 +3,7 @@ import prisma from "@/lib/prisma";
 import { Prisma } from "@prisma/client";
 import { jwtVerify, type JWTPayload } from "jose";
 import { parseDateInputInBuenosAires } from "@/lib/buenosAiresDate";
+import { isCommissionBasis } from "@/types/commission";
 
 /* ===== auth helpers ===== */
 
@@ -66,6 +67,7 @@ type PutBody = {
   own_pct?: number | string;
   valid_from?: string; // YYYY-MM-DD (opcional)
   shares?: Array<{ beneficiary_user_id: number; percent: number | string }>;
+  basis?: unknown;
 };
 
 export default async function handler(
@@ -109,7 +111,10 @@ export default async function handler(
   if (req.method === "PUT") {
     if (!isManager) return res.status(403).json({ error: "No autorizado" });
 
-    const { own_pct, valid_from, shares }: PutBody = req.body ?? {};
+    const { own_pct, valid_from, shares, basis }: PutBody = req.body ?? {};
+    if (basis !== undefined && !isCommissionBasis(basis)) {
+      return res.status(400).json({ error: "Base de comisión inválida" });
+    }
     try {
       // normalizar
       const newOwnPct =
@@ -162,6 +167,7 @@ export default async function handler(
         where: { id_rule_set: ruleId },
         data: {
           own_pct: new Prisma.Decimal(newOwnPct),
+          basis,
           valid_from: parsedValidFrom ?? rule.valid_from,
           shares: {
             deleteMany: {},

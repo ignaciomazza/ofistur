@@ -712,17 +712,10 @@ async function createCreditEntryForInvestment(
     select: { id_entry: true },
   });
 
-  const acc = await tx.creditAccount.findUnique({
+  await tx.creditAccount.update({
     where: { id_credit_account: account_id },
-    select: { balance: true },
+    data: { balance: { increment: deltaDecimal(amountAbs, "investment") } },
   });
-  if (acc) {
-    const next = acc.balance.add(deltaDecimal(amountAbs, "investment"));
-    await tx.creditAccount.update({
-      where: { id_credit_account: account_id },
-      data: { balance: next },
-    });
-  }
 
   return entry;
 }
@@ -769,17 +762,10 @@ async function createCreditEntryForInvestmentAmount(
     select: { id_entry: true },
   });
 
-  const acc = await tx.creditAccount.findUnique({
+  await tx.creditAccount.update({
     where: { id_credit_account: account_id },
-    select: { balance: true },
+    data: { balance: { increment: deltaDecimal(Math.abs(amountAbs), opts?.doc_type || "investment") } },
   });
-  if (acc) {
-    const next = acc.balance.add(deltaDecimal(Math.abs(amountAbs), opts?.doc_type || "investment"));
-    await tx.creditAccount.update({
-      where: { id_credit_account: account_id },
-      data: { balance: next },
-    });
-  }
 
   return entry;
 }

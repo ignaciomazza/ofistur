@@ -1,19 +1,22 @@
 export type PlanKey = "basico" | "medio" | "pro";
 export const IVA_RATE = 0.21;
+export const INCLUDED_USERS = 3;
+export const EXTRA_USER_PRICE_USD = 5;
 
+// Monthly plan prices and extra users include taxes. Storage remains an optional add-on.
 export const PLAN_DATA: Record<
   PlanKey,
   { label: string; base: number; short: string }
 > = {
   basico: {
-    label: "Basico",
+    label: "Básico",
     base: 20,
-    short: "Pasajeros, reservas, facturacion y recibos",
+    short: "Pasajeros, reservas, facturación y recibos",
   },
   medio: {
     label: "Medio",
     base: 40,
-    short: "Calendario, templates, gastos y analisis",
+    short: "Calendario, templates, gastos y análisis",
   },
   pro: {
     label: "Pro",
@@ -67,17 +70,7 @@ export function normalizeUsersCount(value: number) {
 
 export function calcExtraUsersCost(users: number): number {
   const n = normalizeUsersCount(users);
-  if (n <= 3) return 0;
-  if (n <= 10) return (n - 3) * 5;
-  return 35 + (n - 10) * 10;
-}
-
-export function calcInfraCost(users: number): number {
-  const n = normalizeUsersCount(users);
-  if (n <= 3) return 0;
-  if (n <= 7) return 20;
-  if (n <= 12) return 30;
-  return 30 + (n - 12) * 10;
+  return Math.max(0, n - INCLUDED_USERS) * EXTRA_USER_PRICE_USD;
 }
 
 export function calcStorageAddon(
@@ -87,30 +80,24 @@ export function calcStorageAddon(
   return enabled ? STORAGE_PLAN_DATA[planKey].base : 0;
 }
 
-export function calcMonthlyBase(
+export function calcMonthlyTotal(
   planKey: PlanKey,
   users: number,
-  opts?: { storageEnabled?: boolean },
+  opts?: { storageEnabled?: boolean; vatRate?: number },
 ): number {
   return (
     PLAN_DATA[planKey].base +
     calcExtraUsersCost(users) +
-    calcInfraCost(users) +
-    calcStorageAddon(planKey, Boolean(opts?.storageEnabled))
+    applyVat(
+      calcStorageAddon(planKey, Boolean(opts?.storageEnabled)),
+      opts?.vatRate ?? IVA_RATE,
+    )
   );
 }
 
 export function applyVat(value: number, rate: number = IVA_RATE): number {
   const safe = Number.isFinite(value) ? value : 0;
   return safe * (1 + rate);
-}
-
-export function calcMonthlyBaseWithVat(
-  planKey: PlanKey,
-  users: number,
-  opts?: { storageEnabled?: boolean },
-): number {
-  return applyVat(calcMonthlyBase(planKey, users, opts));
 }
 
 export function calcVatFromTotal(totalWithVat: number, rate: number = IVA_RATE): number {

@@ -2,6 +2,8 @@
 
 import Link from "next/link";
 import { STUDIO_NAV_GROUPS } from "@/components/studio/studioNavGroups";
+import { useAuth } from "@/context/AuthContext";
+import { normalizeRole } from "@/utils/permissions";
 
 const cx = (...values: Array<string | false | null | undefined>) =>
   values.filter(Boolean).join(" ");
@@ -24,6 +26,8 @@ export default function StudioSystemNavigation({
   backLabel = "Volver",
   intro = "Navegá por el sistema sin salir del estudio.",
 }: Props) {
+  const { role, canUseWebsites } = useAuth();
+  const currentRole = normalizeRole(role);
   return (
     <div className="space-y-3">
       <div className={PANEL_CLASS}>
@@ -38,7 +42,10 @@ export default function StudioSystemNavigation({
         ) : null}
       </div>
 
-      {STUDIO_NAV_GROUPS.map((group) => (
+      {STUDIO_NAV_GROUPS.filter((group) =>
+        (!group.requiresWebsiteAccess || canUseWebsites) &&
+        (!group.roles || group.roles.includes(currentRole)),
+      ).map((group) => (
         <details
           key={group.title}
           open
@@ -62,7 +69,7 @@ export default function StudioSystemNavigation({
             </svg>
           </summary>
           <div className="mt-2 space-y-1.5 border-t border-slate-300/45 pt-2 dark:border-slate-200/15">
-            {group.links.map((entry) => (
+            {group.links.filter((entry) => !entry.roles || entry.roles.includes(currentRole)).map((entry) => (
               <Link key={`${group.title}-${entry.href}`} href={entry.href} className={STUDIO_NAV_LINK}>
                 {entry.label} <span>↗</span>
               </Link>

@@ -83,6 +83,7 @@ model Agency {
   invoices                     Invoice[]
   invoiceIssuanceAttempts      InvoiceIssuanceAttempt[]
   creditNotes                  CreditNote[]
+  creditNoteIssuanceAttempts   CreditNoteIssuanceAttempt[]
   services                     Service[]
   operatorDues                 OperatorDue[]
   clientPayments               ClientPayment[]
@@ -95,7 +96,11 @@ model Agency {
   ClientRelation               ClientRelation[]
   creditAccounts               CreditAccount[]
   creditEntries                CreditEntry[]
+  groupReceiptCreditRequests   TravelGroupReceiptCreditRequest[]
+  groupOperatorPaymentRequests TravelGroupOperatorPaymentRequest[]
   agencyCounters               AgencyCounter[]
+  managedWebsite               Website?
+  webMediaAssets               WebMediaAsset[]
 
   @@index([billing_owner_agency_id])
 }
@@ -198,6 +203,7 @@ model User {
   verifiedReceipts                   Receipt[]                    @relation("ReceiptVerifiedBy")
   verifiedOtherIncomes               OtherIncome[]                @relation("OtherIncomeVerifiedBy")
   createdFiles                       FileAsset[]                  @relation("FileCreatedBy")
+  websiteRevisions                   WebsiteRevision[]
   createdOtherIncomes                OtherIncome[]                @relation("OtherIncomeCreatedBy")
   paidClientPayments                 ClientPayment[]              @relation("ClientPaymentPaidBy")
   clientPaymentAudits                ClientPaymentAudit[]         @relation("ClientPaymentAuditChangedBy")
@@ -343,6 +349,7 @@ model TravelGroup {
   departures  TravelGroupDeparture[]
   inventories TravelGroupInventory[]
   passengers  TravelGroupPassenger[]
+  fiscalInvoices Invoice[]
 
   @@unique([id_agency, agency_travel_group_id], name: "agency_travel_group_id_unique")
   @@index([id_agency, status])
@@ -429,6 +436,8 @@ model TravelGroupPassenger {
   booking                          Booking?              @relation("BookingTravelGroupPassenger", fields: [booking_id], references: [id_booking], onDelete: SetNull)
   client_id                        Int?
   client                           Client?               @relation(fields: [client_id], references: [id_client], onDelete: SetNull)
+  fiscalInvoices                   Invoice[]
+  invoiceIssuanceAttempts           InvoiceIssuanceAttempt[]
 
   status            String @default("PENDIENTE")
   waitlist_position Int?
@@ -546,6 +555,8 @@ model TravelGroupReceipt {
   verified_at                    DateTime?
   verified_by                    Int?
   verifiedBy                     User?    @relation("TravelGroupReceiptVerifiedBy", fields: [verified_by], references: [id_user], onDelete: SetNull)
+  operatorCreditEntries          CreditEntry[]
+  operatorCreditRequests         TravelGroupReceiptCreditRequest[]
   created_at                     DateTime @default(now())
   updated_at                     DateTime @updatedAt
 
@@ -557,6 +568,23 @@ model TravelGroupReceipt {
   @@index([issue_date])
   @@index([verification_status])
   @@index([verified_by])
+}
+
+model TravelGroupReceiptCreditRequest {
+  id_agency                 Int
+  agency                    Agency              @relation(fields: [id_agency], references: [id_agency], onDelete: Cascade)
+  request_key               String
+  request_hash              String
+  travel_group_id           Int
+  receipt_id                Int?
+  receipt                   TravelGroupReceipt? @relation(fields: [receipt_id], references: [id_travel_group_receipt], onDelete: SetNull)
+  operation                 String              @default("receipt")
+  requires_operator_credit  Boolean             @default(true)
+  receipt_ids               Int[]               @default([])
+  result                    Json?
+
+  @@id([id_agency, request_key])
+  @@index([receipt_id])
 }
 
 model TravelGroupOperatorDue {
@@ -607,16 +635,33 @@ model TravelGroupOperatorPayment {
   counter_currency                        String?
   service_refs                            Int[]     @default([])
   payload                                 Json?
+  excess_managed                          Boolean   @default(false)
   created_by                              Int?
   created_at                              DateTime  @default(now())
   updated_at                              DateTime  @updatedAt
+  excessCreditEntry                       CreditEntry?
+  requests                                TravelGroupOperatorPaymentRequest[]
 
   @@unique([id_agency, agency_travel_group_operator_payment_id], name: "agency_travel_group_operator_payment_id_unique")
+  @@unique([id_agency, id_travel_group_operator_payment], map: "GroupOperatorPayment_agency_payment_key")
   @@index([id_agency, travel_group_id])
   @@index([travel_group_departure_id])
   @@index([travel_group_passenger_id])
   @@index([operator_id])
   @@index([created_at])
+}
+
+model TravelGroupOperatorPaymentRequest {
+  id_agency       Int
+  agency          Agency @relation(fields: [id_agency], references: [id_agency], onDelete: Cascade)
+  request_key     String
+  request_hash    String
+  travel_group_id Int
+  payment_id      Int?
+  payment         TravelGroupOperatorPayment? @relation(fields: [payment_id], references: [id_travel_group_operator_payment], onDelete: SetNull)
+
+  @@id([id_agency, request_key])
+  @@index([payment_id])
 }
 
 model TravelGroupInvoice {
@@ -855,16 +900,23 @@ model Invoice {
   payloadAfip       Json?
   id_agency         Int
   agency            Agency        @relation(fields: [id_agency], references: [id_agency], onDelete: Cascade)
-  bookingId_booking Int
-  booking           Booking       @relation("BookingInvoices", fields: [bookingId_booking], references: [id_booking])
+  bookingId_booking Int?
+  booking           Booking?      @relation("BookingInvoices", fields: [bookingId_booking], references: [id_booking], onDelete: Restrict)
+  travel_group_id   Int?
+  travelGroup       TravelGroup?  @relation(fields: [travel_group_id], references: [id_travel_group], onDelete: Restrict)
+  travel_group_passenger_id Int?
+  groupPassenger    TravelGroupPassenger? @relation(fields: [travel_group_passenger_id], references: [id_travel_group_passenger], onDelete: Restrict)
   client_id         Int
   client            Client        @relation("ClientInvoices", fields: [client_id], references: [id_client])
   credit_notes      CreditNote[]
+  creditNoteIssuanceAttempts CreditNoteIssuanceAttempt[]
   InvoiceItem       InvoiceItem[]
   issuanceAttempt   InvoiceIssuanceAttempt? @relation("InvoiceIssuanceAttemptInvoice")
 
   @@unique([id_agency, agency_invoice_id], name: "agency_invoice_id_unique")
   @@unique([id_agency, pto_vta, cbte_tipo, invoice_number], name: "agency_invoice_voucher_unique")
+  @@index([id_agency, travel_group_id])
+  @@index([travel_group_passenger_id])
   @@index([id_agency])
 }
 
@@ -875,8 +927,14 @@ model InvoiceIssuanceAttempt {
   item_key                    String
   request_hash                String
   active_key                  String?
+  active_series               String?  @unique
+  alternate_request_keys      String[] @default([])
+  issuer_cuit                 String?
+  issuer_environment          String?
+  fiscal_context              Json?
   status                      String   @default("PENDING")
-  booking_id                  Int
+  booking_id                  Int?
+  travel_group_passenger_id    Int?
   client_id                   Int
   currency                    String
   cbte_tipo                   Int
@@ -889,7 +947,8 @@ model InvoiceIssuanceAttempt {
   updated_at                  DateTime @updatedAt
 
   agency  Agency   @relation(fields: [id_agency], references: [id_agency], onDelete: Cascade)
-  booking Booking  @relation(fields: [booking_id], references: [id_booking], onDelete: Cascade)
+  booking Booking? @relation(fields: [booking_id], references: [id_booking], onDelete: Cascade)
+  groupPassenger TravelGroupPassenger? @relation(fields: [travel_group_passenger_id], references: [id_travel_group_passenger], onDelete: Restrict)
   client  Client   @relation(fields: [client_id], references: [id_client], onDelete: Cascade)
   invoice Invoice? @relation("InvoiceIssuanceAttemptInvoice", fields: [invoice_id], references: [id_invoice], onDelete: SetNull)
 
@@ -897,6 +956,7 @@ model InvoiceIssuanceAttempt {
   @@unique([id_agency, active_key], name: "agency_invoice_issuance_active_unique")
   @@index([id_agency, status, updated_at])
   @@index([booking_id])
+  @@index([travel_group_passenger_id])
   @@index([client_id])
 }
 
@@ -906,6 +966,7 @@ model InvoiceItem {
   invoice             Invoice  @relation(fields: [invoiceId], references: [id_invoice], onDelete: Cascade)
   serviceId           Int?
   service             Service? @relation(fields: [serviceId], references: [id_service])
+  group_service_ref   Int?
   description         String
   sale_price          Float
   taxableBase21       Float
@@ -923,6 +984,7 @@ model InvoiceItem {
 model CreditNote {
   id_credit_note        Int              @id @default(autoincrement())
   agency_credit_note_id Int
+  public_id             String?
   credit_number         String
   pto_vta               Int              @default(0)
   cbte_tipo             Int              @default(0)
@@ -938,10 +1000,35 @@ model CreditNote {
   invoiceId             Int
   invoice               Invoice          @relation(fields: [invoiceId], references: [id_invoice])
   items                 CreditNoteItem[]
+  issuanceAttempt       CreditNoteIssuanceAttempt?
 
   @@unique([id_agency, agency_credit_note_id], name: "agency_credit_note_id_unique")
   @@unique([id_agency, pto_vta, cbte_tipo, credit_number], name: "agency_credit_note_voucher_unique")
   @@index([id_agency])
+}
+
+model CreditNoteIssuanceAttempt {
+  id                 Int      @id @default(autoincrement())
+  id_agency          Int
+  invoice_id         Int
+  request_key        String
+  request_hash       String
+  status             String   @default("PENDING")
+  active_series      String?  @unique
+  active_invoice_id  Int?     @unique
+  issuer_cuit        String?
+  issuer_environment String?
+  prepared_payload   Json?
+  credit_note_id     Int?     @unique
+  created_at         DateTime @default(now())
+  updated_at         DateTime @updatedAt
+
+  agency     Agency      @relation(fields: [id_agency], references: [id_agency], onDelete: Cascade)
+  invoice    Invoice     @relation(fields: [invoice_id], references: [id_invoice], onDelete: Cascade)
+  creditNote CreditNote? @relation(fields: [credit_note_id], references: [id_credit_note], onDelete: SetNull)
+
+  @@unique([id_agency, request_key])
+  @@index([invoice_id])
 }
 
 model CreditNoteItem {
@@ -1417,6 +1504,12 @@ model TextPreset {
   @@index([id_user, doc_type, created_at])
 }
 
+enum CommissionBasis {
+  PROFIT
+  SALE
+  COST
+}
+
 model CommissionRuleSet {
   id_rule_set                   Int    @id @default(autoincrement())
   agency_commission_rule_set_id Int
@@ -1429,6 +1522,7 @@ model CommissionRuleSet {
   valid_from DateTime @default(now())
 
   own_pct Decimal @db.Decimal(5, 2)
+  basis   CommissionBasis @default(PROFIT)
 
   shares CommissionShare[]
 
@@ -2730,6 +2824,12 @@ model CreditEntry {
   receipt_id Int?
   receipt    Receipt? @relation(fields: [receipt_id], references: [id_receipt], onDelete: SetNull)
 
+  travel_group_receipt_id Int?
+  travelGroupReceipt     TravelGroupReceipt? @relation(fields: [travel_group_receipt_id], references: [id_travel_group_receipt], onDelete: Restrict)
+
+  travel_group_operator_payment_id Int?
+  travelGroupOperatorPayment      TravelGroupOperatorPayment? @relation(fields: [id_agency, travel_group_operator_payment_id], references: [id_agency, id_travel_group_operator_payment], onDelete: Restrict, map: "CreditEntry_group_operator_payment_fkey")
+
   investment_id Int?
   investment    Investment? @relation(fields: [investment_id], references: [id_investment], onDelete: SetNull)
 
@@ -2743,6 +2843,8 @@ model CreditEntry {
   createdBy  User? @relation(fields: [created_by], references: [id_user], onDelete: SetNull)
 
   @@unique([id_agency, agency_credit_entry_id], name: "agency_credit_entry_id_unique")
+  @@unique([travel_group_receipt_id, account_id])
+  @@unique([id_agency, travel_group_operator_payment_id], map: "CreditEntry_group_operator_payment_key")
   @@index([account_id])
   @@index([id_agency, created_at])
   @@index([booking_id])
@@ -2778,4 +2880,105 @@ model UserDataMigrationJob {
   @@index([id_agency, target_user_id])
   @@index([id_agency, status])
   @@index([created_at])
+}
+
+model Website {
+  id_website            Int               @id @default(autoincrement())
+  public_id             String            @unique @default(uuid())
+  id_agency             Int               @unique
+  agency                Agency            @relation(fields: [id_agency], references: [id_agency], onDelete: Cascade)
+  version               Int               @default(1)
+  is_published          Boolean           @default(false)
+  draft_revision_id     Int?              @unique
+  published_revision_id Int?              @unique
+  draftRevision         WebsiteRevision?  @relation("WebsiteDraft", fields: [draft_revision_id], references: [id_revision], onDelete: SetNull)
+  publishedRevision     WebsiteRevision?  @relation("WebsitePublished", fields: [published_revision_id], references: [id_revision], onDelete: SetNull)
+  revisions             WebsiteRevision[] @relation("WebsiteRevisions")
+  media                 WebMediaAsset[]
+  packages              WebPackage[]
+  domain                WebsiteDomain?
+  created_at            DateTime          @default(now())
+  updated_at            DateTime          @updatedAt
+}
+
+model WebsiteRevision {
+  id_revision Int      @id @default(autoincrement())
+  public_id   String   @unique @default(uuid())
+  website_id  Int
+  website     Website  @relation("WebsiteRevisions", fields: [website_id], references: [id_website], onDelete: Cascade)
+  number      Int
+  document    Json
+  created_by  Int?
+  createdBy   User?    @relation(fields: [created_by], references: [id_user], onDelete: SetNull)
+  created_at  DateTime @default(now())
+  draftFor    Website? @relation("WebsiteDraft")
+  publishedFor Website? @relation("WebsitePublished")
+
+  @@unique([website_id, number])
+}
+
+model WebMediaAsset {
+  id_asset      Int      @id @default(autoincrement())
+  public_id     String   @unique @default(uuid())
+  id_agency     Int
+  agency        Agency   @relation(fields: [id_agency], references: [id_agency], onDelete: Cascade)
+  website_id    Int
+  website       Website  @relation(fields: [website_id], references: [id_website], onDelete: Cascade)
+  name          String
+  source        String
+  library_key   String?
+  storage_key   String?
+  mime_type     String
+  size_bytes    Int
+  status        String   @default("PENDING")
+  created_at    DateTime @default(now())
+
+  @@index([id_agency, website_id, status])
+  @@unique([website_id, library_key])
+}
+
+model WebPackage {
+  id_package            Int                  @id @default(autoincrement())
+  public_id             String               @unique @default(uuid())
+  website_id            Int
+  website               Website              @relation(fields: [website_id], references: [id_website], onDelete: Cascade)
+  slug                  String
+  version               Int                  @default(1)
+  status                String               @default("DRAFT")
+  draft_revision_id     Int?                 @unique
+  published_revision_id Int?                 @unique
+  draftRevision         WebPackageRevision?  @relation("PackageDraft", fields: [draft_revision_id], references: [id_revision], onDelete: SetNull)
+  publishedRevision     WebPackageRevision?  @relation("PackagePublished", fields: [published_revision_id], references: [id_revision], onDelete: SetNull)
+  revisions             WebPackageRevision[] @relation("PackageRevisions")
+  created_at            DateTime             @default(now())
+  updated_at            DateTime             @updatedAt
+
+  @@unique([website_id, slug])
+  @@index([website_id, status])
+}
+
+model WebPackageRevision {
+  id_revision  Int         @id @default(autoincrement())
+  public_id    String      @unique @default(uuid())
+  package_id   Int
+  package      WebPackage  @relation("PackageRevisions", fields: [package_id], references: [id_package], onDelete: Cascade)
+  number       Int
+  content      Json
+  created_by   Int?
+  created_at   DateTime    @default(now())
+  draftFor     WebPackage? @relation("PackageDraft")
+  publishedFor WebPackage? @relation("PackagePublished")
+
+  @@unique([package_id, number])
+}
+
+model WebsiteDomain {
+  website_id        Int      @id
+  website           Website  @relation(fields: [website_id], references: [id_website], onDelete: Cascade)
+  hostname          String
+  challenge         String   @unique
+  verified_hostname String?  @unique
+  verified_at       DateTime?
+  last_checked_at   DateTime?
+  version           Int      @default(1)
 }

@@ -18,9 +18,11 @@ import {
   sanitizeCommissionOverrides,
 } from "@/utils/commissionOverrides";
 import {
-  calculateBookingCommissionBase,
-  calculateServiceCommissionBase,
+  calculateBookingCommissionAmounts,
+  calculateServiceCommissionAmounts,
+  selectCommissionBase,
 } from "@/lib/earnings/commissionMath";
+import { commissionRuleOrder, toCommissionRule } from "@/lib/earnings/commissionRules";
 
 function normalizeSaleTotals(
   input: unknown,
@@ -87,8 +89,12 @@ export default async function handler(
 
   try {
     // Booking + owner + fecha
-    const booking = await prisma.booking.findUnique({
-      where: { id_booking: bookingId },
+    const booking = await prisma.booking.findFirst({
+      where: {
+        id_booking: bookingId,
+        id_agency: auth.id_agency,
+        travel_group_id: null,
+      },
       select: {
         id_booking: true,
         id_agency: true,
@@ -99,7 +105,7 @@ export default async function handler(
         commission_overrides: true,
       },
     });
-    if (!booking || booking.id_agency !== auth.id_agency) {
+    if (!booking) {
       return res.status(404).json({ error: "Reserva no encontrada" });
     }
     const canReadByRole = await canAccessBookingByRole(auth, {
@@ -147,8 +153,7 @@ export default async function handler(
 
     // Servicios de la reserva (para base de comisión)
     const services = await prisma.service.findMany({
-      // ⬇️ filtrar por la relación booking
-      where: { booking: { id_booking: bookingId } },
+      where: { booking_id: booking.id_booking, id_agency: auth.id_agency },
       select: {
         id_service: true,
         currency: true,
@@ -165,11 +170,34 @@ export default async function handler(
       },
     });
 
+    const version = await prisma.commissionRuleSet.findFirst({
+      where: {
+        id_agency: auth.id_agency,
+        owner_user_id: ownerId,
+        valid_from: { lte: createdAt },
+      },
+      include: {
+        shares: {
+          select: {
+            beneficiary_user_id: true,
+            percent: true,
+            beneficiary: { select: { first_name: true, last_name: true } },
+          },
+        },
+      },
+      orderBy: commissionRuleOrder,
+    });
+
+    const rule = toCommissionRule(version);
+    const customRaw = normalizeCommissionOverridesLenient(
+      booking.commission_overrides,
+    );
+    const custom = sanitizeCommissionOverrides(
+      pruneOverridesByLeaderIds(customRaw, rule.leaders.map((l) => l.userId)),
+    );
+
     const commissionBaseByCurrency: Record<string, number> = {};
-    const inc = (cur: string, amount: number) => {
-      if (!isCurrencyAllowed(cur)) return;
-      commissionBaseByCurrency[cur] = (commissionBaseByCurrency[cur] || 0) + amount;
-    };
+    const sellerEarningsByCurrency: Record<string, number> = {};
 
     if (useBookingSaleTotal) {
       const addTo = (acc: Record<string, number>, cur: string, val: number) => {
@@ -279,7 +307,7 @@ export default async function handler(
           cost,
         );
         const iibb = grossIncomeTaxTotals[cur] || 0;
-        commissionBaseByCurrency[cur] = calculateBookingCommissionBase({
+        const amounts = calculateBookingCommissionAmounts({
           sale,
           cost,
           taxes,
@@ -287,114 +315,24 @@ export default async function handler(
           adjustments: adjustments.total,
           grossIncomeTax: iibb,
         });
-      }
-    } else {
-      // Base por moneda (mismo cálculo de /api/earnings)
-      for (const s of services) {
-        const cur = String(s.currency || "").trim().toUpperCase();
-        if (!cur) continue;
-        if (!isCurrencyAllowed(cur)) continue;
-        const sale = Number(s.sale_price) || 0;
-        const pct =
-          s.transfer_fee_pct != null ? Number(s.transfer_fee_pct) : agencyFeePct;
-        const fee =
-          s.transfer_fee_amount != null
-            ? Number(s.transfer_fee_amount)
-            : sale * (Number.isFinite(pct) ? pct : 0.024);
-        const dbCommission = Number(s.totalCommissionWithoutVAT ?? 0);
-        const extraCosts = Number(s.extra_costs_amount ?? 0);
-        const extraTaxes = Number(s.extra_taxes_amount ?? 0);
-        inc(
-          cur,
-          calculateServiceCommissionBase({
-            commissionWithoutVat: dbCommission,
-            fee,
-            extraCosts,
-            extraTaxes,
-          }),
-        );
-      }
-    }
-
-    // Resolver regla efectiva (última con valid_from <= createdAt; null = -∞)
-    const rules = await prisma.commissionRuleSet.findMany({
-      where: { id_agency: auth.id_agency, owner_user_id: ownerId },
-      include: {
-        shares: {
-          select: {
-            beneficiary_user_id: true,
-            percent: true,
-            beneficiary: { select: { first_name: true, last_name: true } },
-          },
-        },
-      },
-      orderBy: { valid_from: "asc" },
-    });
-
-    const createdTs = createdAt.getTime();
-    let chosenRule: (typeof rules)[number] | null = rules[0] ?? null;
-    for (const r of rules) {
-      const ts = r.valid_from
-        ? r.valid_from.getTime()
-        : Number.NEGATIVE_INFINITY;
-      if (ts <= createdTs) chosenRule = r;
-      else break;
-    }
-    if (chosenRule && chosenRule.valid_from.getTime() > createdTs) {
-      chosenRule = null;
-    }
-
-    const rule: CommissionRule = {
-      sellerPct: chosenRule ? Number(chosenRule.own_pct) : 100,
-      leaders: chosenRule
-        ? chosenRule.shares.map((s) => ({
-            userId: Number(s.beneficiary_user_id),
-            pct: Number(s.percent),
-            name: `${s.beneficiary.first_name} ${s.beneficiary.last_name}`,
-          }))
-        : [],
-    };
-
-    const customRaw = normalizeCommissionOverridesLenient(
-      booking.commission_overrides,
-    );
-    const custom = sanitizeCommissionOverrides(
-      pruneOverridesByLeaderIds(customRaw, rule.leaders.map((l) => l.userId)),
-    );
-
-    const sellerEarningsByCurrency: Record<string, number> = {};
-
-    if (useBookingSaleTotal) {
-      for (const [cur, base] of Object.entries(commissionBaseByCurrency)) {
+        const base = selectCommissionBase(rule.basis, amounts);
         const { sellerPct } = resolveCommissionForContext({
           rule,
           overrides: custom,
           currency: cur,
           allowService: false,
         });
+        commissionBaseByCurrency[cur] = base;
         sellerEarningsByCurrency[cur] = base * (sellerPct / 100);
       }
     } else {
       for (const s of services) {
         const cur = String(s.currency || "").trim().toUpperCase();
-        if (!cur) continue;
         if (!isCurrencyAllowed(cur)) continue;
-        const sale = Number(s.sale_price) || 0;
-        const pct =
-          s.transfer_fee_pct != null ? Number(s.transfer_fee_pct) : agencyFeePct;
-        const fee =
-          s.transfer_fee_amount != null
-            ? Number(s.transfer_fee_amount)
-            : sale * (Number.isFinite(pct) ? pct : 0.024);
-        const dbCommission = Number(s.totalCommissionWithoutVAT ?? 0);
-        const extraCosts = Number(s.extra_costs_amount ?? 0);
-        const extraTaxes = Number(s.extra_taxes_amount ?? 0);
-        const base = calculateServiceCommissionBase({
-          commissionWithoutVat: dbCommission,
-          fee,
-          extraCosts,
-          extraTaxes,
-        });
+        const amounts = calculateServiceCommissionAmounts(s, agencyFeePct);
+        const base = selectCommissionBase(rule.basis, amounts);
+        commissionBaseByCurrency[cur] =
+          (commissionBaseByCurrency[cur] || 0) + base;
         const { sellerPct } = resolveCommissionForContext({
           rule,
           overrides: custom,

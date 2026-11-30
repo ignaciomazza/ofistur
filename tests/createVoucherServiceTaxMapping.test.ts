@@ -50,6 +50,7 @@ vi.mock("qrcode", () => ({
 import {
   createVoucherService,
   recoverPreparedVoucherService,
+  submitPreparedInvoiceVoucher,
 } from "@/services/afip/createVoucherService";
 
 const serviceDateFrom = new Date("2026-05-01T12:00:00Z");
@@ -429,5 +430,97 @@ describe("createVoucherService tax mapping", () => {
       );
       expect(recovered.qrBase64).toBe("data:image/png;base64,qr");
     }
+  });
+});
+
+describe("WSFE authorization and recovery for numbered invoices", () => {
+  const voucher = {
+    PtoVta: 3, CbteTipo: 6, CbteDesde: 121, CbteHasta: 121, CbteFch: 20260510,
+    DocTipo: 96, DocNro: 12345678, MonId: "PES", MonCotiz: 1, ImpTotal: 121,
+  };
+  const issuer = { cuit: "20401234567", environment: "production" as const };
+  const send = vi.fn();
+  const session = {
+    client: mocks.afipClient as unknown as import("@/services/afip/afipConfig").AfipClient,
+    issuer,
+    submitInvoice: send,
+    submitCreditNote: vi.fn(),
+  };
+  const billing = mocks.afipClient.ElectronicBilling;
+
+  function envelope(result: string, CAE: string, number = 121) {
+    return {
+      FECAESolicitarResult: {
+        FeCabResp: { Cuit: issuer.cuit, CantReg: 1, PtoVta: 3, CbteTipo: 6, Resultado: result, Reproceso: "N" },
+        FeDetResp: {
+          FECAEDetResponse: [{
+            CbteDesde: number, CbteHasta: number, Resultado: result, CAE, CAEFchVto: "20260521",
+            Observaciones: { Obs: [{ Code: 1001, Msg: "Receptor inválido en el simulador" }] },
+          }],
+        },
+      },
+    };
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    billing.getLastVoucher.mockResolvedValue(120);
+    billing.getVoucherInfo.mockResolvedValue(null);
+    mocks.qrToDataUrl.mockResolvedValue("data:image/png;base64,local");
+    send.mockResolvedValue(envelope("A", "99990000001234"));
+  });
+
+  it("encodes the date, issuer, amount, currency and CAE actually authorized by ARCA", async () => {
+    const beforeSubmit = vi.fn().mockResolvedValue(undefined);
+    const response = await submitPreparedInvoiceVoucher(reqStub, session, voucher, true, beforeSubmit);
+
+    expect(response).toMatchObject({ success: true, details: { CAE: "99990000001234", CAEFchVto: "2026-05-21" } });
+    expect(beforeSubmit.mock.invocationCallOrder[0]).toBeLessThan(send.mock.invocationCallOrder[0]);
+    const text = mocks.qrToDataUrl.mock.calls[0][0] as string;
+    expect(text).toMatch(/^https:\/\/www\.arca\.gob\.ar\/fe\/qr\/\?p=/);
+    const data = JSON.parse(Buffer.from(text.split("?p=")[1], "base64").toString("utf8"));
+    expect(data).toEqual({
+      ver: 1, fecha: "2026-05-10", cuit: Number(issuer.cuit), ptoVta: 3, tipoCmp: 6,
+      nroCmp: 121, importe: 121, moneda: "PES", ctz: 1, tipoDocRec: 96,
+      nroDocRec: 12345678, tipoCodAut: "E", codAut: 99990000001234,
+    });
+  });
+
+  it("treats a numbered voucher found before the first send as occupied, even with matching fields", async () => {
+    billing.getVoucherInfo.mockResolvedValue({ ...voucher, CAE: "99990000001234", CAEFchVto: "20260521" });
+    const response = await submitPreparedInvoiceVoucher(reqStub, session, voucher, true);
+    expect(response).toMatchObject({ success: false, occupiedBeforeSubmission: true });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("resends the exact reserved payload after a confirmed absence and repeats neither numbering nor currency selection", async () => {
+    const response = await submitPreparedInvoiceVoucher(reqStub, session, voucher);
+    expect(response.success).toBe(true);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith(voucher);
+    expect(billing.getLastVoucher).toHaveBeenCalledTimes(1);
+    expect(billing.getLastVoucher).toHaveBeenCalledWith(3, 6);
+  });
+
+  it.each(["", "00000000000000", "inventado"])("refuses an invalid authorization code (%s)", async (cae) => {
+    send.mockResolvedValue(envelope("A", cae));
+    expect(await submitPreparedInvoiceVoucher(reqStub, session, voucher, true)).toMatchObject({ success: false });
+    expect(mocks.qrToDataUrl).not.toHaveBeenCalled();
+  });
+
+  it("keeps an ambiguous or unavailable transport pending and only classifies an exact rejection after consultation", async () => {
+    billing.getVoucherInfo.mockRejectedValueOnce(new Error("Sin conexión simulada"));
+    expect(await submitPreparedInvoiceVoucher(reqStub, session, voucher)).toMatchObject({ success: false });
+    expect(send).not.toHaveBeenCalled();
+
+    send.mockResolvedValueOnce(envelope("R", "", 122));
+    expect(await submitPreparedInvoiceVoucher(reqStub, session, voucher, true))
+      .not.toHaveProperty("rejected");
+
+    send.mockResolvedValueOnce(envelope("R", ""));
+    expect(await submitPreparedInvoiceVoucher(reqStub, session, voucher, true)).toEqual({
+      success: false, rejected: true, message: "Receptor inválido en el simulador",
+    });
+    expect(mocks.qrToDataUrl).not.toHaveBeenCalled();
   });
 });

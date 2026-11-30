@@ -1,6 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import OperationOriginSelect from "@/components/finance/OperationOriginSelect";
+import type { OperationOrigin } from "@/lib/operationOrigin";
 import Link from "next/link";
 import ProtectedRoute from "@/components/ProtectedRoute";
 import Spinner from "@/components/Spinner";
@@ -155,9 +157,11 @@ type UserLite = {
 };
 
 type PanelRecentBooking = {
-  id_booking: number;
+  id_booking: number | null;
+  travel_group_id?: number;
+  agency_travel_group_id?: number | null;
   agency_booking_id: number | null;
-  role: "TITULAR" | "ACOMPANANTE";
+  role: "TITULAR" | "ACOMPANANTE" | "PASAJERO";
   details: string | null;
   creation_date: string | null;
   departure_date: string | null;
@@ -372,7 +376,11 @@ function HeroXMarkIcon({ className }: IconProps) {
       className={className}
       aria-hidden="true"
     >
-      <path strokeLinecap="round" strokeLinejoin="round" d="M6 18 18 6M6 6l12 12" />
+      <path
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        d="M6 18 18 6M6 6l12 12"
+      />
     </svg>
   );
 }
@@ -402,8 +410,7 @@ function mergeKpis(base: PanelKpis, next: PanelKpis): PanelKpis {
     with_activity_clients:
       base.with_activity_clients + next.with_activity_clients,
     bookings_total: base.bookings_total + next.bookings_total,
-    bookings_as_titular:
-      base.bookings_as_titular + next.bookings_as_titular,
+    bookings_as_titular: base.bookings_as_titular + next.bookings_as_titular,
     bookings_as_companion:
       base.bookings_as_companion + next.bookings_as_companion,
     sale_amounts: mergeMoneyMaps(base.sale_amounts, next.sale_amounts),
@@ -415,7 +422,9 @@ function mergeKpis(base: PanelKpis, next: PanelKpis): PanelKpis {
   };
 }
 
-function moneyEntries(values: MoneyMap): Array<{ currency: string; amount: number }> {
+function moneyEntries(
+  values: MoneyMap,
+): Array<{ currency: string; amount: number }> {
   return Object.entries(values)
     .filter(([, amount]) => Number.isFinite(amount))
     .sort(([a], [b]) => a.localeCompare(b, "es"))
@@ -479,7 +488,8 @@ function roleCanSelectOwner(role: string): boolean {
   return ["gerente", "administrativo", "desarrollador", "lider"].includes(role);
 }
 
-function roleLabel(role: "TITULAR" | "ACOMPANANTE"): string {
+function roleLabel(role: "TITULAR" | "ACOMPANANTE" | "PASAJERO"): string {
+  if (role === "PASAJERO") return "Grupal";
   return role === "TITULAR" ? "Titular" : "Acompañante";
 }
 
@@ -524,6 +534,7 @@ function sanitizeFieldFilters(filters: FieldFilter[]): FieldFilter[] {
 }
 
 type QueryOverrides = Partial<{
+  origin: OperationOrigin;
   q: string;
   roleInBooking: RoleInBooking;
   dateMode: DateMode;
@@ -547,6 +558,7 @@ export default function ClientsPanelPage() {
   const canSelectOwner = roleCanSelectOwner(role);
 
   const [rows, setRows] = useState<PanelRow[]>([]);
+  const [origin, setOrigin] = useState<OperationOrigin>("standard");
   const [nextCursor, setNextCursor] = useState<number | null>(null);
   const [kpis, setKpis] = useState<PanelKpis>(EMPTY_KPIS);
   const [loading, setLoading] = useState(false);
@@ -701,14 +713,12 @@ export default function ClientsPanelPage() {
           token,
         );
         if (!res.ok) return;
-        const cfg = (await res.json().catch(() => null)) as
-          | {
-              profiles?: unknown;
-              required_fields?: unknown;
-              hidden_fields?: unknown;
-              custom_fields?: unknown;
-            }
-          | null;
+        const cfg = (await res.json().catch(() => null)) as {
+          profiles?: unknown;
+          required_fields?: unknown;
+          hidden_fields?: unknown;
+          custom_fields?: unknown;
+        } | null;
         if (!alive) return;
         const profiles = normalizeClientProfiles(cfg?.profiles, {
           required_fields: cfg?.required_fields,
@@ -764,6 +774,7 @@ export default function ClientsPanelPage() {
       const effectiveIncludeEmpty = overrides?.includeEmpty ?? includeEmpty;
 
       const params = new URLSearchParams();
+      params.set("origin", overrides?.origin ?? origin);
       params.set("take", "24");
       if (cursor && cursor > 0) params.set("cursor", String(cursor));
       if (effectiveQ.trim()) params.set("q", effectiveQ.trim());
@@ -776,10 +787,7 @@ export default function ClientsPanelPage() {
         params.set("ownerId", String(effectiveOwnerId));
       }
       if (effectiveFieldFilters.length > 0) {
-        params.set(
-          "field_filters",
-          JSON.stringify(effectiveFieldFilters),
-        );
+        params.set("field_filters", JSON.stringify(effectiveFieldFilters));
       }
       if (effectiveFrom) params.set("from", effectiveFrom);
       if (effectiveTo) params.set("to", effectiveTo);
@@ -787,6 +795,7 @@ export default function ClientsPanelPage() {
       return params.toString();
     },
     [
+      origin,
       q,
       roleInBooking,
       dateMode,
@@ -808,47 +817,60 @@ export default function ClientsPanelPage() {
     [kpis.debt_amounts],
   );
 
-  const fetchReset = useCallback(async (overrides?: QueryOverrides) => {
-    if (!token) return;
-    const effectiveFrom = overrides?.from ?? from;
-    const effectiveTo = overrides?.to ?? to;
-    if (effectiveFrom && effectiveTo && effectiveFrom > effectiveTo) {
-      toast.error("El rango de fechas es inválido.");
-      return;
-    }
-    const nextBaseQS = buildQS(undefined, overrides);
-    setLoading(true);
-    try {
-      const res = await authFetch(
-        `/api/clients/panel?${nextBaseQS}`,
-        { cache: "no-store" },
-        token,
-      );
-      const json = (await res.json().catch(() => null)) as PanelApiResponse | null;
-      if (!res.ok) {
-        throw new Error(json?.error || "No se pudo cargar el panel.");
+  const fetchReset = useCallback(
+    async (overrides?: QueryOverrides) => {
+      if (!token) return;
+      const effectiveFrom = overrides?.from ?? from;
+      const effectiveTo = overrides?.to ?? to;
+      if (effectiveFrom && effectiveTo && effectiveFrom > effectiveTo) {
+        toast.error("El rango de fechas es inválido.");
+        return;
       }
-      setRows(Array.isArray(json?.items) ? json.items : []);
-      setNextCursor(
-        typeof json?.nextCursor === "number" ? json.nextCursor : null,
-      );
-      setKpis(json?.kpis ?? EMPTY_KPIS);
-      setAppliedBaseQS(nextBaseQS);
-    } catch (error) {
-      const message =
-        error instanceof Error ? error.message : "No se pudo cargar el panel.";
-      toast.error(message);
-      setRows([]);
-      setNextCursor(null);
-      setKpis(EMPTY_KPIS);
-    } finally {
-      setLoading(false);
-      setInitialized(true);
-    }
-  }, [buildQS, from, to, token]);
+      const nextBaseQS = buildQS(undefined, overrides);
+      setLoading(true);
+      try {
+        const res = await authFetch(
+          `/api/clients/panel?${nextBaseQS}`,
+          { cache: "no-store" },
+          token,
+        );
+        const json = (await res
+          .json()
+          .catch(() => null)) as PanelApiResponse | null;
+        if (!res.ok) {
+          throw new Error(json?.error || "No se pudo cargar el panel.");
+        }
+        setRows(Array.isArray(json?.items) ? json.items : []);
+        setNextCursor(
+          typeof json?.nextCursor === "number" ? json.nextCursor : null,
+        );
+        setKpis(json?.kpis ?? EMPTY_KPIS);
+        setAppliedBaseQS(nextBaseQS);
+      } catch (error) {
+        const message =
+          error instanceof Error
+            ? error.message
+            : "No se pudo cargar el panel.";
+        toast.error(message);
+        setRows([]);
+        setNextCursor(null);
+        setKpis(EMPTY_KPIS);
+      } finally {
+        setLoading(false);
+        setInitialized(true);
+      }
+    },
+    [buildQS, from, to, token],
+  );
 
   const fetchMore = useCallback(async () => {
-    if (!token || !nextCursor || loadingMore || hasPendingFilterChanges || isDateRangeInvalid) {
+    if (
+      !token ||
+      !nextCursor ||
+      loadingMore ||
+      hasPendingFilterChanges ||
+      isDateRangeInvalid
+    ) {
       return;
     }
     const params = new URLSearchParams(appliedBaseQS || buildQS(undefined));
@@ -860,7 +882,9 @@ export default function ClientsPanelPage() {
         { cache: "no-store" },
         token,
       );
-      const json = (await res.json().catch(() => null)) as PanelApiResponse | null;
+      const json = (await res
+        .json()
+        .catch(() => null)) as PanelApiResponse | null;
       if (!res.ok) {
         throw new Error(json?.error || "No se pudo cargar más resultados.");
       }
@@ -1034,7 +1058,17 @@ export default function ClientsPanelPage() {
                 Enfoque por reservas: participación, venta, recibos y saldo.
               </p>
             </div>
-            <span className={CHIP}>Solo lectura</span>
+            <div className="flex items-center gap-3">
+              <OperationOriginSelect
+                value={origin}
+                onChange={(value) => {
+                  setOrigin(value);
+                  setRoleInBooking("ALL");
+                  void fetchReset({ origin: value, roleInBooking: "ALL" });
+                }}
+              />
+              <span className={CHIP}>Solo lectura</span>
+            </div>
           </div>
           <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
             <article className={KPI_CARD}>
@@ -1045,9 +1079,11 @@ export default function ClientsPanelPage() {
             </article>
             <article className={KPI_CARD}>
               <p className="text-[11px] uppercase tracking-[0.2em] opacity-60">
-                Reservas
+                {origin === "standard" ? "Reservas" : "Operaciones"}
               </p>
-              <p className="mt-1 text-xl font-semibold">{kpis.bookings_total}</p>
+              <p className="mt-1 text-xl font-semibold">
+                {kpis.bookings_total}
+              </p>
             </article>
             <article className={KPI_CARD}>
               <p className="text-[11px] uppercase tracking-[0.2em] opacity-60">
@@ -1111,13 +1147,16 @@ export default function ClientsPanelPage() {
                   <button
                     key={option.value}
                     type="button"
+                    disabled={origin !== "standard"}
                     className={cx(
                       TOGGLE_BTN,
                       roleInBooking === option.value
                         ? TOGGLE_BTN_ACTIVE
                         : TOGGLE_BTN_IDLE,
                     )}
-                    onClick={() => setRoleInBooking(option.value as RoleInBooking)}
+                    onClick={() =>
+                      setRoleInBooking(option.value as RoleInBooking)
+                    }
                     aria-pressed={roleInBooking === option.value}
                   >
                     {option.label}
@@ -1258,8 +1297,8 @@ export default function ClientsPanelPage() {
                   Filtros por campo
                 </p>
                 <p className="text-xs opacity-75">
-                  Filtrá por campos base del pasajero y, si elegís un tipo de pax,
-                  también por sus campos personalizados.
+                  Filtrá por campos base del pasajero y, si elegís un tipo de
+                  pax, también por sus campos personalizados.
                 </p>
                 <div className="space-y-2">
                   {customFieldFilters.length === 0 && (
@@ -1497,8 +1536,8 @@ export default function ClientsPanelPage() {
 
               {from && to && from > to && (
                 <p className="text-xs text-rose-700 dark:text-rose-300 lg:col-span-12">
-                  El rango de fechas es inválido: &quot;Desde&quot; debe ser menor
-                  o igual a &quot;Hasta&quot;.
+                  El rango de fechas es inválido: &quot;Desde&quot; debe ser
+                  menor o igual a &quot;Hasta&quot;.
                 </p>
               )}
             </div>
@@ -1543,7 +1582,7 @@ export default function ClientsPanelPage() {
                         Acompañante
                       </th>
                       <th className="border-b border-white/20 bg-white/45 p-3 text-center dark:bg-white/10">
-                        Reservas
+                        {origin === "standard" ? "Reservas" : "Operaciones"}
                       </th>
                       <th className="border-b border-white/20 bg-white/45 p-3 text-right dark:bg-white/10">
                         Venta
@@ -1555,7 +1594,9 @@ export default function ClientsPanelPage() {
                         Saldo
                       </th>
                       <th className="border-b border-white/20 bg-white/45 p-3 text-right dark:bg-white/10">
-                        Última reserva
+                        {origin === "standard"
+                          ? "Última reserva"
+                          : "Última creación"}
                       </th>
                       <th className="border-b border-white/20 bg-white/45 p-3 text-right dark:bg-white/10">
                         Próximo viaje
@@ -1572,14 +1613,21 @@ export default function ClientsPanelPage() {
                         row.client.agency_client_id ?? row.client.id_client;
                       const profileLabel =
                         profileLabelMap.get(
-                          String(row.client.profile_key || DEFAULT_CLIENT_PROFILE_KEY),
-                        ) || row.client.profile_key || "Pax";
+                          String(
+                            row.client.profile_key ||
+                              DEFAULT_CLIENT_PROFILE_KEY,
+                          ),
+                        ) ||
+                        row.client.profile_key ||
+                        "Pax";
                       const ownerLabel = row.client.user
                         ? `${row.client.user.first_name || ""} ${row.client.user.last_name || ""}`.trim() ||
                           "Sin vendedor asignado"
                         : ownerLabelMap.get(row.client.id_user) ||
                           "Sin vendedor asignado";
-                      const debtTone = getBalanceTone(bookingSummary.debt_amounts);
+                      const debtTone = getBalanceTone(
+                        bookingSummary.debt_amounts,
+                      );
                       const debtStatus =
                         debtTone === "debt"
                           ? "Pendiente"
@@ -1588,9 +1636,15 @@ export default function ClientsPanelPage() {
                             : "Al día";
                       const rowBg =
                         index % 2 === 0 ? "bg-white/[0.02]" : "bg-white/[0.06]";
-                      const saleEntries = moneyEntries(bookingSummary.sale_amounts);
-                      const receiptEntries = moneyEntries(bookingSummary.received_amounts);
-                      const debtEntries = moneyEntries(bookingSummary.debt_amounts);
+                      const saleEntries = moneyEntries(
+                        bookingSummary.sale_amounts,
+                      );
+                      const receiptEntries = moneyEntries(
+                        bookingSummary.received_amounts,
+                      );
+                      const debtEntries = moneyEntries(
+                        bookingSummary.debt_amounts,
+                      );
 
                       return (
                         <tr
@@ -1606,26 +1660,31 @@ export default function ClientsPanelPage() {
                               N° {clientNumber} · {profileLabel}
                             </p>
                             <div className="mt-1.5 space-y-1">
-                              {bookingSummary.recent_bookings
-                                .map((booking) => (
-                                  <div
-                                    key={`${row.client.id_client}-${booking.id_booking}-${booking.role}`}
-                                    className="flex flex-wrap items-center gap-1.5 text-xs"
+                              {bookingSummary.recent_bookings.map((booking) => (
+                                <div
+                                  key={`${row.client.id_client}-${booking.travel_group_id ? `group-${booking.travel_group_id}` : booking.id_booking}-${booking.role}`}
+                                  className="flex flex-wrap items-center gap-1.5 text-xs"
+                                >
+                                  <Link
+                                    href={
+                                      booking.travel_group_id
+                                        ? `/groups/${booking.travel_group_id}`
+                                        : `/bookings/services/${booking.id_booking}`
+                                    }
+                                    className="inline-flex rounded-full border border-sky-300/60 bg-sky-100/70 px-2 py-0.5 font-medium text-sky-900 hover:bg-sky-100 dark:border-white/20 dark:bg-white/10 dark:text-white dark:hover:bg-white/20"
                                   >
-                                    <Link
-                                      href={`/bookings/services/${booking.id_booking}`}
-                                      className="inline-flex rounded-full border border-sky-300/60 bg-sky-100/70 px-2 py-0.5 font-medium text-sky-900 hover:bg-sky-100 dark:border-white/20 dark:bg-white/10 dark:text-white dark:hover:bg-white/20"
-                                    >
-                                      R° {booking.agency_booking_id ?? booking.id_booking}
-                                    </Link>
-                                    <span className="inline-flex rounded-full border border-white/20 bg-white/20 px-2 py-0.5">
-                                      {roleLabel(booking.role)}
-                                    </span>
-                                    <span className="inline-flex rounded-full border border-white/20 bg-white/10 px-2 py-0.5 opacity-80">
-                                      {formatMoneyMap(booking.sale_amounts)}
-                                    </span>
-                                  </div>
-                                ))}
+                                    {booking.travel_group_id
+                                      ? `G° ${booking.agency_travel_group_id ?? booking.travel_group_id}`
+                                      : `R° ${booking.agency_booking_id ?? booking.id_booking}`}
+                                  </Link>
+                                  <span className="inline-flex rounded-full border border-white/20 bg-white/20 px-2 py-0.5">
+                                    {roleLabel(booking.role)}
+                                  </span>
+                                  <span className="inline-flex rounded-full border border-white/20 bg-white/10 px-2 py-0.5 opacity-80">
+                                    {formatMoneyMap(booking.sale_amounts)}
+                                  </span>
+                                </div>
+                              ))}
                             </div>
                           </td>
                           <td className="p-3 align-top">
@@ -1710,7 +1769,10 @@ export default function ClientsPanelPage() {
                                             "border-white/20 bg-white/20",
                                         )}
                                       >
-                                        {formatMoney(entry.amount, entry.currency)}
+                                        {formatMoney(
+                                          entry.amount,
+                                          entry.currency,
+                                        )}
                                       </span>
                                     );
                                   })
@@ -1746,7 +1808,11 @@ export default function ClientsPanelPage() {
                     type="button"
                     className={BTN}
                     onClick={() => void fetchMore()}
-                    disabled={loadingMore || hasPendingFilterChanges || isDateRangeInvalid}
+                    disabled={
+                      loadingMore ||
+                      hasPendingFilterChanges ||
+                      isDateRangeInvalid
+                    }
                   >
                     {loadingMore
                       ? "Cargando..."

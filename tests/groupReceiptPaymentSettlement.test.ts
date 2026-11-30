@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   buildGroupReceiptSettlementBuckets,
   pickFullySettledGroupClientPaymentIds,
+  planGroupReceiptClientPayments,
   settleGroupReceiptClientPayments,
 } from "@/lib/groups/groupReceiptPaymentSettlement";
 
@@ -67,7 +68,9 @@ describe("group receipt payment settlement", () => {
           {
             id_travel_group_client_payment: 10,
             amount: 100,
+            currency: "USD",
             due_date: new Date("2026-08-01"),
+            receipt_id: null,
             concept: "Cuota 1",
             status_reason: null,
             metadata: { record_type: "PAYMENT_INSTALLMENT" },
@@ -101,5 +104,38 @@ describe("group receipt payment settlement", () => {
         }),
       }),
     );
+  });
+
+  it("rejects a stale installment selection instead of moving the receipt to the next one", async () => {
+    const tx = {
+      travelGroupClientPayment: {
+        findMany: vi.fn().mockResolvedValue([
+          {
+            id_travel_group_client_payment: 11,
+            amount: 100,
+            currency: "USD",
+            receipt_id: null,
+          },
+        ]),
+      },
+    } as unknown as Prisma.TransactionClient;
+    const request = {
+      idAgency: 1,
+      groupId: 2,
+      passengerId: 3,
+      clientIds: [4],
+      amount: 100,
+      amountCurrency: "USD",
+    };
+
+    await expect(
+      planGroupReceiptClientPayments(tx, request, [10]),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "GROUP_FINANCE_PAYMENT_SELECTION_CHANGED",
+    });
+    await expect(
+      planGroupReceiptClientPayments(tx, request, [11]),
+    ).resolves.toEqual([11]);
   });
 });

@@ -7,6 +7,7 @@ import { useRouter } from "next/navigation";
 import Spinner from "@/components/Spinner";
 import { toast, ToastContainer } from "react-toastify";
 import { authFetch } from "@/utils/authFetch";
+import Link from "next/link";
 
 export default function LoginPage() {
   const [email, setEmail] = useState<string>("");
@@ -24,6 +25,8 @@ export default function LoginPage() {
 
   // Limpieza del timeout si el componente se desmonta
   useEffect(() => {
+    const registeredEmail = new URLSearchParams(window.location.search).get("email");
+    if (registeredEmail) setEmail(registeredEmail);
     return () => {
       if (spinnerTimerRef.current) clearTimeout(spinnerTimerRef.current);
     };
@@ -279,6 +282,10 @@ export default function LoginPage() {
             )}
           </button>
         </div>
+
+        <p className="text-center text-sm text-sky-950/70 dark:text-sky-100/70">
+          ¿Todavía no tenés cuenta? <Link href="/#registro" className="font-medium underline underline-offset-4">Crear mi agencia</Link>
+        </p>
 
         <p className="mt-2 text-center text-xs font-light tracking-wide text-sky-950/60 dark:text-sky-100/60">
           © 2025 Ofist

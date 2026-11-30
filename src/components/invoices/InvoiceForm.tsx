@@ -13,6 +13,7 @@ import {
   type ManualTotalsInput,
 } from "@/services/afip/manualTotals";
 import { formatDateInBuenosAires } from "@/lib/buenosAiresDate";
+import { normalizeCurrencyCode } from "@/lib/groups/currency";
 import { parseAmountInput } from "@/utils/receipts/receiptForm";
 import { formatMoneyInput, shouldPreferDotDecimal } from "@/utils/moneyInput";
 
@@ -199,50 +200,45 @@ function buildAfipBreakdownFromServiceTotals(
   };
 }
 
-function buildAfipBreakdownFromServices(services: Service[]): AfipPreviewBreakdown {
-  const totals = services.reduce<ServiceTotalsForPreview>(
-    (acc, svc) => {
-      acc.sale_price = toMoney(acc.sale_price + (svc.sale_price ?? 0));
-      acc.taxableBase21 = toMoney(
-        acc.taxableBase21 + (svc.taxableBase21 ?? 0),
-      );
-      acc.commission21 = toMoney(acc.commission21 + (svc.commission21 ?? 0));
-      acc.tax_21 = toMoney(acc.tax_21 + (svc.tax_21 ?? 0));
-      acc.vatOnCommission21 = toMoney(
-        acc.vatOnCommission21 + (svc.vatOnCommission21 ?? 0),
-      );
-      acc.taxableBase10_5 = toMoney(
-        acc.taxableBase10_5 + (svc.taxableBase10_5 ?? 0),
-      );
-      acc.commission10_5 = toMoney(
-        acc.commission10_5 + (svc.commission10_5 ?? 0),
-      );
-      acc.tax_105 = toMoney(acc.tax_105 + (svc.tax_105 ?? 0));
-      acc.vatOnCommission10_5 = toMoney(
-        acc.vatOnCommission10_5 + (svc.vatOnCommission10_5 ?? 0),
-      );
-      acc.taxableCardInterest = toMoney(
-        acc.taxableCardInterest + (svc.taxableCardInterest ?? 0),
-      );
-      acc.vatOnCardInterest = toMoney(
-        acc.vatOnCardInterest + (svc.vatOnCardInterest ?? 0),
-      );
-      return acc;
-    },
-    emptyServiceTotalsForPreview(),
-  );
+function buildAfipBreakdownFromServices(
+  services: Service[],
+): AfipPreviewBreakdown {
+  const totals = services.reduce<ServiceTotalsForPreview>((acc, svc) => {
+    acc.sale_price = toMoney(acc.sale_price + (svc.sale_price ?? 0));
+    acc.taxableBase21 = toMoney(acc.taxableBase21 + (svc.taxableBase21 ?? 0));
+    acc.commission21 = toMoney(acc.commission21 + (svc.commission21 ?? 0));
+    acc.tax_21 = toMoney(acc.tax_21 + (svc.tax_21 ?? 0));
+    acc.vatOnCommission21 = toMoney(
+      acc.vatOnCommission21 + (svc.vatOnCommission21 ?? 0),
+    );
+    acc.taxableBase10_5 = toMoney(
+      acc.taxableBase10_5 + (svc.taxableBase10_5 ?? 0),
+    );
+    acc.commission10_5 = toMoney(
+      acc.commission10_5 + (svc.commission10_5 ?? 0),
+    );
+    acc.tax_105 = toMoney(acc.tax_105 + (svc.tax_105 ?? 0));
+    acc.vatOnCommission10_5 = toMoney(
+      acc.vatOnCommission10_5 + (svc.vatOnCommission10_5 ?? 0),
+    );
+    acc.taxableCardInterest = toMoney(
+      acc.taxableCardInterest + (svc.taxableCardInterest ?? 0),
+    );
+    acc.vatOnCardInterest = toMoney(
+      acc.vatOnCardInterest + (svc.vatOnCardInterest ?? 0),
+    );
+    return acc;
+  }, emptyServiceTotalsForPreview());
 
   return buildAfipBreakdownFromServiceTotals(totals);
 }
 
-function buildAfipBreakdownFromManualResult(
-  result: {
-    impTotal: number;
-    impNeto: number;
-    impIVA: number;
-    ivaEntries: Array<{ Id: number; BaseImp: number; Importe: number }>;
-  },
-): AfipPreviewBreakdown {
+function buildAfipBreakdownFromManualResult(result: {
+  impTotal: number;
+  impNeto: number;
+  impIVA: number;
+  ivaEntries: Array<{ Id: number; BaseImp: number; Importe: number }>;
+}): AfipPreviewBreakdown {
   const entry21 = result.ivaEntries.find((entry) => entry.Id === 5);
   const entry10 = result.ivaEntries.find((entry) => entry.Id === 4);
   const exempt = toMoney(
@@ -353,6 +349,10 @@ interface InvoiceFormProps {
   token?: string | null;
   collapsible?: boolean;
   containerClassName?: string;
+  lockClientSelection?: boolean;
+  lockedClientLabel?: string | null;
+  requireManualTotals?: boolean;
+  fiscalAction?: boolean;
 }
 
 export default function InvoiceForm({
@@ -367,6 +367,10 @@ export default function InvoiceForm({
   token,
   collapsible = true,
   containerClassName = "",
+  lockClientSelection = false,
+  lockedClientLabel = null,
+  requireManualTotals = false,
+  fiscalAction = false,
 }: InvoiceFormProps) {
   const showForm = collapsible ? isFormVisible : true;
 
@@ -512,6 +516,10 @@ export default function InvoiceForm({
   );
 
   // Mantener formData.clientIds con el tamaño elegido
+  useEffect(() => {
+    if (lockClientSelection) setClientCount(1);
+  }, [lockClientSelection]);
+
   useEffect(() => {
     const arr = [...(formData.clientIds || [])];
     while (arr.length < clientCount) arr.push("");
@@ -897,15 +905,29 @@ export default function InvoiceForm({
   const selectedCurrencies = useMemo(() => {
     const set = new Set<string>();
     selectedServices.forEach((svc) => {
-      const cur = String(svc.currency || "ARS").toUpperCase();
+      const cur = fiscalAction
+        ? normalizeCurrencyCode(svc.currency)
+        : String(svc.currency || "ARS").toUpperCase();
       set.add(cur);
     });
     return set;
-  }, [selectedServices]);
+  }, [fiscalAction, selectedServices]);
 
   const hasMultipleCurrencies = selectedCurrencies.size > 1;
+  const invalidGroupCurrency = fiscalAction && (hasMultipleCurrencies ||
+    [...selectedCurrencies].some((currency) => currency !== "ARS" && currency !== "USD"));
   const manualEnabled = formData.manualTotalsEnabled;
   const manualToggleDisabled = hasMultipleCurrencies;
+
+  useEffect(() => {
+    if (requireManualTotals && !manualToggleDisabled && !manualEnabled)
+      updateFormData("manualTotalsEnabled", true);
+  }, [
+    requireManualTotals,
+    manualToggleDisabled,
+    manualEnabled,
+    updateFormData,
+  ]);
 
   useEffect(() => {
     if (manualEnabled && manualToggleDisabled) {
@@ -1001,11 +1023,9 @@ export default function InvoiceForm({
           | "manualExempt",
       ) =>
       (e: React.ChangeEvent<HTMLInputElement>) => {
-        const formatted = formatMoneyInput(
-          e.target.value,
-          manualCurrency,
-          { preferDotDecimal: shouldPreferDotDecimal(e) },
-        );
+        const formatted = formatMoneyInput(e.target.value, manualCurrency, {
+          preferDotDecimal: shouldPreferDotDecimal(e),
+        });
         updateFormData(field, formatted);
       },
     [manualCurrency, updateFormData],
@@ -1182,7 +1202,9 @@ export default function InvoiceForm({
   const afipPreviewByCurrency = useMemo<AfipPreviewCurrencyGroup[]>(() => {
     if (selectedServices.length === 0) return [];
 
-    const paxEntries = invoicePreviewShares.ok ? invoicePreviewShares.entries : [];
+    const paxEntries = invoicePreviewShares.ok
+      ? invoicePreviewShares.entries
+      : [];
 
     if (manualEnabled) {
       if (!manualValidation || !manualValidation.ok) return [];
@@ -1190,7 +1212,9 @@ export default function InvoiceForm({
       const breakdown = buildAfipBreakdownFromManualResult(
         manualValidation.result,
       );
-      const currency = String(selectedServices[0]?.currency || "ARS").toUpperCase();
+      const currency = String(
+        selectedServices[0]?.currency || "ARS",
+      ).toUpperCase();
       if (paxEntries.length <= 1) {
         return [
           {
@@ -1351,6 +1375,10 @@ export default function InvoiceForm({
   ]);
 
   const afipPreviewError = useMemo(() => {
+    if (invalidGroupCurrency)
+      return "Seleccioná servicios de una sola moneda en pesos o dólares.";
+    if (requireManualTotals && hasMultipleCurrencies)
+      return "Seleccioná servicios de una sola moneda y completá su desglose fiscal antes de emitir.";
     if (selectedServices.length === 0) {
       return "Seleccioná al menos un servicio para previsualizar la emisión.";
     }
@@ -1362,6 +1390,9 @@ export default function InvoiceForm({
     }
     return null;
   }, [
+    invalidGroupCurrency,
+    requireManualTotals,
+    hasMultipleCurrencies,
     selectedServices.length,
     manualEnabled,
     manualInputTouched,
@@ -1707,10 +1738,12 @@ export default function InvoiceForm({
               </div>
               <div>
                 <p className="text-lg font-semibold">
-                  {showForm ? "Factura" : "Crear factura"}
+                  {showForm ? "Factura" : fiscalAction ? "Emitir factura" : "Crear factura"}
                 </p>
                 <p className="text-xs opacity-70">
-                  Seleccioná pasajeros y servicios.
+                  {lockClientSelection
+                    ? "Seleccioná los servicios del pasajero activo."
+                    : "Seleccioná pasajeros y servicios."}
                 </p>
               </div>
             </div>
@@ -1848,20 +1881,29 @@ export default function InvoiceForm({
               </Field>
             </Section>
 
-            <Section title="Pasajeros" desc="Agregá uno o más destinatarios.">
-              <Field id="clientCount" label="Cantidad de pasajeros" required>
-                <input
-                  id="clientCount"
-                  type="number"
-                  value={clientCount}
-                  min={1}
-                  onChange={(e) =>
-                    setClientCount(Math.max(1, Number(e.target.value) || 1))
-                  }
-                  placeholder="Cantidad de pasajeros..."
-                  className={inputBase}
-                />
-              </Field>
+            <Section
+              title="Pasajeros"
+              desc={
+                lockClientSelection
+                  ? "Destinatario de la factura."
+                  : "Agregá uno o más destinatarios."
+              }
+            >
+              {!lockClientSelection ? (
+                <Field id="clientCount" label="Cantidad de pasajeros" required>
+                  <input
+                    id="clientCount"
+                    type="number"
+                    value={clientCount}
+                    min={1}
+                    onChange={(e) =>
+                      setClientCount(Math.max(1, Number(e.target.value) || 1))
+                    }
+                    placeholder="Cantidad de pasajeros..."
+                    className={inputBase}
+                  />
+                </Field>
+              ) : null}
 
               <div className="grid grid-cols-1 gap-3 md:col-span-2">
                 {Array.from({ length: clientCount }).map((_, idx) => (
@@ -1869,20 +1911,26 @@ export default function InvoiceForm({
                     key={idx}
                     className="rounded-2xl border border-white/10 bg-white/5 p-3"
                   >
-                    <ClientPicker
-                      token={token}
-                      label={`Pax ${idx + 1}`}
-                      placeholder="Buscar por ID, DNI, Pasaporte, CUIT o nombre..."
-                      valueId={
-                        formData.clientIds?.[idx]
-                          ? parseInt(formData.clientIds[idx]!, 10)
-                          : null
-                      }
-                      excludeIds={excludeForIndex(idx)}
-                      onSelect={(c) => setClientAt(idx, c)}
-                      onClear={() => setClientAt(idx, null)}
-                      required
-                    />
+                    {!lockClientSelection ? (
+                      <ClientPicker
+                        token={token}
+                        label={`Pax ${idx + 1}`}
+                        placeholder="Buscar por ID, DNI, Pasaporte, CUIT o nombre..."
+                        valueId={
+                          formData.clientIds?.[idx]
+                            ? parseInt(formData.clientIds[idx]!, 10)
+                            : null
+                        }
+                        excludeIds={excludeForIndex(idx)}
+                        onSelect={(c) => setClientAt(idx, c)}
+                        onClear={() => setClientAt(idx, null)}
+                        required
+                      />
+                    ) : (
+                      <p className="text-sm font-semibold">
+                        {lockedClientLabel || "Pasajero activo"}
+                      </p>
+                    )}
 
                     <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-3">
                       <Field id={`paxDocType-${idx}`} label="Tipo doc">
@@ -2328,8 +2376,9 @@ export default function InvoiceForm({
                 ) : (
                   <div className="space-y-2">
                     <p className="text-[11px] text-sky-950/70 dark:text-white/70">
-                      El tratamiento fiscal se determina automáticamente al
-                      emitir.
+                      {requireManualTotals
+                        ? "Completá los importes manuales con el desglose fiscal del servicio."
+                        : "El tratamiento fiscal se determina automáticamente al emitir."}
                     </p>
                     {(customItems || []).map((item) => (
                       <div
@@ -2398,7 +2447,11 @@ export default function InvoiceForm({
 
             <Section
               title="Importes manuales"
-              desc="Opcional: sobrescribe el desglose automático de los servicios."
+              desc={
+                requireManualTotals
+                  ? "Completá el desglose fiscal de los servicios seleccionados antes de emitir."
+                  : "Opcional: sobrescribe el desglose automático de los servicios."
+              }
             >
               <div className="flex flex-wrap items-center justify-between gap-3 md:col-span-2">
                 <div className="text-sm font-medium">
@@ -2409,7 +2462,7 @@ export default function InvoiceForm({
                   onClick={() =>
                     updateFormData("manualTotalsEnabled", !manualEnabled)
                   }
-                  disabled={manualToggleDisabled}
+                  disabled={manualToggleDisabled || requireManualTotals}
                   className={`rounded-full border px-4 py-1 text-xs font-medium transition ${
                     manualToggleDisabled
                       ? "cursor-not-allowed border-white/20 bg-white/10 text-sky-950/40 dark:text-white/40"
@@ -2618,12 +2671,13 @@ export default function InvoiceForm({
                       </div>
                     )}
 
-                    {!invoicePreviewShares.ok && selectedClientEntries.length > 1 && (
-                      <div className="rounded-2xl border border-amber-300/40 bg-amber-100/60 p-3 text-xs text-amber-800 dark:border-amber-300/20 dark:bg-amber-500/10 dark:text-amber-200">
-                        {invoicePreviewShares.error} Mientras tanto se muestran
-                        solo los totales globales.
-                      </div>
-                    )}
+                    {!invoicePreviewShares.ok &&
+                      selectedClientEntries.length > 1 && (
+                        <div className="rounded-2xl border border-amber-300/40 bg-amber-100/60 p-3 text-xs text-amber-800 dark:border-amber-300/20 dark:bg-amber-500/10 dark:text-amber-200">
+                          {invoicePreviewShares.error} Mientras tanto se
+                          muestran solo los totales globales.
+                        </div>
+                      )}
 
                     <div className="rounded-2xl border border-white/10 bg-white/5 p-3 text-[11px] text-sky-950/70 dark:text-white/70">
                       El cálculo AFIP sale del desglose de servicios (o de
@@ -2826,7 +2880,12 @@ export default function InvoiceForm({
             <div className="sticky bottom-2 z-10 flex justify-end">
               <button
                 type="submit"
-                disabled={isSubmitting}
+                disabled={
+                  isSubmitting ||
+                  invalidGroupCurrency ||
+                  (requireManualTotals &&
+                    (manualToggleDisabled || !manualEnabled))
+                }
                 aria-busy={isSubmitting}
                 className={`rounded-full px-6 py-2 shadow-sm shadow-sky-950/20 transition active:scale-[0.98] ${
                   isSubmitting
@@ -2834,7 +2893,7 @@ export default function InvoiceForm({
                     : "bg-sky-100 text-sky-950 dark:bg-white/10 dark:text-white"
                 }`}
               >
-                {isSubmitting ? <Spinner /> : "Crear factura"}
+                {isSubmitting ? <Spinner /> : fiscalAction ? "Emitir en ARCA" : "Crear factura"}
               </button>
             </div>
           </motion.form>

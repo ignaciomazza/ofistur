@@ -5,6 +5,7 @@ import { usePathname } from "next/navigation";
 import Header from "./Header";
 import SideBar from "./SideBar";
 import SubscriptionStatusBanner from "@/components/billing/SubscriptionStatusBanner";
+import { useBodyScrollLock } from "@/hooks/useBodyScrollLock";
 
 export default function LayoutWrapper({
   children,
@@ -15,13 +16,15 @@ export default function LayoutWrapper({
   const [sidebarHidden, setSidebarHidden] = useState(false);
   const pathname = usePathname() || "";
 
-  const toggleMenu = () => setMenuOpen(!menuOpen);
+  const toggleMenu = () => setMenuOpen((open) => !open);
   const closeMenu = () => setMenuOpen(false);
   const toggleSidebar = () => setSidebarHidden((v) => !v);
 
   const isLoginPage = pathname === "/login";
   const isLanding = pathname === "/"; // ✅ NUEVO
   const isQr = pathname === "/qr";
+  const isPublicWebsite = /^\/w\//.test(pathname);
+  const isWebsiteStudio = pathname === "/websites" || pathname === "/websites/preview";
   const isQuoteStudio = /^\/quotes\/[^/]+\/template$/.test(pathname);
   const isTemplatesStudio = pathname === "/templates";
   const isBookingVoucherStudio = /^\/bookings\/services\/[^/]+\/template$/.test(
@@ -29,6 +32,7 @@ export default function LayoutWrapper({
   );
   const isTemplateConfigStudio = /^\/template-config\/[^/]+$/.test(pathname);
   const isStudioPage =
+    isWebsiteStudio ||
     isQuoteStudio ||
     isTemplatesStudio ||
     isBookingVoucherStudio ||
@@ -42,24 +46,20 @@ export default function LayoutWrapper({
     }
   }, [isLanding]);
 
-  const showSidebar = !isLoginPage && !isLanding && !isQr && !isStudioPage; // ✅ sin sidebar en landing y modo estudio
+  const showSidebar =
+    !isLoginPage && !isLanding && !isQr && !isStudioPage && !isPublicWebsite;
 
-  // Bloqueo del scroll cuando el menú lateral está abierto (mejor UX móvil)
   useEffect(() => {
-    if (!showSidebar) return;
-    const b = document.body;
-    if (menuOpen) {
-      const prev = b.style.overflow;
-      b.style.overflow = "hidden";
-      return () => {
-        b.style.overflow = prev;
-      };
-    }
-  }, [menuOpen, showSidebar]);
+    setMenuOpen(false);
+  }, [pathname]);
+
+  useBodyScrollLock(menuOpen && showSidebar, "(max-width: 767px)");
+
+  if (isPublicWebsite) return <>{children}</>;
 
   return (
     <div className="flex min-h-screen flex-col text-sky-950 dark:text-white">
-      {!isQr && (
+      {!isQr && !isWebsiteStudio && (
         <Header
           toggleMenu={toggleMenu}
           menuOpen={menuOpen}
@@ -71,11 +71,9 @@ export default function LayoutWrapper({
       <div
         className={`flex min-w-0 flex-1 ${isLoginPage ? "items-center justify-center" : ""}`}
       >
-        {showSidebar && (
+        {showSidebar && menuOpen && (
           <div
-            className={`fixed inset-0 z-40 bg-sky-950/20 backdrop-blur-sm transition-opacity duration-300 ease-out md:hidden ${
-              menuOpen ? "opacity-100" : "pointer-events-none opacity-0"
-            }`}
+            className="fixed inset-0 z-40 bg-sky-950/20 backdrop-blur-sm md:hidden"
             onClick={closeMenu}
             aria-hidden="true"
           />

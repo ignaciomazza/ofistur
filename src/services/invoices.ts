@@ -1,49 +1,40 @@
 // src/services/invoices.ts
 import prisma from "@/lib/prisma";
-import { getNextAgencyCounter } from "@/lib/agencyCounters";
 import type { NextApiRequest } from "next";
+import { createVoucherService } from "@/services/afip/createVoucherService";
 import {
-  createVoucherService,
-  recoverPreparedVoucherService,
-} from "@/services/afip/createVoucherService";
+  beginInvoiceSubmission,
+  continuePreparedInvoice,
+  failInvoiceAttempt,
+  getInvoiceIssuanceSession,
+  readInvoiceAttempt,
+  recordAuthorizedInvoice,
+  reservePreparedInvoice,
+  type InvoiceAttemptResult,
+  type InvoiceFiscalContext,
+} from "@/services/invoiceAttemptProcessing";
+import { refreshIssuerRegime } from "@/services/arca/regimeMonitor";
 import {
   INVOICE_ATTEMPT_STATUS,
   buildInvoiceAttemptHash,
   claimInvoiceAttempt,
   ensureInvoiceAttempt,
   isInvoiceAttemptFresh,
-  markInvoiceAttemptAuthorized,
-  markInvoiceAttemptFailed,
-  markInvoiceAttemptForReview,
-  markInvoiceAttemptPrepared,
   normalizeInvoiceRequestKey,
   reloadInvoiceAttempt,
-  resetInvoiceAttempt,
 } from "@/services/invoiceIssuanceAttempts";
-import {
-  buildInvoiceNumber,
-  buildInvoiceNumberLegacy,
-} from "@/utils/invoiceNumbers";
 import {
   splitManualTotalsByShares,
   type ManualTotalsInput,
 } from "@/services/afip/manualTotals";
 import type {
   Invoice,
-  InvoiceIssuanceAttempt,
   InvoiceItem,
   Prisma,
 } from "@prisma/client";
 import { toDateKeyInBuenosAiresLegacySafe } from "@/lib/buenosAiresDate";
 
 export type InvoiceWithItems = Invoice & { InvoiceItem: InvoiceItem[] };
-
-type RawVoucherDetails = Prisma.JsonObject;
-
-const isPrismaUniqueError = (err: unknown) => {
-  if (typeof err !== "object" || err === null) return false;
-  return (err as { code?: string }).code === "P2002";
-};
 
 export async function listInvoices(
   bookingId: number,
@@ -54,7 +45,7 @@ export async function listInvoices(
   });
 }
 
-interface ServiceDetail {
+export interface ServiceDetail {
   id_service: number;
   sale_price: number;
   taxableBase21: number;
@@ -97,7 +88,7 @@ interface PaxDataInput {
   commercial_address?: string;
 }
 
-interface InvoiceRequestBody {
+export interface InvoiceRequestBody {
   bookingId: number;
   services: number[];
   clientIds: number[];
@@ -114,6 +105,16 @@ interface InvoiceRequestBody {
   idempotencyKey?: string;
 }
 
+/** Trusted, agency-scoped source resolved on the server, never accepted from request JSON. */
+export interface GroupInvoiceSource {
+  agencyId: number;
+  groupId: number;
+  passengerId: number;
+  clientId: number;
+  serviceDetails: ServiceDetail[];
+  inventoryServiceIds: number[];
+}
+
 interface CreateResult {
   success: boolean;
   message?: string;
@@ -122,24 +123,39 @@ interface CreateResult {
   plannedCount?: number;
   completedCount?: number;
   requestKey?: string;
+  attemptStatus?: string;
+  canStartAgain?: boolean;
 }
-
-type AttemptRecoveryDecision =
-  | {
-      kind: "AUTHORIZED";
-      attempt: InvoiceIssuanceAttempt;
-      details: RawVoucherDetails;
-      qrBase64: string;
-    }
-  | { kind: "RETRY"; attempt: InvoiceIssuanceAttempt }
-  | { kind: "STOP"; message: string };
 
 const round2 = (value: number) => Number(value.toFixed(2));
 
-function isJsonObject(
-  value: Prisma.JsonValue | null,
-): value is Prisma.JsonObject {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+async function checkIssuerForNewInvoice(agencyId: number) {
+  await refreshIssuerRegime(agencyId);
+  const issuer = await prisma.agencyArcaConfig.findUnique({
+    where: { agencyId },
+    select: {
+      status: true,
+      taxRegime: true,
+      observedTaxRegime: true,
+      taxRegimeCheckedAt: true,
+      authorizedServices: true,
+    },
+  });
+  if (issuer?.status === "disconnected" || issuer?.status === "error") {
+    throw new Error("La conexión ARCA requiere atención. Reconectá antes de facturar.");
+  }
+  if (
+    issuer?.authorizedServices.includes("ws_sr_constancia_inscripcion") &&
+    (!issuer.taxRegimeCheckedAt || Date.now() - issuer.taxRegimeCheckedAt.getTime() >= 24 * 60 * 60 * 1000)
+  ) {
+    throw new Error("No pudimos verificar el régimen fiscal en ARCA. Reintentá antes de emitir.");
+  }
+  if (issuer?.taxRegime && issuer.observedTaxRegime && issuer.taxRegime !== issuer.observedTaxRegime) {
+    throw new Error("ARCA informa un cambio de régimen fiscal. Reconectá antes de emitir nuevas facturas.");
+  }
+  if (issuer?.taxRegime === "mono") {
+    throw new Error("Este CUIT es monotributista. La emisión de Factura C todavía no está disponible.");
+  }
 }
 
 const SERVICE_SPLIT_KEYS: Array<keyof ServiceDetail> = [
@@ -296,6 +312,8 @@ function displayRecipient(
 export async function createInvoices(
   req: NextApiRequest,
   data: InvoiceRequestBody,
+  groupSource?: GroupInvoiceSource,
+  expectedAgencyId?: number,
 ): Promise<CreateResult> {
   const {
     bookingId,
@@ -354,22 +372,31 @@ export async function createInvoices(
   }
   shares = normalizeShares(shares);
 
-  const booking = await prisma.booking.findUnique({
+  const booking = groupSource ? {id_agency:groupSource.agencyId} : await prisma.booking.findUnique({
     where: { id_booking: bookingId },
     include: { agency: true },
   });
-  if (!booking) return { success: false, message: "Reserva no encontrada." };
+  if (!booking || (expectedAgencyId != null && booking.id_agency !== expectedAgencyId)) {
+    return { success: false, message: "Reserva no encontrada en esta agencia." };
+  }
 
-  const rawServices = await prisma.service.findMany({
-    where: { id_service: { in: services } },
+  if (groupSource && (clientIds.length !== 1 || clientIds[0] !== groupSource.clientId)) {
+    return {success:false,message:"El receptor no corresponde al pasajero de la grupal."};
+  }
+  if (groupSource?.inventoryServiceIds.length && !manualTotals) {
+    return {success:false,message:"Completá los importes manuales y su desglose fiscal antes de emitir los servicios grupales."};
+  }
+  const rawServices = groupSource ? [] : await prisma.service.findMany({
+    where: { id_service: { in: services }, booking_id: bookingId, id_agency:booking.id_agency },
   });
-  if (rawServices.length !== services.length) {
+  const resolvedServiceCount = groupSource ? groupSource.serviceDetails.length : rawServices.length;
+  if (resolvedServiceCount !== services.length) {
     return {
       success: false,
       message: "No se encontraron todos los servicios seleccionados.",
     };
   }
-  const serviceDetails: ServiceDetail[] = services.map((sid) => {
+  const serviceDetails: ServiceDetail[] = groupSource?.serviceDetails ?? services.map((sid) => {
     const s = rawServices.find((r) => r.id_service === sid)!;
     return {
       id_service: s.id_service,
@@ -428,13 +455,16 @@ export async function createInvoices(
     : undefined;
   const customItemsByClient = splitCustomItemsByShares(customItems, shares);
 
+  let lastAttemptResult: InvoiceAttemptResult | undefined;
+  let actualRequestKey = requestKey;
+
   for (let idx = 0; idx < clientIds.length; idx += 1) {
     const cid = clientIds[idx];
     let client = await prisma.client.findUnique({
       where: { id_client: cid },
     });
-    if (!client) {
-      errorMessages.add("No se encontró el pax seleccionado.");
+    if (!client || client.id_agency !== booking.id_agency) {
+      errorMessages.add("No se encontró el pax seleccionado en esta agencia.");
       continue;
     }
 
@@ -510,9 +540,10 @@ export async function createInvoices(
         continue;
       }
 
-      const itemKey = `${idx}:${cid}:${afipCurrency}`;
+      const itemKey = groupSource ? `group-passenger:${groupSource.passengerId}` : `${idx}:${cid}:${afipCurrency}`;
       const fiscalFingerprint = {
-        bookingId,
+        bookingId: groupSource ? null : bookingId,
+        ...(groupSource ? {groupId:groupSource.groupId, passengerId:groupSource.passengerId} : {}),
         clientId: cid,
         tipoFactura,
         docType,
@@ -564,12 +595,14 @@ export async function createInvoices(
         itemKey,
         requestHash,
         activeKey,
-        bookingId,
+        bookingId: groupSource ? null : bookingId,
+        ...(groupSource ? {groupPassengerId:groupSource.passengerId} : {}),
         clientId: cid,
         currency: afipCurrency,
         voucherType: tipoFactura,
       });
       let attempt = ensuredAttempt.attempt;
+      lastAttemptResult = readInvoiceAttempt(attempt);
       if (!ensuredAttempt.hashMatches) {
         errorMessages.add(
           "Los datos de esta facturación cambiaron después de iniciarla. Cerrá y volvé a abrir el formulario para comenzar una operación nueva.",
@@ -577,417 +610,135 @@ export async function createInvoices(
         continue;
       }
 
-      if (attempt.invoice_id) {
-        const existingInvoice = await prisma.invoice.findUnique({
-          where: { id_invoice: attempt.invoice_id },
-          include: { InvoiceItem: true },
-        });
-        if (existingInvoice) {
-          addInvoiceResult(existingInvoice);
-          continue;
-        }
-        const message =
-          "El intento figura finalizado pero su factura local no está disponible. Requiere revisión.";
-        await markInvoiceAttemptForReview(
-          attempt.id_invoice_issuance_attempt,
-          message,
-        );
-        errorMessages.add(message);
-        continue;
-      }
-
-      const recoverAttempt = async (
-        current: InvoiceIssuanceAttempt,
-        allowRetryWhenAbsent: boolean,
-        rejectionMessage?: string,
-      ): Promise<AttemptRecoveryDecision> => {
-        if (!isJsonObject(current.prepared_payload)) {
-          const message =
-            "El intento interrumpido no tiene datos suficientes para consultar ARCA de forma segura.";
-          await markInvoiceAttemptForReview(
-            current.id_invoice_issuance_attempt,
-            message,
-          );
-          return { kind: "STOP", message };
-        }
-
-        const recovered = await recoverPreparedVoucherService(
-          req,
-          current.prepared_payload,
-        );
-        if (recovered.status === "AUTHORIZED") {
-          await markInvoiceAttemptAuthorized(
-            current.id_invoice_issuance_attempt,
-            recovered.details,
-            recovered.qrBase64,
-          );
-          return {
-            kind: "AUTHORIZED",
-            attempt: await reloadInvoiceAttempt(
-              current.id_invoice_issuance_attempt,
-            ),
-            details: recovered.details,
-            qrBase64: recovered.qrBase64,
-          };
-        }
-        if (recovered.status === "NOT_FOUND") {
-          if (allowRetryWhenAbsent) {
-            await resetInvoiceAttempt(current.id_invoice_issuance_attempt);
-            return {
-              kind: "RETRY",
-              attempt: await reloadInvoiceAttempt(
-                current.id_invoice_issuance_attempt,
-              ),
-            };
-          }
-          const message =
-            rejectionMessage ||
-            "ARCA no autorizó este comprobante. Podés reintentar la operación con la misma selección.";
-          await markInvoiceAttemptFailed(
-            current.id_invoice_issuance_attempt,
-            message,
-          );
-          return { kind: "STOP", message };
-        }
-
-        const message = recovered.message;
-        if (recovered.status === "CONFLICT") {
-          await markInvoiceAttemptForReview(
-            current.id_invoice_issuance_attempt,
-            message,
-          );
-        }
-        return { kind: "STOP", message };
-      };
-
-      let authorizedDetails: RawVoucherDetails | null = null;
-      let authorizedQrBase64: string | null = null;
-
-      if (
-        attempt.status === INVOICE_ATTEMPT_STATUS.AUTHORIZED &&
-        isJsonObject(attempt.authorized_payload) &&
-        attempt.qr_base64
-      ) {
-        authorizedDetails = attempt.authorized_payload;
-        authorizedQrBase64 = attempt.qr_base64;
-      } else if (
-        attempt.status === INVOICE_ATTEMPT_STATUS.PROCESSING ||
-        attempt.status === INVOICE_ATTEMPT_STATUS.AUTHORIZED
-      ) {
-        if (
-          attempt.status === INVOICE_ATTEMPT_STATUS.PROCESSING &&
-          isInvoiceAttemptFresh(attempt)
-        ) {
-          errorMessages.add(
-            "La emisión todavía está en curso. Esperá unos segundos y reintentá; no vuelvas a crear otra operación.",
-          );
-          continue;
-        }
-        const recovered = await recoverAttempt(attempt, true);
-        if (recovered.kind === "STOP") {
-          errorMessages.add(recovered.message);
-          continue;
-        }
-        attempt = recovered.attempt;
-        if (recovered.kind === "AUTHORIZED") {
-          authorizedDetails = recovered.details;
-          authorizedQrBase64 = recovered.qrBase64;
-        }
-      } else if (attempt.status === INVOICE_ATTEMPT_STATUS.PREPARING) {
-        if (isInvoiceAttemptFresh(attempt)) {
-          errorMessages.add(
-            "La emisión todavía se está preparando. Esperá unos segundos y reintentá.",
-          );
-          continue;
-        }
-        await resetInvoiceAttempt(attempt.id_invoice_issuance_attempt);
-        attempt = await reloadInvoiceAttempt(
-          attempt.id_invoice_issuance_attempt,
-        );
-      } else if (
-        attempt.status === INVOICE_ATTEMPT_STATUS.REVIEW_REQUIRED ||
-        attempt.status === INVOICE_ATTEMPT_STATUS.PERSISTED
-      ) {
-        errorMessages.add(
-          attempt.error_message ||
-            "La emisión quedó pendiente de revisión antes de poder continuar.",
-        );
-        continue;
-      }
-
-      if (!authorizedDetails || !authorizedQrBase64) {
-        const claimed = await claimInvoiceAttempt(
-          attempt.id_invoice_issuance_attempt,
-        );
-        if (!claimed) {
-          errorMessages.add(
-            "Otro proceso ya está atendiendo esta misma emisión. Esperá unos segundos y reintentá.",
-          );
-          continue;
-        }
-
-        const resp = await createVoucherService(
-          req,
-          tipoFactura,
-          docNumber,
-          docType,
-          svcs,
-          afipCurrency,
-          exchangeRate,
-          invoiceDate,
-          manualTotalsByClient ? manualTotalsByClient[idx] : undefined,
-          {
-            onPrepared: async (payload) => {
-              await markInvoiceAttemptPrepared(
-                attempt.id_invoice_issuance_attempt,
-                payload,
-              );
-            },
-            onAuthorized: async (payload) => {
-              await markInvoiceAttemptAuthorized(
-                attempt.id_invoice_issuance_attempt,
-                payload,
-              );
-            },
+      const invoiceContext = (): InvoiceFiscalContext => ({
+          bookingId: groupSource ? null : bookingId,
+          groupId: groupSource?.groupId,
+          recipient: groupSource
+            ? displayRecipient(tipoFactura === 6 ? { ...client, company_name: null } : client)
+            : displayRecipient(client, pax),
+          items: svcs.map((svc) => ({
+            serviceId: groupSource?.inventoryServiceIds.includes(svc.id_service) ? null : svc.id_service,
+            group_service_ref: groupSource ? svc.id_service : undefined,
+            description: svc.description,
+            sale_price: svc.sale_price,
+            taxableBase21: svc.taxableBase21,
+            commission21: svc.commission21,
+            tax_21: svc.tax_21,
+            vatOnCommission21: svc.vatOnCommission21,
+            taxableBase10_5: svc.taxableBase10_5,
+            commission10_5: svc.commission10_5,
+            tax_105: svc.tax_105,
+            vatOnCommission10_5: svc.vatOnCommission10_5,
+            taxableCardInterest: svc.taxableCardInterest,
+            vatOnCardInterest: svc.vatOnCardInterest,
+          })),
+          payload: {
+            description21,
+            description10_5,
+            descriptionNonComputable,
+            customItems: (customItemsByClient[idx] ?? []).map((item) => ({
+              description: item.description,
+              taxCategory: item.taxCategory,
+              ...(typeof item.amount === "number" ? { amount: item.amount } : {}),
+            })),
+            distributionShare: shares[idx],
+            ...(manualTotalsByClient ? { manualTotals: { ...manualTotalsByClient[idx] } } : {}),
+            serviceDates: svcs.map((svc) => ({
+              id_service: svc.id_service,
+              from: toDateKeyInBuenosAiresLegacySafe(svc.departure_date) ?? "",
+              to: toDateKeyInBuenosAiresLegacySafe(svc.return_date) ?? "",
+            })),
           },
-        );
-
-        if (resp.success && resp.details && resp.qrBase64) {
-          authorizedDetails = resp.details as RawVoucherDetails;
-          authorizedQrBase64 = resp.qrBase64;
-          await markInvoiceAttemptAuthorized(
-            attempt.id_invoice_issuance_attempt,
-            authorizedDetails,
-            authorizedQrBase64,
-          );
-        } else {
-          const current = await reloadInvoiceAttempt(
-            attempt.id_invoice_issuance_attempt,
-          );
-          if (
-            current.status === INVOICE_ATTEMPT_STATUS.AUTHORIZED &&
-            isJsonObject(current.authorized_payload) &&
-            current.qr_base64
-          ) {
-            authorizedDetails = current.authorized_payload;
-            authorizedQrBase64 = current.qr_base64;
-          } else if (
-            current.status === INVOICE_ATTEMPT_STATUS.PROCESSING ||
-            current.status === INVOICE_ATTEMPT_STATUS.AUTHORIZED
-          ) {
-            const recovered = await recoverAttempt(current, false, resp.message);
-            if (recovered.kind === "AUTHORIZED") {
-              authorizedDetails = recovered.details;
-              authorizedQrBase64 = recovered.qrBase64;
-            } else {
-              errorMessages.add(
-                recovered.kind === "STOP"
-                  ? recovered.message
-                  : resp.message || "No se pudo emitir la factura en ARCA.",
-              );
-              continue;
-            }
-          } else {
-            const message =
-              resp.message || "No se pudo emitir la factura en ARCA.";
-            await markInvoiceAttemptFailed(
-              current.id_invoice_issuance_attempt,
-              message,
-            );
-            errorMessages.add(message);
-            continue;
-          }
-        }
-      }
-
-      const details = authorizedDetails;
-      const qrBase64 = authorizedQrBase64;
-      const ptoVta = Number(details.PtoVta ?? 0);
-      const cbteTipo = Number(details.CbteTipo ?? tipoFactura);
-      const rawNumber = details.CbteDesde?.toString() ?? "";
-      const formattedNumber =
-        buildInvoiceNumber(ptoVta, cbteTipo, rawNumber) || rawNumber;
-      const legacyNumber = buildInvoiceNumberLegacy(ptoVta, rawNumber);
-
-      if (!ptoVta || !cbteTipo || !rawNumber) {
-        const message =
-          "ARCA autorizó el comprobante pero devolvió una identidad incompleta. Requiere revisión.";
-        await markInvoiceAttemptForReview(
-          attempt.id_invoice_issuance_attempt,
-          message,
-        );
-        errorMessages.add(message);
+      });
+      actualRequestKey = attempt.request_key;
+      if (
+        attempt.invoice_id ||
+        ["AUTHORIZED", "PREPARED", "PROCESSING", "REVIEW_REQUIRED"].includes(attempt.status)
+      ) {
+        const legacyContext = !groupSource && !attempt.fiscal_context && attempt.status === "AUTHORIZED"
+          ? invoiceContext()
+          : undefined;
+        lastAttemptResult = await continuePreparedInvoice(req, attempt, legacyContext);
+        if (lastAttemptResult.invoice) addInvoiceResult(lastAttemptResult.invoice);
+        else errorMessages.add(lastAttemptResult.message || "La emisión está pendiente de revisión.");
         continue;
       }
 
-      const duplicate = await prisma.invoice.findFirst({
-        where: {
-          id_agency: booking.id_agency,
-          pto_vta: ptoVta,
-          cbte_tipo: cbteTipo,
-          OR: [
-            { invoice_number: rawNumber },
-            { invoice_number: legacyNumber },
-            { invoice_number: formattedNumber },
-          ],
-        },
-        include: { InvoiceItem: true },
-      });
-      if (duplicate) {
-        await prisma.invoiceIssuanceAttempt.update({
+      if (attempt.status === INVOICE_ATTEMPT_STATUS.PREPARING) {
+        if (isInvoiceAttemptFresh(attempt)) {
+          lastAttemptResult = readInvoiceAttempt(attempt);
+          errorMessages.add("La emisión todavía se está preparando. Recuperá el intento en unos segundos.");
+          continue;
+        }
+        // No number was reserved, so taking over preparation cannot resubmit a voucher.
+        const released = await prisma.invoiceIssuanceAttempt.updateMany({
           where: {
             id_invoice_issuance_attempt: attempt.id_invoice_issuance_attempt,
+            status: "PREPARING",
+            updated_at: attempt.updated_at,
           },
-          data: {
-            status: INVOICE_ATTEMPT_STATUS.PERSISTED,
-            active_key: null,
-            invoice_id: duplicate.id_invoice,
-            error_message: null,
-          },
+          data: { status: "PENDING" },
         });
-        addInvoiceResult(duplicate);
+        if (!released.count) {
+          lastAttemptResult = readInvoiceAttempt(attempt);
+          errorMessages.add("Otro proceso está preparando esta facturación.");
+          continue;
+        }
+        attempt = await reloadInvoiceAttempt(attempt.id_invoice_issuance_attempt);
+      }
+
+      const id = attempt.id_invoice_issuance_attempt;
+      if (!await claimInvoiceAttempt(id, attempt.updated_at)) {
+        lastAttemptResult = { attemptStatus: "PROCESSING", canStartAgain: false };
+        errorMessages.add("Otro proceso está atendiendo esta facturación. Recuperá el intento en unos segundos.");
         continue;
       }
 
-      const payloadAfip: Prisma.JsonObject = {
-        voucherData: details,
-        afipResponse: {
-          CAE: details.CAE as string,
-          CAEFchVto: details.CAEFchVto as string,
-        },
-        qrBase64,
-        description21,
-        description10_5,
-        descriptionNonComputable,
-        customItems: (customItemsByClient[idx] ?? []).map((item) => ({
-          description: item.description,
-          taxCategory: item.taxCategory,
-          ...(typeof item.amount === "number" ? { amount: item.amount } : {}),
-        })) as Prisma.JsonArray,
-        distributionShare: shares[idx],
-        ...(manualTotalsByClient
-          ? { manualTotals: manualTotalsByClient[idx] }
-          : {}),
-        serviceDates: svcs.map((s) => ({
-          id_service: s.id_service,
-          from: toDateKeyInBuenosAiresLegacySafe(s.departure_date) ?? "",
-          to: toDateKeyInBuenosAiresLegacySafe(s.return_date) ?? "",
-        })),
-      };
-
+      attempt = await reloadInvoiceAttempt(id);
+      const claimedAt = attempt.updated_at;
       try {
-        const created = await prisma.$transaction(async (tx) => {
-          await tx.$executeRaw`SELECT pg_advisory_xact_lock(77445::integer, ${booking.id_agency}::integer)`;
-          const agencyInvoiceId = await getNextAgencyCounter(
-            tx,
-            booking.id_agency,
-            "invoice",
-          );
-          const inv = await tx.invoice.create({
-            data: {
-              agency_invoice_id: agencyInvoiceId,
-              id_agency: booking.id_agency,
-              invoice_number: formattedNumber || rawNumber,
-              pto_vta: ptoVta,
-              cbte_tipo: cbteTipo,
-              issue_date: new Date(),
-              total_amount: details.ImpTotal as number,
-              currency: afipCurrency,
-              status: "Autorizada",
-              type: tipoFactura === 1 ? "Factura A" : "Factura B",
-              recipient: displayRecipient(client, pax),
-              payloadAfip,
-              bookingId_booking: bookingId,
-              client_id: cid,
-            },
-          });
-
-          await Promise.all(
-            svcs.map((svc) =>
-              tx.invoiceItem.create({
-                data: {
-                  invoiceId: inv.id_invoice,
-                  serviceId: svc.id_service,
-                  description: svc.description,
-                  sale_price: svc.sale_price,
-                  taxableBase21: svc.taxableBase21,
-                  commission21: svc.commission21,
-                  tax_21: svc.tax_21,
-                  vatOnCommission21: svc.vatOnCommission21,
-                  taxableBase10_5: svc.taxableBase10_5,
-                  commission10_5: svc.commission10_5,
-                  tax_105: svc.tax_105,
-                  vatOnCommission10_5: svc.vatOnCommission10_5,
-                  taxableCardInterest: svc.taxableCardInterest,
-                  vatOnCardInterest: svc.vatOnCardInterest,
-                },
-              }),
-            ),
-          );
-
-          await tx.invoiceIssuanceAttempt.update({
-            where: {
-              id_invoice_issuance_attempt: attempt.id_invoice_issuance_attempt,
-            },
-            data: {
-              status: INVOICE_ATTEMPT_STATUS.PERSISTED,
-              active_key: null,
-              invoice_id: inv.id_invoice,
-              error_message: null,
-            },
-          });
-
-          return tx.invoice.findUnique({
-            where: { id_invoice: inv.id_invoice },
-            include: { InvoiceItem: true },
-          });
-        });
-        if (created) addInvoiceResult(created);
-      } catch (err) {
-        if (isPrismaUniqueError(err)) {
-          const existingInvoice = await prisma.invoice.findFirst({
-            where: {
-              id_agency: booking.id_agency,
-              pto_vta: ptoVta,
-              cbte_tipo: cbteTipo,
-              OR: [
-                { invoice_number: rawNumber },
-                { invoice_number: legacyNumber },
-                { invoice_number: formattedNumber },
-              ],
-            },
-            include: { InvoiceItem: true },
-          });
-          if (existingInvoice) {
-            await prisma.invoiceIssuanceAttempt.update({
-              where: {
-                id_invoice_issuance_attempt:
-                  attempt.id_invoice_issuance_attempt,
-              },
-              data: {
-                status: INVOICE_ATTEMPT_STATUS.PERSISTED,
-                active_key: null,
-                invoice_id: existingInvoice.id_invoice,
-                error_message: null,
-              },
-            });
-            addInvoiceResult(existingInvoice);
-            continue;
-          }
-        }
-        console.error("[invoices] Authorized voucher persistence failed", {
-          agencyId: booking.id_agency,
-          bookingId,
-          clientId: cid,
-          salesPoint: ptoVta,
-          voucherType: cbteTipo,
-          voucherNumber: rawNumber,
-          error: err instanceof Error ? err.message : String(err),
-        });
-        errorMessages.add(
-          "ARCA autorizó una factura que todavía no pudo guardarse en Ofistur. Reintentá la misma operación para recuperarla sin volver a emitir.",
+        await checkIssuerForNewInvoice(booking.id_agency);
+        const session = await getInvoiceIssuanceSession(booking.id_agency, Boolean(groupSource));
+        const context = invoiceContext();
+        const resp = await createVoucherService(
+          req, tipoFactura, docNumber, docType, svcs, afipCurrency,
+          exchangeRate, invoiceDate, manualTotalsByClient?.[idx],
+          {
+            agencyId: booking.id_agency,
+            session,
+            onPrepared: (voucher) => reservePreparedInvoice(id, claimedAt, session.issuer, voucher, context),
+            onSubmitting: () => beginInvoiceSubmission(id),
+          },
         );
+        attempt = await reloadInvoiceAttempt(id);
+        if (resp.success && resp.details && resp.qrBase64) {
+          lastAttemptResult = await recordAuthorizedInvoice(attempt, resp.details, resp.qrBase64);
+        } else if (resp.rejected || resp.occupiedBeforeSubmission ||
+            (attempt.status === "PREPARING" && +attempt.updated_at === +claimedAt)) {
+          const status = resp.rejected ? "PROCESSING" : resp.occupiedBeforeSubmission ? "PREPARED" : "PREPARING";
+          const failed = await failInvoiceAttempt(attempt, resp.message, status);
+          lastAttemptResult = failed
+            ? { attemptStatus: "FAILED", canStartAgain: true, message: resp.message }
+            : readInvoiceAttempt(await reloadInvoiceAttempt(id));
+        } else {
+          lastAttemptResult = { ...readInvoiceAttempt(attempt), message: resp.message };
+        }
+      } catch (error) {
+        attempt = await reloadInvoiceAttempt(id);
+        const message = error instanceof Error ? error.message : "No pudimos guardar el comprobante.";
+        if (attempt.status === "PREPARING" && +attempt.updated_at === +claimedAt) {
+          await failInvoiceAttempt(attempt, message, "PREPARING");
+          lastAttemptResult = { attemptStatus: "FAILED", canStartAgain: true, message };
+        } else {
+          lastAttemptResult = {
+            ...readInvoiceAttempt(attempt),
+            message: "La emisión está pendiente. Recuperá el mismo intento para evitar duplicados.",
+          };
+        }
       }
+      if (lastAttemptResult.invoice) addInvoiceResult(lastAttemptResult.invoice);
+      else errorMessages.add(lastAttemptResult.message || "La emisión está pendiente.");
+
     }
   }
 
@@ -1001,7 +752,9 @@ export async function createInvoices(
       complete: false,
       plannedCount,
       completedCount,
-      requestKey,
+      requestKey: actualRequestKey,
+      attemptStatus: lastAttemptResult?.attemptStatus,
+      canStartAgain: lastAttemptResult?.canStartAgain ?? true,
       message: firstError || "No se generó ninguna factura.",
     };
   }
@@ -1010,7 +763,9 @@ export async function createInvoices(
     complete,
     plannedCount,
     completedCount,
-    requestKey,
+    requestKey: actualRequestKey,
+    attemptStatus: lastAttemptResult?.attemptStatus,
+    canStartAgain: lastAttemptResult?.canStartAgain ?? false,
     message: complete
       ? undefined
       : `Se completaron ${completedCount} de ${plannedCount} facturas. ${firstError ?? "Reintentá la misma operación para continuar."}`,

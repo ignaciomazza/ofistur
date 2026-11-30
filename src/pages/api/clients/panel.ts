@@ -1,24 +1,25 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import prisma, { Prisma } from "@/lib/prisma";
-import { jwtVerify, type JWTPayload } from "jose";
+import { resolveAuth } from "@/lib/auth";
 import { normalizeRole } from "@/utils/permissions";
+import {
+  parseOperationOrigin,
+  type OperationOrigin,
+} from "@/lib/operationOrigin";
+import {
+  groupPassengerReportAmounts,
+  groupPassengerReportDateWhere,
+} from "@/lib/groups/reporting";
+import {
+  GroupFinanceRequestError,
+  isGroupFinanceRequestError,
+} from "@/lib/groups/groupFinanceMutationGuards";
 import {
   endOfDayUtcFromDateKeyInBuenosAires,
   startOfDayUtcFromDateKeyInBuenosAires,
   toDateKeyInBuenosAiresLegacySafe,
   todayDateKeyInBuenosAires,
 } from "@/lib/buenosAiresDate";
-
-type TokenPayload = JWTPayload & {
-  id_user?: number;
-  userId?: number;
-  uid?: number;
-  id_agency?: number;
-  agencyId?: number;
-  aid?: number;
-  role?: string;
-  email?: string;
-};
 
 type DecodedAuth = {
   id_user: number;
@@ -35,9 +36,11 @@ type FieldFilterScope = "base" | "custom";
 type FieldFilter = { scope: FieldFilterScope; key: string; value: string };
 
 type PanelRecentBooking = {
-  id_booking: number;
+  id_booking: number | null;
+  travel_group_id?: number;
+  agency_travel_group_id?: number | null;
   agency_booking_id: number | null;
-  role: "TITULAR" | "ACOMPANANTE";
+  role: "TITULAR" | "ACOMPANANTE" | "PASAJERO";
   details: string | null;
   creation_date: string | null;
   departure_date: string | null;
@@ -119,8 +122,6 @@ type ClientLite = {
   user: { id_user: number; first_name: string; last_name: string } | null;
 };
 
-const JWT_SECRET = process.env.JWT_SECRET;
-if (!JWT_SECRET) throw new Error("JWT_SECRET no configurado");
 const CUSTOM_FIELD_KEY_REGEX = /^[a-z0-9_]{1,40}$/;
 const BASE_FILTER_KEY_SET = new Set([
   "first_name",
@@ -140,22 +141,6 @@ const BASE_FILTER_KEY_SET = new Set([
   "company_name",
   "commercial_address",
 ]);
-
-function getTokenFromRequest(req: NextApiRequest): string | null {
-  if (req.cookies?.token) return req.cookies.token;
-  const auth = req.headers.authorization || "";
-  if (auth.startsWith("Bearer ")) return auth.slice(7);
-  const c = req.cookies || {};
-  for (const k of [
-    "session",
-    "auth_token",
-    "access_token",
-    "next-auth.session-token",
-  ]) {
-    if (c[k]) return c[k]!;
-  }
-  return null;
-}
 
 function safeNumber(v: unknown): number | undefined {
   const n = Number(v);
@@ -186,7 +171,11 @@ function addMoneyMaps(target: MoneyMap, source: MoneyMap): void {
   });
 }
 
-function addScaledMoneyMap(target: MoneyMap, source: MoneyMap, factor: number): void {
+function addScaledMoneyMap(
+  target: MoneyMap,
+  source: MoneyMap,
+  factor: number,
+): void {
   if (!Number.isFinite(factor) || factor <= 0) return;
   Object.entries(source).forEach(([currency, amount]) => {
     addMoney(target, currency, amount * factor);
@@ -203,9 +192,7 @@ function subtractMoneyMaps(a: MoneyMap, b: MoneyMap): MoneyMap {
 }
 
 function normalizeVisibilityMode(value: unknown): VisibilityMode {
-  return value === "team" || value === "own" || value === "all"
-    ? value
-    : "all";
+  return value === "team" || value === "own" || value === "all" ? value : "all";
 }
 
 function normalizeRoleInBooking(value: unknown): RoleInBooking {
@@ -217,7 +204,9 @@ function normalizeRoleInBooking(value: unknown): RoleInBooking {
 }
 
 function normalizeDateMode(value: unknown): DateMode {
-  return String(value || "").trim().toLowerCase() === "creation"
+  return String(value || "")
+    .trim()
+    .toLowerCase() === "creation"
     ? "creation"
     : "travel";
 }
@@ -277,7 +266,11 @@ function readCustomFieldValue(
   customFields: Prisma.JsonValue | null,
   key: string,
 ): string {
-  if (!customFields || typeof customFields !== "object" || Array.isArray(customFields)) {
+  if (
+    !customFields ||
+    typeof customFields !== "object" ||
+    Array.isArray(customFields)
+  ) {
     return "";
   }
   const record = customFields as Record<string, unknown>;
@@ -347,44 +340,12 @@ function matchesFieldFilters(
 async function getUserFromAuth(
   req: NextApiRequest,
 ): Promise<DecodedAuth | null> {
-  try {
-    const token = getTokenFromRequest(req);
-    if (!token) return null;
-
-    const { payload } = await jwtVerify(
-      token,
-      new TextEncoder().encode(JWT_SECRET),
-    );
-    const p = payload as TokenPayload;
-
-    const id_user = Number(p.id_user ?? p.userId ?? p.uid) || undefined;
-    const id_agency = Number(p.id_agency ?? p.agencyId ?? p.aid) || undefined;
-    const role = String(p.role || "").toLowerCase();
-    const email = p.email;
-
-    if (id_user && !id_agency) {
-      const user = await prisma.user.findUnique({
-        where: { id_user },
-        select: { id_agency: true, role: true, email: true },
-      });
-      if (user) {
-        return {
-          id_user,
-          id_agency: user.id_agency,
-          role: role || user.role.toLowerCase(),
-          email: email ?? user.email ?? undefined,
-        };
-      }
-    }
-
-    if (!id_user || !id_agency) return null;
-    return { id_user, id_agency, role, email: email ?? undefined };
-  } catch {
-    return null;
-  }
+  return resolveAuth(req);
 }
 
-async function getVisibilityMode(authAgencyId: number): Promise<VisibilityMode> {
+async function getVisibilityMode(
+  authAgencyId: number,
+): Promise<VisibilityMode> {
   const cfg = await prisma.clientConfig.findFirst({
     where: { id_agency: authAgencyId },
     select: { visibility_mode: true },
@@ -476,19 +437,22 @@ function computeSaleByCurrency(booking: {
   booking.services.forEach((service) => {
     const splitInterest =
       toNum(service.taxableCardInterest) + toNum(service.vatOnCardInterest);
-    const interest = splitInterest > 0 ? splitInterest : toNum(service.card_interest);
+    const interest =
+      splitInterest > 0 ? splitInterest : toNum(service.card_interest);
     addMoney(out, service.currency, toNum(service.sale_price) + interest);
   });
   return out;
 }
 
-function computeReceiptsByCurrency(receipts: Array<{
-  amount: number;
-  amount_currency: string;
-  base_amount: Prisma.Decimal | null;
-  base_currency: string | null;
-  payment_fee_amount: Prisma.Decimal | null;
-}>): MoneyMap {
+function computeReceiptsByCurrency(
+  receipts: Array<{
+    amount: number;
+    amount_currency: string;
+    base_amount: Prisma.Decimal | null;
+    base_currency: string | null;
+    payment_fee_amount: Prisma.Decimal | null;
+  }>,
+): MoneyMap {
   const out: MoneyMap = {};
 
   receipts.forEach((receipt) => {
@@ -589,9 +553,7 @@ function shouldIncludeRole(
   return participantRole === "ACOMPANANTE";
 }
 
-function sortRecentBookings(
-  rows: PanelRecentBooking[],
-): PanelRecentBooking[] {
+function sortRecentBookings(rows: PanelRecentBooking[]): PanelRecentBooking[] {
   return [...rows]
     .sort((a, b) => {
       const aKey = a.creation_date || a.departure_date || "";
@@ -620,6 +582,7 @@ async function buildRowsForClients(
   from: string,
   to: string,
   includeEmpty: boolean,
+  origin: OperationOrigin = "standard",
 ): Promise<PanelRow[]> {
   if (clients.length === 0) return [];
 
@@ -642,45 +605,50 @@ async function buildRowsForClients(
     ];
   }
 
-  const bookings = await prisma.booking.findMany({
-    where: bookingWhere,
-    select: {
-      id_booking: true,
-      agency_booking_id: true,
-      details: true,
-      creation_date: true,
-      departure_date: true,
-      return_date: true,
-      titular_id: true,
-      sale_totals: true,
-      clients: {
-        select: { id_client: true },
-      },
-      services: {
-        select: {
-          sale_price: true,
-          currency: true,
-          card_interest: true,
-          taxableCardInterest: true,
-          vatOnCardInterest: true,
-        },
-      },
-      Receipt: {
-        select: {
-          amount: true,
-          amount_currency: true,
-          base_amount: true,
-          base_currency: true,
-          payment_fee_amount: true,
-          clientIds: true,
-        },
-      },
-    },
-    orderBy: { creation_date: "desc" },
-  });
+  const bookings =
+    origin === "groups"
+      ? []
+      : await prisma.booking.findMany({
+          where: bookingWhere,
+          select: {
+            id_booking: true,
+            agency_booking_id: true,
+            details: true,
+            creation_date: true,
+            departure_date: true,
+            return_date: true,
+            titular_id: true,
+            sale_totals: true,
+            clients: {
+              select: { id_client: true },
+            },
+            services: {
+              select: {
+                sale_price: true,
+                currency: true,
+                card_interest: true,
+                taxableCardInterest: true,
+                vatOnCardInterest: true,
+              },
+            },
+            Receipt: {
+              select: {
+                amount: true,
+                amount_currency: true,
+                base_amount: true,
+                base_currency: true,
+                payment_fee_amount: true,
+                clientIds: true,
+              },
+            },
+          },
+          orderBy: { creation_date: "desc" },
+        });
 
   const summaryByClientId = new Map<number, PanelBookingSummary>();
-  clientIds.forEach((id) => summaryByClientId.set(id, makeEmptyBookingSummary()));
+  clientIds.forEach((id) =>
+    summaryByClientId.set(id, makeEmptyBookingSummary()),
+  );
 
   const todayKey = todayDateKeyInBuenosAires();
 
@@ -688,7 +656,9 @@ async function buildRowsForClients(
     const sale = computeSaleByCurrency(booking);
 
     const creationKey = toDateKeyInBuenosAiresLegacySafe(booking.creation_date);
-    const departureKey = toDateKeyInBuenosAiresLegacySafe(booking.departure_date);
+    const departureKey = toDateKeyInBuenosAiresLegacySafe(
+      booking.departure_date,
+    );
     const returnKey = toDateKeyInBuenosAiresLegacySafe(booking.return_date);
 
     const participants: Array<{
@@ -703,10 +673,15 @@ async function buildRowsForClients(
     booking.clients.forEach((clientRef) => {
       if (!clientIdSet.has(clientRef.id_client)) return;
       if (clientRef.id_client === booking.titular_id) return;
-      participants.push({ id_client: clientRef.id_client, role: "ACOMPANANTE" });
+      participants.push({
+        id_client: clientRef.id_client,
+        role: "ACOMPANANTE",
+      });
     });
 
-    const participantIds = participants.map((participant) => participant.id_client);
+    const participantIds = participants.map(
+      (participant) => participant.id_client,
+    );
     const participantIdSet = new Set(participantIds);
 
     const saleByParticipant = new Map<number, MoneyMap>();
@@ -723,9 +698,9 @@ async function buildRowsForClients(
 
     booking.Receipt.forEach((receipt) => {
       const receiptAmounts = computeReceiptsByCurrency([receipt]);
-      const explicitTargets = normalizeReceiptClientIds(receipt.clientIds).filter(
-        (id) => participantIdSet.has(id),
-      );
+      const explicitTargets = normalizeReceiptClientIds(
+        receipt.clientIds,
+      ).filter((id) => participantIdSet.has(id));
       const targetIds =
         explicitTargets.length > 0
           ? explicitTargets
@@ -795,8 +770,117 @@ async function buildRowsForClients(
     });
   });
 
+  if (origin !== "standard" && roleFilter === "ALL") {
+    const passengers = await prisma.travelGroupPassenger.findMany({
+      where: {
+        id_agency,
+        client_id: { in: clientIds },
+        ...groupPassengerReportDateWhere(dateMode, from, to),
+      },
+      include: {
+        travelGroup: {
+          select: {
+            id_travel_group: true,
+            agency_travel_group_id: true,
+            name: true,
+            created_at: true,
+            start_date: true,
+            end_date: true,
+          },
+        },
+        travelGroupDeparture: {
+          select: { departure_date: true, return_date: true },
+        },
+      },
+    });
+    if (
+      origin === "all" &&
+      passengers.some(
+        (passenger) =>
+          passenger.booking_id != null &&
+          bookings.some(
+            (booking) => booking.id_booking === passenger.booking_id,
+          ),
+      )
+    )
+      throw new GroupFinanceRequestError({
+        status: 409,
+        code: "GROUP_REPORT_LEGACY_BOOKING_REVIEW",
+        message:
+          "Hay pasajeros grupales vinculados a reservas habituales. Revisá esos vínculos antes de combinar sus importes para evitar duplicarlos.",
+      });
+    const ids = passengers.map((p) => p.id_travel_group_passenger);
+    const [assignments, receipts] = await Promise.all([
+      prisma.travelGroupClientPayment.findMany({
+        where: { id_agency, travel_group_passenger_id: { in: ids } },
+        orderBy: { id_travel_group_client_payment: "asc" },
+      }),
+      prisma.travelGroupReceipt.findMany({
+        where: { id_agency, travel_group_passenger_id: { in: ids } },
+      }),
+    ]);
+    for (const passenger of passengers) {
+      const summary = summaryByClientId.get(passenger.client_id!);
+      if (!summary) continue;
+      const amounts = groupPassengerReportAmounts(
+        passenger.metadata,
+        assignments.filter(
+          (row) =>
+            row.travel_group_passenger_id ===
+            passenger.id_travel_group_passenger,
+        ),
+        receipts.filter(
+          (row) =>
+            row.travel_group_passenger_id ===
+            passenger.id_travel_group_passenger,
+        ),
+      );
+      const creationKey = toDateKeyInBuenosAiresLegacySafe(
+        passenger.travelGroup.created_at,
+      );
+      const departureKey = toDateKeyInBuenosAiresLegacySafe(
+        passenger.travelGroupDeparture?.departure_date ??
+          passenger.travelGroup.start_date,
+      );
+      const returnKey = toDateKeyInBuenosAiresLegacySafe(
+        passenger.travelGroupDeparture?.return_date ??
+          passenger.travelGroup.end_date,
+      );
+      summary.bookings_total += 1;
+      addMoneyMaps(summary.sale_amounts, amounts.sale);
+      addMoneyMaps(summary.received_amounts, amounts.paid);
+      addMoneyMaps(summary.debt_amounts, amounts.debt);
+      if (
+        creationKey &&
+        (!summary.last_booking_date || creationKey > summary.last_booking_date)
+      )
+        summary.last_booking_date = creationKey;
+      if (
+        departureKey &&
+        departureKey >= todayKey &&
+        (!summary.next_travel_date || departureKey < summary.next_travel_date)
+      )
+        summary.next_travel_date = departureKey;
+      summary.recent_bookings.push({
+        id_booking: null,
+        agency_booking_id: null,
+        travel_group_id: passenger.travel_group_id,
+        agency_travel_group_id: passenger.travelGroup.agency_travel_group_id,
+        role: "PASAJERO",
+        details: passenger.travelGroup.name,
+        creation_date: creationKey,
+        departure_date: departureKey,
+        return_date: returnKey,
+        sale_amounts: amounts.sale,
+        received_amounts: amounts.paid,
+        debt_amounts: amounts.debt,
+      });
+    }
+  }
+
   const rows = clients.map<PanelRow>((client) => {
-    const summary = summaryByClientId.get(client.id_client) ?? makeEmptyBookingSummary();
+    const summary =
+      summaryByClientId.get(client.id_client) ?? makeEmptyBookingSummary();
     return {
       client: {
         id_client: client.id_client,
@@ -855,6 +939,8 @@ export default async function handler(
   }
 
   try {
+    const origin = parseOperationOrigin(req.query.origin);
+    if (!origin) return res.status(400).json({ error: "Origen inválido" });
     const roleNorm = normalizeRole(auth.role);
     const isLeader = roleNorm === "lider";
     const isSeller = roleNorm === "vendedor";
@@ -866,9 +952,13 @@ export default async function handler(
         : "all";
 
     const ownerId = safeNumber(
-      Array.isArray(req.query.ownerId) ? req.query.ownerId[0] : req.query.ownerId,
+      Array.isArray(req.query.ownerId)
+        ? req.query.ownerId[0]
+        : req.query.ownerId,
     );
-    const q = String(Array.isArray(req.query.q) ? req.query.q[0] : req.query.q || "").trim();
+    const q = String(
+      Array.isArray(req.query.q) ? req.query.q[0] : req.query.q || "",
+    ).trim();
     const profileKey = String(
       Array.isArray(req.query.profile_key)
         ? req.query.profile_key[0]
@@ -887,12 +977,13 @@ export default async function handler(
         : req.query.date_mode,
     );
     const rawFieldFiltersQuery =
-      Array.isArray(req.query.field_filters) && req.query.field_filters.length > 0
+      Array.isArray(req.query.field_filters) &&
+      req.query.field_filters.length > 0
         ? req.query.field_filters[0]
-        : req.query.field_filters ??
+        : (req.query.field_filters ??
           (Array.isArray(req.query.custom_filters)
             ? req.query.custom_filters[0]
-            : req.query.custom_filters);
+            : req.query.custom_filters));
     const customFilters = normalizeFieldFilters(rawFieldFiltersQuery);
 
     const from = String(
@@ -914,8 +1005,7 @@ export default async function handler(
         Array.isArray(req.query.include_empty)
           ? req.query.include_empty[0]
           : req.query.include_empty || "",
-      )
-        .trim() === "1";
+      ).trim() === "1";
 
     const takeParam = safeNumber(
       Array.isArray(req.query.take) ? req.query.take[0] : req.query.take,
@@ -925,7 +1015,10 @@ export default async function handler(
     const cursorParam = safeNumber(
       Array.isArray(req.query.cursor) ? req.query.cursor[0] : req.query.cursor,
     );
-    let cursor = typeof cursorParam === "number" && cursorParam > 0 ? cursorParam : undefined;
+    let cursor =
+      typeof cursorParam === "number" && cursorParam > 0
+        ? cursorParam
+        : undefined;
 
     const where: Prisma.ClientWhereInput = { id_agency: auth.id_agency };
 
@@ -983,7 +1076,9 @@ export default async function handler(
         { phone: { contains: q, mode: "insensitive" } },
         { locality: { contains: q, mode: "insensitive" } },
         ...tokenizedNameClauses,
-        ...(numericQ ? [{ id_client: numericQ }, { agency_client_id: numericQ }] : []),
+        ...(numericQ
+          ? [{ id_client: numericQ }, { agency_client_id: numericQ }]
+          : []),
       ];
     }
 
@@ -1034,9 +1129,13 @@ export default async function handler(
       }
 
       const hasMoreBatch = rawClients.length > batchSize;
-      const batchClients = (hasMoreBatch ? rawClients.slice(0, batchSize) : rawClients) as ClientLite[];
+      const batchClients = (
+        hasMoreBatch ? rawClients.slice(0, batchSize) : rawClients
+      ) as ClientLite[];
       const filteredBatchClients = customFilters.length
-        ? batchClients.filter((client) => matchesFieldFilters(client, customFilters))
+        ? batchClients.filter((client) =>
+            matchesFieldFilters(client, customFilters),
+          )
         : batchClients;
 
       cursor = batchClients[batchClients.length - 1]?.id_client;
@@ -1052,6 +1151,7 @@ export default async function handler(
         from,
         to,
         includeEmpty,
+        origin,
       );
 
       collected.push(...rows);
@@ -1059,9 +1159,10 @@ export default async function handler(
 
     const items = collected.slice(0, take);
     const hasMore = collected.length > take || !exhausted;
-    const nextCursor = hasMore && items.length
-      ? items[items.length - 1]!.client.id_client
-      : null;
+    const nextCursor =
+      hasMore && items.length
+        ? items[items.length - 1]!.client.id_client
+        : null;
 
     return res.status(200).json({
       items,
@@ -1069,6 +1170,8 @@ export default async function handler(
       kpis: buildKpis(items),
     });
   } catch (error) {
+    if (isGroupFinanceRequestError(error))
+      return res.status(error.status).json({ error: error.message });
     console.error("[clients/panel][GET]", error);
     return res
       .status(500)

@@ -1,11 +1,20 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import Spinner from "@/components/Spinner";
 import { toast } from "react-toastify";
 import { useAuth } from "@/context/AuthContext";
 import { authFetch } from "@/utils/authFetch";
 import { toDateKeyInBuenosAiresLegacySafe } from "@/lib/buenosAiresDate";
+import {
+  COMMISSION_BASIS_LABELS,
+  isCommissionBasis,
+  type CommissionBasis,
+} from "@/types/commission";
+import {
+  calculateAgencyShare,
+  selectCommissionBase,
+} from "@/lib/earnings/commissionMath";
 
 type User = {
   id_user: number;
@@ -22,12 +31,25 @@ type RuleSet = {
   owner_user_id: number;
   valid_from: string | null; // ISO
   own_pct: string; // Decimal devuelto por Prisma
+  basis: CommissionBasis;
   shares: { beneficiary_user_id: number; percent: string }[];
 };
+
+const commissionBases: CommissionBasis[] = ["PROFIT", "SALE", "COST"];
+const exampleAmounts = { sale: 1000, cost: 800, margin: 200 };
+const formatExample = (amount: number) =>
+  `$${new Intl.NumberFormat("es-AR").format(amount)}`;
 
 function fmtDateISOtoYMD(iso: string | null): string {
   if (!iso) return "";
   return toDateKeyInBuenosAiresLegacySafe(iso) ?? "";
+}
+
+function getActiveVersion(history: RuleSet[]) {
+  const now = Date.now();
+  return history.find(
+    (version) => !version.valid_from || Date.parse(version.valid_from) <= now,
+  );
 }
 
 function TrashIcon({ className }: { className?: string }) {
@@ -57,6 +79,7 @@ export default function CommissionsConfig() {
   const [selectedOwner, setSelectedOwner] = useState<number>(0);
 
   const [ownPct, setOwnPct] = useState<string>("100");
+  const [basis, setBasis] = useState<CommissionBasis>("PROFIT");
   const [validFrom, setValidFrom] = useState<string>("");
   const [rows, setRows] = useState<ShareRow[]>([]);
   const [saving, setSaving] = useState(false);
@@ -64,6 +87,7 @@ export default function CommissionsConfig() {
 
   const [history, setHistory] = useState<RuleSet[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
+  const activeVersion = getActiveVersion(history);
 
   const owner = useMemo(
     () => users.find((u) => u.id_user === selectedOwner),
@@ -88,11 +112,15 @@ export default function CommissionsConfig() {
   const totalAssigned = ownerPctValue + sumShares;
   const overLimit = totalAssigned > 100.0001;
   const overage = Math.max(0, totalAssigned - 100);
-  const remainder = Math.max(0, 100 - totalAssigned);
   const totalAssignedClamped = Math.min(100, Math.max(0, totalAssigned));
   const hasOwner = selectedOwner > 0;
   const canSave =
-    hasOwner && !overLimit && ownerPctValue >= 0 && ownerPctValid && rowsValid;
+    hasOwner &&
+    !loadingHistory &&
+    !overLimit &&
+    ownerPctValue >= 0 &&
+    ownerPctValid &&
+    rowsValid;
 
   useEffect(() => {
     if (!token) return;
@@ -112,14 +140,30 @@ export default function CommissionsConfig() {
     })();
   }, [token]);
 
+  const populateForm = useCallback((version?: RuleSet, editing = false) => {
+    setOwnPct(version ? String(Number(version.own_pct)) : "100");
+    setBasis(version?.basis ?? "PROFIT");
+    setValidFrom(editing && version ? fmtDateISOtoYMD(version.valid_from) : "");
+    setRows(
+      (version?.shares ?? []).map((share) => ({
+        beneficiary_user_id: share.beneficiary_user_id,
+        percent: String(Number(share.percent)),
+      })),
+    );
+    setEditingRuleId(editing && version ? version.id_rule_set : null);
+  }, []);
+
   useEffect(() => {
+    let cancelled = false;
+    setHistory([]);
+    populateForm();
     if (!token || !selectedOwner) {
-      setHistory([]);
+      setLoadingHistory(false);
       return;
     }
+    setLoadingHistory(true);
     (async () => {
       try {
-        setLoadingHistory(true);
         const r = await authFetch(
           `/api/commissions?userId=${selectedOwner}`,
           { cache: "no-store" },
@@ -127,39 +171,21 @@ export default function CommissionsConfig() {
         );
         if (!r.ok) throw new Error("Error al cargar reglas");
         const list: RuleSet[] = await r.json();
-        setHistory(list);
+        if (!cancelled) {
+          setHistory(list);
+          populateForm(getActiveVersion(list));
+        }
       } catch (e) {
         const err = e as Error;
-        toast.error(err.message || "Error");
+        if (!cancelled) toast.error(err.message || "Error");
       } finally {
-        setLoadingHistory(false);
+        if (!cancelled) setLoadingHistory(false);
       }
     })();
-  }, [token, selectedOwner]);
-
-  function resetFormToEffective() {
-    const effective = history[0];
-    if (effective) {
-      setOwnPct(String(Number(effective.own_pct)));
-      setValidFrom(fmtDateISOtoYMD(effective.valid_from));
-      setRows(
-        effective.shares.map((s) => ({
-          beneficiary_user_id: s.beneficiary_user_id,
-          percent: String(Number(s.percent)),
-        })),
-      );
-    } else {
-      setOwnPct("100");
-      setValidFrom("");
-      setRows([]);
-    }
-    setEditingRuleId(null);
-  }
-
-  useEffect(() => {
-    if (selectedOwner) resetFormToEffective();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedOwner, history.length]);
+    return () => {
+      cancelled = true;
+    };
+  }, [token, selectedOwner, populateForm]);
 
   async function saveRule() {
     if (!selectedOwner) {
@@ -171,7 +197,7 @@ export default function CommissionsConfig() {
       return;
     }
     if (ownerPctValue < 0) {
-      toast.error("El % del duenio no puede ser negativo");
+      toast.error("El porcentaje del vendedor debe ser mayor o igual a cero");
       return;
     }
     if (overLimit) {
@@ -180,10 +206,17 @@ export default function CommissionsConfig() {
     }
     setSaving(true);
     try {
+      const editingVersion = history.find(
+        (version) => version.id_rule_set === editingRuleId,
+      );
+      const changeDate =
+        validFrom &&
+        validFrom !== fmtDateISOtoYMD(editingVersion?.valid_from ?? null);
       const payload = {
         owner_user_id: selectedOwner,
         own_pct: ownerPctValue,
-        valid_from: validFrom || undefined,
+        basis,
+        valid_from: changeDate ? validFrom : undefined,
         shares: rows
           .map((r) => ({
             beneficiary_user_id: r.beneficiary_user_id,
@@ -192,42 +225,35 @@ export default function CommissionsConfig() {
           .filter((r) => r.beneficiary_user_id && r.percent > 0),
       };
 
-      let ok = false;
-      if (editingRuleId) {
-        const r = await authFetch(
-          `/api/commissions/${editingRuleId}`,
-          { method: "PUT", body: JSON.stringify(payload) },
-          token,
-        );
-        ok = r.ok;
-        if (!r.ok) {
-          const er = await r.json().catch(() => ({}));
-          throw new Error(er.error || "No se pudo actualizar");
-        }
-      } else {
-        const r = await authFetch(
-          "/api/commissions",
-          { method: "POST", body: JSON.stringify(payload) },
-          token,
-        );
-        ok = r.ok;
-        if (!r.ok) {
-          const er = await r.json().catch(() => ({}));
-          throw new Error(er.error || "No se pudo guardar");
-        }
+      const response = await authFetch(
+        editingRuleId
+          ? `/api/commissions/${editingRuleId}`
+          : "/api/commissions",
+        {
+          method: editingRuleId ? "PUT" : "POST",
+          body: JSON.stringify(payload),
+        },
+        token,
+      );
+      if (!response.ok) {
+        const error = await response.json().catch(() => ({}));
+        throw new Error(error.error || "No se pudo guardar la versión");
       }
-
-      if (ok) {
-        toast.success(editingRuleId ? "Version actualizada" : "Version creada");
-        const rr = await authFetch(
-          `/api/commissions?userId=${selectedOwner}`,
-          { cache: "no-store" },
-          token,
-        );
-        const list: RuleSet[] = await rr.json();
-        setHistory(list);
-        setEditingRuleId(null);
-      }
+      const saved: RuleSet = await response.json();
+      const updatedHistory = [
+        saved,
+        ...history.filter(
+          (version) => version.id_rule_set !== saved.id_rule_set,
+        ),
+      ];
+      updatedHistory.sort(
+        (a, b) =>
+          (b.valid_from ?? "").localeCompare(a.valid_from ?? "") ||
+          b.id_rule_set - a.id_rule_set,
+      );
+      setHistory(updatedHistory);
+      populateForm(getActiveVersion(updatedHistory));
+      toast.success(editingRuleId ? "Versión actualizada" : "Versión creada");
     } catch (e) {
       const err = e as Error;
       toast.error(err.message || "Error guardando");
@@ -237,20 +263,13 @@ export default function CommissionsConfig() {
   }
 
   function startEditVersion(rs: RuleSet) {
-    setEditingRuleId(rs.id_rule_set);
-    setOwnPct(String(Number(rs.own_pct)));
-    setValidFrom(fmtDateISOtoYMD(rs.valid_from));
-    setRows(
-      rs.shares.map((s) => ({
-        beneficiary_user_id: s.beneficiary_user_id,
-        percent: String(Number(s.percent)),
-      })),
-    );
+    populateForm(rs, true);
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
   async function deleteVersion(ruleId: number) {
-    if (!confirm("Eliminar esta version de la regla?")) return;
+    if (!confirm("¿Eliminar esta versión de la regla?")) return;
+    setSaving(true);
     try {
       const r = await authFetch(
         `/api/commissions/${ruleId}`,
@@ -261,12 +280,17 @@ export default function CommissionsConfig() {
         const er = await r.json().catch(() => ({}));
         throw new Error(er.error || "No se pudo eliminar");
       }
-      toast.success("Version eliminada");
-      setHistory((h) => h.filter((x) => x.id_rule_set !== ruleId));
-      if (editingRuleId === ruleId) resetFormToEffective();
+      toast.success("Versión eliminada");
+      const remaining = history.filter(
+        (version) => version.id_rule_set !== ruleId,
+      );
+      setHistory(remaining);
+      if (editingRuleId === ruleId) populateForm(getActiveVersion(remaining));
     } catch (e) {
       const err = e as Error;
       toast.error(err.message || "Error eliminando");
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -282,27 +306,30 @@ export default function CommissionsConfig() {
     <div className="space-y-6">
       <div className="space-y-2">
         <div className="flex flex-wrap items-center gap-2">
-          <h2 className="text-base font-semibold">Reglas de comision</h2>
+          <h2 className="text-base font-semibold">Reglas de comisión</h2>
           {editingRuleId && (
             <span className="rounded-full border border-amber-200/40 bg-amber-100/20 px-2 py-0.5 text-xs text-amber-900 dark:text-amber-100">
-              Editando version
+              Editando versión
             </span>
           )}
         </div>
         <p className="text-sm opacity-70">
-          Define el reparto por duenio de reserva. El resto queda para la
-          agencia.
+          La fecha de creación de cada reserva determina qué versión se aplica.
         </p>
       </div>
 
       <div className="rounded-3xl border border-white/10 bg-white/10 p-4 backdrop-blur">
-        <div className="grid gap-4 md:grid-cols-3">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <div>
-            <label className="mb-1 block">Usuario (duenio de la reserva)</label>
+            <label htmlFor="commission-owner" className="mb-1 block">
+              Vendedor de la reserva
+            </label>
             <select
+              id="commission-owner"
               value={selectedOwner}
+              disabled={saving}
               onChange={(e) => setSelectedOwner(Number(e.target.value))}
-              className="w-full rounded-2xl bg-white/10 px-4 py-2 dark:text-white"
+              className="w-full min-w-0 rounded-2xl bg-white/10 px-4 py-2 dark:text-white"
             >
               <option value={0}>Seleccionar...</option>
               {users.map((u) => (
@@ -314,22 +341,52 @@ export default function CommissionsConfig() {
           </div>
 
           <div>
-            <label className="mb-1 block">Vigente desde (opcional)</label>
+            <label htmlFor="commission-valid-from" className="mb-1 block">
+              Vigente desde
+            </label>
             <input
+              id="commission-valid-from"
               type="date"
               value={validFrom}
               onChange={(e) => setValidFrom(e.target.value)}
               disabled={!hasOwner}
-              className="w-full rounded-2xl bg-white/10 px-4 py-2 disabled:cursor-not-allowed disabled:opacity-60 dark:text-white"
+              className="w-full min-w-0 rounded-2xl bg-white/10 px-4 py-2 disabled:cursor-not-allowed disabled:opacity-60 dark:text-white"
             />
             <p className="mt-1 text-xs opacity-60">
-              Si queda vacio, aplica inmediatamente.
+              {editingRuleId
+                ? "La edición también afecta a las reservas de esta vigencia."
+                : "Dejá la fecha vacía para que rija desde ahora."}
             </p>
           </div>
 
           <div>
-            <label className="mb-1 block">% del duenio</label>
+            <label htmlFor="commission-basis" className="mb-1 block">
+              Base de comisión
+            </label>
+            <select
+              id="commission-basis"
+              value={basis}
+              onChange={(event) => {
+                const value = event.target.value;
+                if (isCommissionBasis(value)) setBasis(value);
+              }}
+              disabled={!hasOwner || loadingHistory}
+              className="w-full min-w-0 rounded-2xl bg-white/10 px-4 py-2 disabled:cursor-not-allowed disabled:opacity-60 dark:text-white"
+            >
+              {commissionBases.map((option) => (
+                <option key={option} value={option}>
+                  {COMMISSION_BASIS_LABELS[option]}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label htmlFor="commission-seller-pct" className="mb-1 block">
+              % del vendedor
+            </label>
             <input
+              id="commission-seller-pct"
               type="number"
               min={0}
               max={100}
@@ -338,24 +395,64 @@ export default function CommissionsConfig() {
               value={ownPct}
               onChange={(e) => setOwnPct(e.target.value)}
               disabled={!hasOwner}
-              className="w-full rounded-2xl bg-white/10 px-4 py-2 disabled:cursor-not-allowed disabled:opacity-60 dark:text-white"
+              className="w-full min-w-0 rounded-2xl bg-white/10 px-4 py-2 disabled:cursor-not-allowed disabled:opacity-60 dark:text-white"
             />
           </div>
         </div>
 
-        <p className="mt-3 text-xs opacity-70">
-          {hasOwner
-            ? "El historial se actualiza automaticamente al elegir un usuario."
-            : "Selecciona un usuario para comenzar la configuracion."}
-        </p>
+        <section
+          aria-label="Ejemplo de cálculo"
+          className="mt-4 space-y-2 rounded-2xl border border-white/10 bg-white/10 p-3 text-sm"
+        >
+          <p>
+            Si la venta es de $1.000, el costo es de $800 y la ganancia neta es
+            de $200, un vendedor con 10% cobra lo siguiente en cada base, sin
+            comisiones de líderes.
+          </p>
+          <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            {commissionBases.map((option) => {
+              const base = selectCommissionBase(option, exampleAmounts);
+              const sellerCommission = base * 0.1;
+              const agencyShare = calculateAgencyShare({
+                margin: exampleAmounts.margin,
+                sellerCommission,
+              });
+              return (
+                <li
+                  key={option}
+                  className={`border-t border-white/10 p-2 ${option === basis ? "bg-white/10" : ""}`}
+                >
+                  <p className="mb-1 font-medium">
+                    {COMMISSION_BASIS_LABELS[option]}
+                  </p>
+                  <dl className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-2 tabular-nums">
+                    <dt>Importe base</dt>
+                    <dd className="text-right">{formatExample(base)}</dd>
+                    <dt>Vendedor (10%)</dt>
+                    <dd className="text-right">
+                      {formatExample(sellerCommission)}
+                    </dd>
+                    <dt>Agencia</dt>
+                    <dd className="text-right">{formatExample(agencyShare)}</dd>
+                  </dl>
+                </li>
+              );
+            })}
+          </ul>
+          <p className="text-xs opacity-70">
+            La agencia conserva la ganancia neta después de restar las
+            comisiones del vendedor y de los líderes.
+          </p>
+        </section>
       </div>
 
       <div className="rounded-3xl border border-white/10 bg-white/10 p-4 backdrop-blur">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
-            <h3 className="text-base font-semibold">Lideres de equipo</h3>
+            <h3 className="text-base font-semibold">Líderes de equipo</h3>
             <p className="text-xs opacity-70">
-              Usuarios que cobran parte de la comision del duenio seleccionado.
+              Cada líder cobra su porcentaje sobre la misma base que el
+              vendedor.
             </p>
           </div>
           <button
@@ -449,11 +546,11 @@ export default function CommissionsConfig() {
           </table>
         </div>
 
-        <div className="mt-4 grid gap-3 sm:grid-cols-3">
+        <div className="mt-4 grid gap-3 sm:grid-cols-2">
           <div className="rounded-2xl border border-white/10 bg-white/10 p-3">
             <div className="flex items-center gap-2 text-xs opacity-70">
               <span className="inline-flex size-2 rounded-full bg-amber-400" />
-              Duenio
+              Vendedor
             </div>
             <div className="text-lg font-semibold">
               {ownerPctValue.toFixed(2)}%
@@ -462,24 +559,9 @@ export default function CommissionsConfig() {
           <div className="rounded-2xl border border-white/10 bg-white/10 p-3">
             <div className="flex items-center gap-2 text-xs opacity-70">
               <span className="inline-flex size-2 rounded-full bg-sky-400" />
-              Lideres de equipo
+              Líderes de equipo
             </div>
             <div className="text-lg font-semibold">{sumShares.toFixed(2)}%</div>
-          </div>
-          <div
-            className={`rounded-2xl border p-3 ${
-              overLimit
-                ? "border-red-400/40 bg-red-100/20"
-                : "border-white/10 bg-white/10"
-            }`}
-          >
-            <div className="flex items-center gap-2 text-xs opacity-70">
-              <span className="inline-flex size-2 rounded-full bg-emerald-400" />
-              Resto agencia
-            </div>
-            <div className="text-lg font-semibold">
-              {overLimit ? "0.00%" : `${remainder.toFixed(2)}%`}
-            </div>
           </div>
         </div>
 
@@ -500,13 +582,10 @@ export default function CommissionsConfig() {
               style={{ width: `${totalAssignedClamped}%` }}
             />
           </div>
-          {overLimit ? (
+          {overLimit && (
             <p className="text-xs text-red-600">
-              Exceso de {overage.toFixed(2)}%. Ajusta para poder guardar.
-            </p>
-          ) : (
-            <p className="text-xs opacity-70">
-              Resto para agencia: {remainder.toFixed(2)}%.
+              Exceso de {overage.toFixed(2)}%. Ajustá los porcentajes para poder
+              guardar.
             </p>
           )}
         </div>
@@ -514,10 +593,11 @@ export default function CommissionsConfig() {
         <div className="mt-4 flex flex-wrap items-center gap-2">
           {editingRuleId && (
             <button
-              onClick={resetFormToEffective}
+              onClick={() => populateForm(activeVersion)}
+              disabled={saving}
               className="rounded-full bg-white/10 px-6 py-2 dark:text-white"
             >
-              Cancelar edicion
+              Cancelar edición
             </button>
           )}
           <div className="ml-auto" />
@@ -529,9 +609,9 @@ export default function CommissionsConfig() {
             {saving ? (
               <Spinner />
             ) : editingRuleId ? (
-              "Actualizar version"
+              "Actualizar versión"
             ) : (
-              "Guardar version"
+              "Guardar nueva versión"
             )}
           </button>
         </div>
@@ -564,14 +644,15 @@ export default function CommissionsConfig() {
               <thead>
                 <tr>
                   <th className="p-2 text-left">Vigente desde</th>
-                  <th className="p-2 text-left">% del duenio</th>
-                  <th className="p-2 text-left">Lideres de equipo</th>
+                  <th className="p-2 text-left">Base de comisión</th>
+                  <th className="p-2 text-left">% del vendedor</th>
+                  <th className="p-2 text-left">Líderes de equipo</th>
                   <th className="p-2"></th>
                 </tr>
               </thead>
               <tbody>
-                {history.map((rs, idx) => {
-                  const isActive = idx === 0;
+                {history.map((rs) => {
+                  const isActive = rs === activeVersion;
                   const validLabel =
                     fmtDateISOtoYMD(rs.valid_from) || "Inmediato";
                   return (
@@ -590,6 +671,9 @@ export default function CommissionsConfig() {
                             </span>
                           )}
                         </div>
+                      </td>
+                      <td className="p-2">
+                        {COMMISSION_BASIS_LABELS[rs.basis ?? "PROFIT"]}
                       </td>
                       <td className="p-2">{Number(rs.own_pct).toFixed(2)}%</td>
                       <td className="p-2">
@@ -616,12 +700,14 @@ export default function CommissionsConfig() {
                         <div className="flex items-center justify-end gap-2">
                           <button
                             onClick={() => startEditVersion(rs)}
+                            disabled={saving}
                             className="rounded-full bg-sky-100 px-3 py-2 text-sky-950 dark:bg-white/10 dark:text-white"
                           >
                             Editar
                           </button>
                           <button
                             onClick={() => deleteVersion(rs.id_rule_set)}
+                            disabled={saving}
                             className="rounded-full bg-red-600 p-2 text-red-100"
                             aria-label="Eliminar version"
                             title="Eliminar version"

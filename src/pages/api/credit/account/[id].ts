@@ -148,6 +148,13 @@ export default async function handler(
           doc_type: true,
           booking_id: true,
           receipt_id: true,
+          travel_group_receipt_id: true,
+          travelGroupReceipt: { select: { travel_group_id: true, travel_group_passenger_id: true, agency_travel_group_receipt_id: true } },
+          travel_group_operator_payment_id: true,
+          travelGroupOperatorPayment: {
+            select: { travel_group_id: true, agency_travel_group_operator_payment_id: true },
+          },
+          reference: true,
           investment_id: true,
           operator_due_id: true,
 
@@ -190,17 +197,17 @@ export default async function handler(
 
   if (req.method === "DELETE") {
     try {
-      const count = await prisma.creditEntry.count({
-        where: { account_id: accountId },
+      const deleted = await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT 1 FROM "CreditAccount" WHERE "id_credit_account" = ${accountId} FOR UPDATE`;
+        if (await tx.creditEntry.count({ where: { account_id: accountId } })) return false;
+        await tx.creditAccount.delete({ where: { id_credit_account: accountId } });
+        return true;
       });
-      if (count > 0) {
+      if (!deleted) {
         return res.status(409).json({
           error: "No se puede eliminar: la cuenta tiene movimientos.",
         });
       }
-      await prisma.creditAccount.delete({
-        where: { id_credit_account: accountId },
-      });
       return res.status(200).json({ message: "Cuenta eliminada con éxito." });
     } catch (e) {
       console.error("[credit/account/:id][DELETE]", e);

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  canAccessFeatureByPlan,
   canAccessRouteByPlan,
   resolvePlanFeatureFromRoute,
 } from "@/lib/planAccess";
@@ -12,10 +13,20 @@ describe("planAccess groups feature", () => {
     expect(resolvePlanFeatureFromRoute("/groups/abc123")).toBe("groups");
   });
 
-  it("requires pro plan for groups when agency has active plan", () => {
-    expect(canAccessRouteByPlan("basico", true, "/groups")).toBe(false);
-    expect(canAccessRouteByPlan("medio", true, "/groups")).toBe(false);
-    expect(canAccessRouteByPlan("pro", true, "/groups")).toBe(true);
+  it.each(["basico", "medio", "pro"] as const)(
+    "allows grouped routes with the %s plan",
+    (plan) => {
+      expect(canAccessFeatureByPlan(plan, true, "groups")).toBe(true);
+      for (const route of ["/groups", "/groups/config", "/groups/abc123"]) {
+        expect(canAccessRouteByPlan(plan, true, route)).toBe(true);
+      }
+    },
+  );
+
+  it("keeps other modules restricted by plan", () => {
+    expect(canAccessRouteByPlan("basico", true, "/calendar")).toBe(false);
+    expect(canAccessRouteByPlan("basico", true, "/finance/payment-plans")).toBe(false);
+    expect(canAccessRouteByPlan("medio", true, "/calendar")).toBe(true);
   });
 
   it("normalizes plan keys before checking gated routes", () => {

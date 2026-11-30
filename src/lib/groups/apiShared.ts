@@ -97,7 +97,7 @@ export async function requireAuth(
       "Plan insuficiente para usar grupales.",
       {
         code: "GROUP_PLAN_FORBIDDEN",
-        solution: "Actualizá la suscripción de la agencia al plan Pro para habilitar Grupales.",
+        solution: "Contactá a soporte para revisar el acceso de la agencia a Grupales.",
       },
     );
     return null;

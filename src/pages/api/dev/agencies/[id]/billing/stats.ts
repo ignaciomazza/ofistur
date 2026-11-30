@@ -3,7 +3,7 @@ import type { NextApiRequest, NextApiResponse } from "next";
 import prisma from "@/lib/prisma";
 import { jwtVerify, type JWTPayload } from "jose";
 import {
-  calcMonthlyBaseWithVat,
+  calcMonthlyTotal,
   isPlanKey,
   type PlanKey,
 } from "@/lib/billing/pricing";
@@ -136,7 +136,7 @@ function estimateForMonths(
   adjustments: Adjustment[],
   months: number,
 ) {
-  const base = calcMonthlyBaseWithVat(planKey, billingUsers, { storageEnabled });
+  const base = calcMonthlyTotal(planKey, billingUsers, { storageEnabled });
   let total = 0;
   const start = new Date();
   for (let i = 0; i < months; i += 1) {
@@ -210,7 +210,7 @@ export default async function handler(
     const billingUsers = config?.billing_users ?? 3;
     const storageEnabled = Boolean(storageConfig?.enabled);
 
-    const monthlyBase = calcMonthlyBaseWithVat(planKey, billingUsers, {
+    const monthlyBase = calcMonthlyTotal(planKey, billingUsers, {
       storageEnabled,
     });
     const monthlyTotals = calcTotals(monthlyBase, adjustments, new Date());

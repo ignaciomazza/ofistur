@@ -1,6 +1,8 @@
 // src/pages/api/invoices/[id]/pdf.ts
 import type { NextApiRequest, NextApiResponse } from "next";
-import { PrismaClient, Prisma } from "@prisma/client";
+import React from "react";
+import { Prisma } from "@prisma/client";
+import prisma from "@/lib/prisma";
 import fs from "fs";
 import path from "path";
 import { renderToStream } from "@react-pdf/renderer";
@@ -9,7 +11,8 @@ import InvoiceDocument, {
 } from "@/services/invoices/InvoiceDocument";
 import { decodePublicId } from "@/lib/publicIds";
 import { isDateKey } from "@/lib/buenosAiresDate";
-import { jwtVerify, type JWTPayload } from "jose";
+import { getInvoiceCae } from "@/utils/invoiceFiscalAuthorization";
+import { resolveAuth } from "@/lib/auth";
 import {
   canAccessBookingByRole,
   getBookingComponentGrants,
@@ -19,6 +22,7 @@ import { canAccessBookingComponent } from "@/utils/permissions";
 /** ===== Tipos del payload guardado en la factura ===== */
 interface PayloadAfip {
   voucherData: VoucherData;
+  issuer?: { cuit: string; environment: string };
   afipResponse?: {
     CAE: string;
     CAEFchVto: string;
@@ -38,6 +42,8 @@ interface PayloadAfip {
 /** ====== Tipo fuerte con relaciones incluidas ====== */
 type InvoiceWithRelations = Prisma.InvoiceGetPayload<{
   include: {
+    agency: true;
+    client: true;
     booking: {
       include: {
         titular: true;
@@ -47,17 +53,6 @@ type InvoiceWithRelations = Prisma.InvoiceGetPayload<{
   };
 }>;
 
-type TokenPayload = JWTPayload & {
-  id_user?: number;
-  userId?: number;
-  uid?: number;
-  role?: string;
-  id_agency?: number;
-  agencyId?: number;
-  aid?: number;
-  email?: string;
-};
-
 type DecodedUser = {
   id_user?: number;
   id_agency?: number;
@@ -65,75 +60,10 @@ type DecodedUser = {
   email?: string;
 };
 
-const JWT_SECRET = process.env.JWT_SECRET;
-if (!JWT_SECRET) throw new Error("JWT_SECRET no configurado");
-
-function getTokenFromRequest(req: NextApiRequest): string | null {
-  if (req.cookies?.token) return req.cookies.token;
-  const auth = req.headers.authorization || "";
-  if (auth.startsWith("Bearer ")) return auth.slice(7);
-  const c = req.cookies || {};
-  for (const k of [
-    "session",
-    "auth_token",
-    "access_token",
-    "next-auth.session-token",
-  ]) {
-    if (c[k]) return c[k]!;
-  }
-  return null;
-}
-
 async function getUserFromAuth(
   req: NextApiRequest,
 ): Promise<DecodedUser | null> {
-  try {
-    const token = getTokenFromRequest(req);
-    if (!token) return null;
-
-    const { payload } = await jwtVerify(
-      token,
-      new TextEncoder().encode(JWT_SECRET),
-    );
-    const p = payload as TokenPayload;
-
-    const id_user = Number(p.id_user ?? p.userId ?? p.uid) || undefined;
-    const id_agency = Number(p.id_agency ?? p.agencyId ?? p.aid) || undefined;
-    const role = p.role;
-    const email = p.email;
-
-    if (!id_user && email) {
-      const u = await prisma.user.findUnique({
-        where: { email },
-        select: { id_user: true, id_agency: true, role: true, email: true },
-      });
-      if (u)
-        return {
-          id_user: u.id_user,
-          id_agency: u.id_agency,
-          role: u.role,
-          email: u.email,
-        };
-    }
-
-    if (id_user && !id_agency) {
-      const u = await prisma.user.findUnique({
-        where: { id_user },
-        select: { id_agency: true, role: true, email: true },
-      });
-      if (u)
-        return {
-          id_user,
-          id_agency: u.id_agency,
-          role: role ?? u.role,
-          email: email ?? u.email ?? undefined,
-        };
-    }
-
-    return { id_user, id_agency, role, email };
-  } catch {
-    return null;
-  }
+  return resolveAuth(req);
 }
 
 /** ===== Helper: traer logo por URL pública (Spaces/S3) a base64 ===== */
@@ -161,8 +91,6 @@ async function fetchLogoFromUrl(
     return null;
   }
 }
-
-const prisma = new PrismaClient();
 
 export default async function handler(
   req: NextApiRequest,
@@ -194,9 +122,7 @@ export default async function handler(
   const rawIdStr = String(rawId);
   const parsedId = Number(rawIdStr);
   const decoded =
-    Number.isFinite(parsedId) && parsedId > 0
-      ? null
-      : decodePublicId(rawIdStr);
+    Number.isFinite(parsedId) && parsedId > 0 ? null : decodePublicId(rawIdStr);
   if (decoded && decoded.t !== "invoice") {
     return res.status(400).end("ID inválido");
   }
@@ -217,6 +143,8 @@ export default async function handler(
         ? { id_agency: decoded.a, agency_invoice_id: decoded.i }
         : { id_invoice: parsedId, id_agency: auth.id_agency },
       include: {
+        agency: true,
+        client: true,
         booking: {
           include: {
             titular: true,
@@ -231,6 +159,9 @@ export default async function handler(
   }
 
   if (!invoice) return res.status(404).end("Factura no encontrada");
+  if (invoice.booking && invoice.booking.id_agency !== invoice.id_agency) {
+    return res.status(403).end("Sin permisos");
+  }
 
   const canReadByRole = await canAccessBookingByRole(auth, {
     id_user: invoice.booking?.id_user ?? 0,
@@ -239,10 +170,17 @@ export default async function handler(
   if (!canBilling && !canReadByRole) {
     return res.status(403).end("Sin permisos");
   }
-  if (!invoice.payloadAfip)
-    return res.status(500).end("No hay datos para generar la factura");
+  if (!getInvoiceCae(invoice.payloadAfip)) {
+    return res.status(409).end("El registro carece de una autorización fiscal válida.");
+  }
+  const payload = invoice.payloadAfip as unknown as PayloadAfip;
+  if (payload.issuer?.environment === "testing" &&
+      (process.env.VERCEL_ENV === "production" || process.env.AFIP_ENV === "production")) {
+    return res.status(409).end("El comprobante pertenece al ambiente de homologación.");
+  }
 
-  if (!invoice.booking || !invoice.booking.agency) {
+  const invoiceAgency = invoice.booking?.agency ?? invoice.agency;
+  if (!invoiceAgency) {
     return res
       .status(400)
       .end("Faltan datos de booking/agencia para generar el PDF");
@@ -253,7 +191,7 @@ export default async function handler(
   let logoMime: string | undefined;
 
   try {
-    const agency = invoice.booking.agency;
+    const agency = invoiceAgency;
 
     // a) intentar descargar del URL público guardado en DB
     const fetched = await fetchLogoFromUrl(
@@ -302,7 +240,6 @@ export default async function handler(
   }
 
   // 3) Parsear payload
-  const payload = invoice.payloadAfip as unknown as PayloadAfip;
   const {
     voucherData,
     qrBase64,
@@ -348,7 +285,7 @@ export default async function handler(
   }
 
   // 5) Enriquecer voucher con datos de agencia (multi-agencia)
-  const ag = invoice.booking.agency;
+  const ag = invoiceAgency;
 
   const enrichedVoucher: VoucherData & {
     emitterName: string;
@@ -370,7 +307,7 @@ export default async function handler(
     ...voucherData,
     emitterName: ag.name ?? "Agencia",
     emitterLegalName: ag.legal_name ?? ag.name ?? "Razón social",
-    emitterTaxId: ag.tax_id ?? undefined,
+    emitterTaxId: payload.issuer?.cuit ?? ag.tax_id ?? undefined,
     emitterAddress: ag.address ?? undefined,
     recipient: invoice.recipient,
     departureDate: depDate,

@@ -273,7 +273,7 @@ export default async function handler(
 
       // Setear saldo a target (no sumar/restar a ciegas)
       const updatedAccount = await tx.creditAccount.update({
-        where: { id_credit_account: accountId },
+        where: { id_credit_account: accountId, balance: current },
         data: { balance: target },
         select: {
           id_credit_account: true,
@@ -295,6 +295,9 @@ export default async function handler(
 
     return res.status(200).json(result);
   } catch (e) {
+    if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2025") {
+      return res.status(409).json({ error: "El saldo cambió. Actualizá la cuenta antes de ajustar." });
+    }
     console.error("[credit/account/:id/adjust][POST]", e);
     return res.status(500).json({ error: "Error al ajustar el saldo." });
   }

@@ -18,7 +18,8 @@ export interface EnsureInvoiceAttemptInput {
   itemKey: string;
   requestHash: string;
   activeKey: string;
-  bookingId: number;
+  bookingId: number | null;
+  groupPassengerId?: number;
   clientId: number;
   currency: string;
   voucherType: number;
@@ -56,9 +57,8 @@ export function isInvoiceAttemptFresh(
 export async function ensureInvoiceAttempt(
   input: EnsureInvoiceAttemptInput,
 ): Promise<{ attempt: InvoiceIssuanceAttempt; hashMatches: boolean }> {
-  let attempt = await prisma.invoiceIssuanceAttempt.findUnique({
-    where: uniqueWhere(input),
-  });
+  const findRequest = () => prisma.invoiceIssuanceAttempt.findUnique({ where: uniqueWhere(input) });
+  let attempt = await findRequest();
   if (!attempt) {
     attempt = await prisma.invoiceIssuanceAttempt.findUnique({
       where: {
@@ -79,6 +79,7 @@ export async function ensureInvoiceAttempt(
           request_hash: input.requestHash,
           active_key: input.activeKey,
           booking_id: input.bookingId,
+          ...(input.groupPassengerId ? {travel_group_passenger_id:input.groupPassengerId} : {}),
           client_id: input.clientId,
           currency: input.currency,
           cbte_tipo: input.voucherType,
@@ -93,7 +94,7 @@ export async function ensureInvoiceAttempt(
       ) {
         throw error;
       }
-      attempt = await prisma.invoiceIssuanceAttempt.findUnique({
+      attempt = await findRequest() ?? await prisma.invoiceIssuanceAttempt.findUnique({
         where: {
           agency_invoice_issuance_active_unique: {
             id_agency: input.agencyId,
@@ -103,6 +104,21 @@ export async function ensureInvoiceAttempt(
       });
       if (!attempt) throw error;
     }
+  }
+
+  if (
+    input.groupPassengerId &&
+    attempt.travel_group_passenger_id === input.groupPassengerId &&
+    attempt.request_hash === input.requestHash &&
+    attempt.request_key !== input.requestKey &&
+    !attempt.alternate_request_keys.includes(input.requestKey)
+  ) {
+    await prisma.$executeRaw`
+      UPDATE "InvoiceIssuanceAttempt"
+      SET "alternate_request_keys" = array_append("alternate_request_keys", ${input.requestKey})
+      WHERE "id_invoice_issuance_attempt" = ${attempt.id_invoice_issuance_attempt}
+        AND NOT (${input.requestKey} = ANY("alternate_request_keys"))
+    `;
   }
 
   if (
@@ -135,10 +151,11 @@ export async function reloadInvoiceAttempt(
   });
 }
 
-export async function claimInvoiceAttempt(id: number): Promise<boolean> {
+export async function claimInvoiceAttempt(id: number, expectedAt?: Date): Promise<boolean> {
   const result = await prisma.invoiceIssuanceAttempt.updateMany({
     where: {
       id_invoice_issuance_attempt: id,
+      ...(expectedAt ? { updated_at: expectedAt } : {}),
       status: {
         in: [INVOICE_ATTEMPT_STATUS.PENDING, INVOICE_ATTEMPT_STATUS.FAILED],
       },
@@ -149,73 +166,4 @@ export async function claimInvoiceAttempt(id: number): Promise<boolean> {
     },
   });
   return result.count === 1;
-}
-
-export async function resetInvoiceAttempt(id: number): Promise<void> {
-  await prisma.invoiceIssuanceAttempt.update({
-    where: { id_invoice_issuance_attempt: id },
-    data: {
-      status: INVOICE_ATTEMPT_STATUS.PENDING,
-      prepared_payload: Prisma.DbNull,
-      authorized_payload: Prisma.DbNull,
-      qr_base64: null,
-      error_message: null,
-    },
-  });
-}
-
-export async function markInvoiceAttemptPrepared(
-  id: number,
-  payload: Prisma.JsonObject,
-): Promise<void> {
-  await prisma.invoiceIssuanceAttempt.update({
-    where: { id_invoice_issuance_attempt: id },
-    data: {
-      status: INVOICE_ATTEMPT_STATUS.PROCESSING,
-      prepared_payload: payload,
-      error_message: null,
-    },
-  });
-}
-
-export async function markInvoiceAttemptAuthorized(
-  id: number,
-  payload: Prisma.JsonObject,
-  qrBase64?: string,
-): Promise<void> {
-  await prisma.invoiceIssuanceAttempt.update({
-    where: { id_invoice_issuance_attempt: id },
-    data: {
-      status: INVOICE_ATTEMPT_STATUS.AUTHORIZED,
-      authorized_payload: payload,
-      ...(qrBase64 !== undefined ? { qr_base64: qrBase64 } : {}),
-      error_message: null,
-    },
-  });
-}
-
-export async function markInvoiceAttemptFailed(
-  id: number,
-  message: string,
-): Promise<void> {
-  await prisma.invoiceIssuanceAttempt.update({
-    where: { id_invoice_issuance_attempt: id },
-    data: {
-      status: INVOICE_ATTEMPT_STATUS.FAILED,
-      error_message: message,
-    },
-  });
-}
-
-export async function markInvoiceAttemptForReview(
-  id: number,
-  message: string,
-): Promise<void> {
-  await prisma.invoiceIssuanceAttempt.update({
-    where: { id_invoice_issuance_attempt: id },
-    data: {
-      status: INVOICE_ATTEMPT_STATUS.REVIEW_REQUIRED,
-      error_message: message,
-    },
-  });
 }

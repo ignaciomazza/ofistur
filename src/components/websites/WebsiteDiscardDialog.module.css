@@ -1,0 +1,59 @@
+.dialog {
+  --dialog-surface: var(--pkg-surface, #fff);
+  --dialog-text: var(--pkg-text, #28475e);
+  --dialog-border: var(--pkg-border, #e0e8f0);
+  --dialog-muted: var(--pkg-muted, #607b8f);
+  position: fixed;
+  inset: 0;
+  width: min(420px, calc(100vw - 32px));
+  max-width: none;
+  margin: auto;
+  padding: 25px;
+  border: 1px solid var(--dialog-border);
+  border-radius: 14px;
+  background: var(--dialog-surface);
+  color: var(--dialog-text);
+  box-shadow: 0 18px 70px #102e4930;
+  font:
+    13px/1.6 var(--font-poppins),
+    sans-serif;
+}
+.dialog::backdrop {
+  background: #102b4540;
+  backdrop-filter: blur(3px);
+}
+.dialog h2 {
+  font-size: 18px;
+  font-weight: 500;
+  margin: 0 0 9px;
+}
+.dialog p {
+  font-size: 12px;
+  color: var(--dialog-muted);
+  margin: 0 0 24px;
+}
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: end;
+  gap: 9px;
+}
+.button,
+.primary {
+  padding: 9px 13px;
+  border: 1px solid var(--dialog-border);
+  border-radius: 8px;
+  background: var(--dialog-surface);
+  color: var(--dialog-text);
+  font: inherit;
+  cursor: pointer;
+}
+.primary {
+  border-color: var(--pkg-accent, #1c709c);
+  background: var(--pkg-accent, #1c709c);
+  color: var(--dialog-surface);
+}
+.dialog button:focus-visible {
+  outline: 2px solid #72a7ce;
+  outline-offset: 3px;
+}

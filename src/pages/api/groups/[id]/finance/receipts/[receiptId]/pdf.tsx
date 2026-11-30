@@ -108,7 +108,7 @@ export default async function handler(
     return res.status(405).end();
   }
 
-  const ctx = await requireGroupFinanceContext(req, res);
+  const ctx = await requireGroupFinanceContext(req, res, { operation: "receipts" });
   if (!ctx) return;
 
   const receiptId = parseOptionalPositiveInt(

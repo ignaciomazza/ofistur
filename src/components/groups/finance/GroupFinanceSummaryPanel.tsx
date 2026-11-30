@@ -234,7 +234,7 @@ export default function GroupFinanceSummaryPanel({
                         value={formatMoney(row.taxesAndFees, row.currency)}
                       />
                       <MetricRow
-                        label="Comisión neta est."
+                        label="Margen neto est."
                         value={formatMoney(
                           row.estimatedNetCommission,
                           row.currency,

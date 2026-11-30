@@ -77,6 +77,7 @@ type Props = {
   excessAction: ExcessAction;
   onExcessActionChange: (next: ExcessAction) => void;
   excessMissingAccountAction: ExcessMissingAccountAction;
+  groupExcess?: boolean;
   onExcessMissingAccountActionChange: (
     next: ExcessMissingAccountAction,
   ) => void;
@@ -92,6 +93,7 @@ export default function ServiceAllocationsEditor({
   excessAction,
   onExcessActionChange,
   excessMissingAccountAction,
+  groupExcess = false,
   onExcessMissingAccountActionChange,
   onSummaryChange,
 }: Props) {
@@ -758,7 +760,9 @@ export default function ServiceAllocationsEditor({
               <div>
                 <div>Dejar como saldo a favor (anticipo) (Recomendado)</div>
                 <div className="text-xs text-sky-950/60 dark:text-white/60">
-                  Queda registrado para futuros pagos al operador.
+                  {groupExcess
+                    ? "Acredita el anticipo en Cuentas Corrientes cuando hay una cuenta habilitada."
+                    : "Queda registrado para futuros pagos al operador."}
                 </div>
               </div>
             </label>
@@ -779,10 +783,12 @@ export default function ServiceAllocationsEditor({
             </label>
           </div>
 
-          {excessAction === "credit_entry" && (
+          {(groupExcess || excessAction === "credit_entry") && (
             <div className="mt-3">
               <div className="text-xs text-sky-950/70 dark:text-white/70">
-                Si no existe cuenta corriente en la moneda del pago:
+                {groupExcess
+                  ? "Si falta una cuenta corriente habilitada en la moneda del pago"
+                  : "Si no existe cuenta corriente en la moneda del pago:"}
               </div>
               <div className="mt-2 grid grid-cols-1 gap-2 md:grid-cols-3">
                 <label className="flex items-start gap-2 text-sm">
@@ -794,9 +800,11 @@ export default function ServiceAllocationsEditor({
                     className="mt-1"
                   />
                   <div>
-                    <div>Pasar a saldo a favor y avisar (Recomendado)</div>
+                    <div>{groupExcess ? "Guardar el excedente pendiente" : "Pasar a saldo a favor y avisar (Recomendado)"}</div>
                     <div className="text-xs text-sky-950/60 dark:text-white/60">
-                      No se crea el movimiento, se guarda como saldo a favor.
+                      {groupExcess
+                        ? "El excedente queda en el pago hasta que lo acredites."
+                        : "No se crea el movimiento, se guarda como saldo a favor."}
                     </div>
                   </div>
                 </label>

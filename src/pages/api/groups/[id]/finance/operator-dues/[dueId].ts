@@ -14,13 +14,11 @@ function normalizeStatus(raw: unknown): string | null {
     .replace(/\p{Diacritic}/gu, "")
     .trim()
     .toUpperCase();
-  if (!normalized) return null;
-  if (["PENDIENTE", "PAGADA", "PAGO", "CANCELADA", "CANCELADO"].includes(normalized)) {
-    if (normalized === "PAGO") return "PAGADA";
-    if (normalized === "CANCELADO") return "CANCELADA";
-    return normalized;
-  }
-  return null;
+  if (normalized === "PAGO" || normalized === "PAGADO") return "PAGADA";
+  if (normalized === "CANCELADO") return "CANCELADA";
+  return ["PENDIENTE", "PAGADA", "CANCELADA"].includes(normalized)
+    ? normalized
+    : null;
 }
 
 async function getTargetDue(
@@ -42,7 +40,7 @@ async function getTargetDue(
 }
 
 async function handlePut(req: NextApiRequest, res: NextApiResponse) {
-  const ctx = await requireGroupFinanceContext(req, res, { write: true });
+  const ctx = await requireGroupFinanceContext(req, res, { write: true, operation: "operator_payments" });
   if (!ctx) return;
 
   const dueId = parseOptionalPositiveInt(
@@ -82,7 +80,7 @@ async function handlePut(req: NextApiRequest, res: NextApiResponse) {
 }
 
 async function handleDelete(req: NextApiRequest, res: NextApiResponse) {
-  const ctx = await requireGroupFinanceContext(req, res, { write: true });
+  const ctx = await requireGroupFinanceContext(req, res, { write: true, operation: "operator_payments" });
   if (!ctx) return;
 
   const dueId = parseOptionalPositiveInt(

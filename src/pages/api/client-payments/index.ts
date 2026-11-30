@@ -1,7 +1,9 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import prisma, { Prisma } from "@/lib/prisma";
 import { getNextAgencyCounter } from "@/lib/agencyCounters";
-import { jwtVerify, type JWTPayload } from "jose";
+import { resolveAuth } from "@/lib/auth";
+import { parseOperationOrigin } from "@/lib/operationOrigin";
+import { listGroupPaymentPlans } from "@/services/groups/paymentPlanReport";
 import {
   canAccessBookingByRole,
   getFinanceSectionGrants,
@@ -15,17 +17,6 @@ import {
   toDateKeyInBuenosAiresLegacySafe,
   todayDateKeyInBuenosAires,
 } from "@/lib/buenosAiresDate";
-
-type TokenPayload = JWTPayload & {
-  id_user?: number;
-  userId?: number;
-  uid?: number;
-  role?: string;
-  id_agency?: number;
-  agencyId?: number;
-  aid?: number;
-  email?: string;
-};
 
 type DecodedUser = {
   id_user?: number;
@@ -56,87 +47,25 @@ const RO_CREATE = new Set([
   "lider",
 ]);
 
-const JWT_SECRET = process.env.JWT_SECRET;
-if (!JWT_SECRET) throw new Error("JWT_SECRET no configurado");
-
-function getTokenFromRequest(req: NextApiRequest): string | null {
-  if (req.cookies?.token) return req.cookies.token;
-  const auth = req.headers.authorization || "";
-  if (auth.startsWith("Bearer ")) return auth.slice(7);
-  const c = req.cookies || {};
-  for (const k of [
-    "session",
-    "auth_token",
-    "access_token",
-    "next-auth.session-token",
-  ]) {
-    if (c[k]) return c[k]!;
-  }
-  return null;
-}
-
 async function getUserFromAuth(
   req: NextApiRequest,
 ): Promise<DecodedUser | null> {
-  try {
-    const token = getTokenFromRequest(req);
-    if (!token) return null;
-
-    const { payload } = await jwtVerify(
-      token,
-      new TextEncoder().encode(JWT_SECRET),
-    );
-    const p = payload as TokenPayload;
-
-    const id_user = Number(p.id_user ?? p.userId ?? p.uid) || undefined;
-    const id_agency = Number(p.id_agency ?? p.agencyId ?? p.aid) || undefined;
-    const role = (p.role || "") as string | undefined;
-    const email = p.email;
-
-    if (!id_user && email) {
-      const u = await prisma.user.findUnique({
-        where: { email },
-        select: { id_user: true, id_agency: true, role: true, email: true },
-      });
-      if (u) {
-        return {
-          id_user: u.id_user,
-          id_agency: u.id_agency,
-          role: u.role,
-          email: u.email,
-        };
-      }
-    }
-
-    if (id_user && !id_agency) {
-      const u = await prisma.user.findUnique({
-        where: { id_user },
-        select: { id_agency: true, role: true, email: true },
-      });
-      if (u) {
-        return {
-          id_user,
-          id_agency: u.id_agency,
-          role: role ?? u.role,
-          email: email ?? u.email ?? undefined,
-        };
-      }
-    }
-
-    return { id_user, id_agency, role, email };
-  } catch {
-    return null;
-  }
+  return resolveAuth(req);
 }
 
 function normalizePersistedStatus(v: unknown): PersistedStatus {
-  const s = String(v || "").trim().toUpperCase();
+  const s = String(v || "")
+    .trim()
+    .toUpperCase();
   if (s === "PAGADA") return "PAGADA";
   if (s === "CANCELADA") return "CANCELADA";
   return "PENDIENTE";
 }
 
-function deriveStatus(status: PersistedStatus, dueDate: Date): {
+function deriveStatus(
+  status: PersistedStatus,
+  dueDate: Date,
+): {
   derivedStatus: DerivedStatus;
   isOverdue: boolean;
 } {
@@ -232,7 +161,9 @@ async function ensureServiceInBooking(
   }
 }
 
-async function ensureCanUseModule(authUser: Required<DecodedUser>): Promise<void> {
+async function ensureCanUseModule(
+  authUser: Required<DecodedUser>,
+): Promise<void> {
   const planAccess = await ensurePlanFeatureAccess(
     authUser.id_agency,
     "payment_plans",
@@ -288,6 +219,8 @@ function mapPaymentWithDerived<T extends { status: string; due_date: Date }>(
 
 async function handleGet(req: NextApiRequest, res: NextApiResponse) {
   try {
+    const origin = parseOperationOrigin(req.query.origin);
+    if (!origin) return res.status(400).json({ error: "Origen inválido" });
     const authUserRaw = await getUserFromAuth(req);
     const authUser = authUserRaw as Required<DecodedUser> | null;
 
@@ -296,7 +229,9 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
     }
 
     const context = String(
-      Array.isArray(req.query.context) ? req.query.context[0] : req.query.context || "",
+      Array.isArray(req.query.context)
+        ? req.query.context[0]
+        : req.query.context || "",
     )
       .trim()
       .toLowerCase();
@@ -358,7 +293,10 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
     } satisfies Prisma.ClientPaymentInclude;
 
     if (Number.isFinite(bookingId) && bookingId > 0) {
-      const booking = await ensureBookingInAgency(bookingId, authUser.id_agency);
+      const booking = await ensureBookingInAgency(
+        bookingId,
+        authUser.id_agency,
+      );
       const canFinance = await canAccessFinanceModule(authUser);
       const canBalances = balancesContext
         ? await canAccessBalancesModule(authUser)
@@ -391,7 +329,10 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
     const takeRaw = Number(
       Array.isArray(req.query.take) ? req.query.take[0] : req.query.take,
     );
-    const take = Math.max(1, Math.min(200, Number.isFinite(takeRaw) ? takeRaw : 80));
+    const take = Math.max(
+      1,
+      Math.min(200, Number.isFinite(takeRaw) ? takeRaw : 80),
+    );
 
     const cursorRaw = Number(
       Array.isArray(req.query.cursor) ? req.query.cursor[0] : req.query.cursor,
@@ -402,7 +343,9 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
     ).trim();
 
     const statusFilter = String(
-      Array.isArray(req.query.status) ? req.query.status[0] : req.query.status || "ALL",
+      Array.isArray(req.query.status)
+        ? req.query.status[0]
+        : req.query.status || "ALL",
     )
       .trim()
       .toUpperCase();
@@ -416,7 +359,9 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
       .toUpperCase();
 
     const clientId = Number(
-      Array.isArray(req.query.clientId) ? req.query.clientId[0] : req.query.clientId,
+      Array.isArray(req.query.clientId)
+        ? req.query.clientId[0]
+        : req.query.clientId,
     );
     const serviceId = Number(
       Array.isArray(req.query.serviceId)
@@ -424,11 +369,15 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
         : req.query.serviceId,
     );
     const filterBookingId = Number(
-      Array.isArray(req.query.bookingId) ? req.query.bookingId[0] : req.query.bookingId,
+      Array.isArray(req.query.bookingId)
+        ? req.query.bookingId[0]
+        : req.query.bookingId,
     );
 
     const dueFrom = parseDateStart(
-      Array.isArray(req.query.dueFrom) ? req.query.dueFrom[0] : req.query.dueFrom,
+      Array.isArray(req.query.dueFrom)
+        ? req.query.dueFrom[0]
+        : req.query.dueFrom,
     );
     const dueTo = parseDateEnd(
       Array.isArray(req.query.dueTo) ? req.query.dueTo[0] : req.query.dueTo,
@@ -469,7 +418,11 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
       startOfDayUtcFromDateKeyInBuenosAires(todayDateKeyInBuenosAires()) ??
       new Date();
 
-    if (statusFilter === "PAGADA" || statusFilter === "CANCELADA" || statusFilter === "PENDIENTE") {
+    if (
+      statusFilter === "PAGADA" ||
+      statusFilter === "CANCELADA" ||
+      statusFilter === "PENDIENTE"
+    ) {
       where.status = statusFilter;
     } else if (statusFilter === "VENCIDA") {
       where.status = "PENDIENTE";
@@ -501,23 +454,56 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
       ];
     }
 
-    const rows = await prisma.clientPayment.findMany({
-      where,
-      take: take + 1,
-      orderBy: [{ id_payment: "desc" }],
-      include,
-    });
+    const rows =
+      origin === "groups" || req.query.standardDone === "1"
+        ? []
+        : await prisma.clientPayment.findMany({
+            where,
+            take: take + 1,
+            orderBy: [{ id_payment: "desc" }],
+            include,
+          });
 
     const hasMore = rows.length > take;
     const items = hasMore ? rows.slice(0, take) : rows;
-    const nextCursor = hasMore ? items[items.length - 1]?.id_payment ?? null : null;
+    const nextCursor = hasMore
+      ? (items[items.length - 1]?.id_payment ?? null)
+      : null;
+
+    const groupCursor = Number(req.query.groupCursor);
+    const groupPage =
+      origin === "standard" || req.query.groupsDone === "1"
+        ? { items: [], nextCursor: null }
+        : await listGroupPaymentPlans({
+            agencyId: authUser.id_agency,
+            take,
+            cursor:
+              Number.isSafeInteger(groupCursor) && groupCursor > 0
+                ? groupCursor
+                : null,
+            q,
+            clientId:
+              Number.isSafeInteger(clientId) && clientId > 0
+                ? clientId
+                : undefined,
+            currency: currency || undefined,
+            serviceId:
+              Number.isSafeInteger(serviceId) && serviceId > 0
+                ? serviceId
+                : undefined,
+            status: typeof where.status === "string" ? where.status : undefined,
+            dueDate: where.due_date as Prisma.DateTimeFilter | undefined,
+          });
 
     return res.status(200).json({
       items: items.map((payment) => mapPaymentWithDerived(payment)),
       nextCursor,
+      groupItems: groupPage.items,
+      nextGroupCursor: groupPage.nextCursor,
     });
   } catch (error: unknown) {
-    const msg = error instanceof Error ? error.message : "Error obteniendo cuotas";
+    const msg =
+      error instanceof Error ? error.message : "Error obteniendo cuotas";
     if (msg === "PLAN_INSUFICIENTE") {
       return res.status(403).json({ error: "Plan insuficiente" });
     }
@@ -547,13 +533,23 @@ async function handlePost(req: NextApiRequest, res: NextApiResponse) {
       return res.status(400).json({ error: "Body inválido o vacío" });
     }
 
-    const { bookingId, clientId, serviceId, count = 1, amount, currency, amounts, dueDates } =
-      req.body as ClientPaymentsPostBody;
+    const {
+      bookingId,
+      clientId,
+      serviceId,
+      count = 1,
+      amount,
+      currency,
+      amounts,
+      dueDates,
+    } = req.body as ClientPaymentsPostBody;
 
     const bId = Number(bookingId);
     const cId = Number(clientId);
     const sId =
-      serviceId === null || serviceId === undefined ? undefined : Number(serviceId);
+      serviceId === null || serviceId === undefined
+        ? undefined
+        : Number(serviceId);
 
     if (!Number.isFinite(bId) || bId <= 0) {
       return res.status(400).json({ error: "bookingId es requerido" });
@@ -635,7 +631,8 @@ async function handlePost(req: NextApiRequest, res: NextApiResponse) {
 
       if (diffCents >= 1) {
         return res.status(400).json({
-          error: "La suma de los montos por cuota no coincide con el monto total.",
+          error:
+            "La suma de los montos por cuota no coincide con el monto total.",
         });
       }
 

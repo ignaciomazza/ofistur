@@ -2,35 +2,32 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import { z } from "zod";
 import prisma from "@/lib/prisma";
-import { listInvoices, createInvoices } from "@/services/invoices";
+import {
+  listInvoices,
+  createInvoices,
+  type GroupInvoiceSource,
+} from "@/services/invoices";
 import { encodePublicId } from "@/lib/publicIds";
-import { jwtVerify, type JWTPayload } from "jose";
+import { resolveAuth } from "@/lib/auth";
 import {
   canAccessBookingByRole,
   getBookingComponentGrants,
 } from "@/lib/accessControl";
 import { canAccessBookingComponent } from "@/utils/permissions";
-import { refreshIssuerRegime } from "@/services/arca/regimeMonitor";
+import {
+  invoiceOriginWhere,
+  parseOperationOrigin,
+} from "@/lib/operationOrigin";
+import { isDateKey } from "@/lib/buenosAiresDate";
+import { getInvoiceCae } from "@/utils/invoiceFiscalAuthorization";
 
 export const config = {
   maxDuration: 60,
 };
 
 /* ================= JWT SECRET (igual que bookings) ================= */
-const JWT_SECRET = process.env.JWT_SECRET;
-if (!JWT_SECRET) throw new Error("JWT_SECRET no configurado");
 
 /* ================= Tipos ================= */
-type TokenPayload = JWTPayload & {
-  id_user?: number;
-  userId?: number;
-  uid?: number;
-  role?: string;
-  id_agency?: number;
-  agencyId?: number;
-  aid?: number;
-  email?: string;
-};
 
 type DecodedUser = {
   id_user?: number;
@@ -40,80 +37,11 @@ type DecodedUser = {
 };
 
 /* ================= Helpers de auth (copiados del patrón OK) ================= */
-function getTokenFromRequest(req: NextApiRequest): string | null {
-  // 1) cookie "token" (más robusto en prod)
-  if (req.cookies?.token) return req.cookies.token;
-
-  // 2) Authorization: Bearer
-  const auth = req.headers.authorization || "";
-  if (auth.startsWith("Bearer ")) return auth.slice(7);
-
-  // 3) otros posibles nombres de cookie
-  const c = req.cookies || {};
-  for (const k of [
-    "session",
-    "auth_token",
-    "access_token",
-    "next-auth.session-token",
-  ]) {
-    const v = c[k];
-    if (typeof v === "string" && v) return v;
-  }
-  return null;
-}
 
 async function getUserFromAuth(
   req: NextApiRequest,
 ): Promise<DecodedUser | null> {
-  try {
-    const token = getTokenFromRequest(req);
-    if (!token) return null;
-
-    const { payload } = await jwtVerify(
-      token,
-      new TextEncoder().encode(JWT_SECRET),
-    );
-    const p = payload as TokenPayload;
-
-    const id_user = Number(p.id_user ?? p.userId ?? p.uid) || undefined;
-    const id_agency = Number(p.id_agency ?? p.agencyId ?? p.aid) || undefined;
-    const role = p.role;
-    const email = p.email;
-
-    // completar por email si falta id_user
-    if (!id_user && email) {
-      const u = await prisma.user.findUnique({
-        where: { email },
-        select: { id_user: true, id_agency: true, role: true, email: true },
-      });
-      if (u)
-        return {
-          id_user: u.id_user,
-          id_agency: u.id_agency,
-          role: u.role,
-          email: u.email,
-        };
-    }
-
-    // completar agency si falta
-    if (id_user && !id_agency) {
-      const u = await prisma.user.findUnique({
-        where: { id_user },
-        select: { id_agency: true, role: true, email: true },
-      });
-      if (u)
-        return {
-          id_user,
-          id_agency: u.id_agency,
-          role: role ?? u.role,
-          email: email ?? u.email ?? undefined,
-        };
-    }
-
-    return { id_user, id_agency, role, email };
-  } catch {
-    return null;
-  }
+  return resolveAuth(req);
 }
 
 /* ================= Utils ================= */
@@ -233,31 +161,68 @@ export default async function handler(
       const toStr = first(req.query.to as string | string[] | undefined);
 
       if (fromStr && toStr) {
+        const fiscalSearch = first(req.query.fiscal) === "1";
+        const origin = parseOperationOrigin(req.query.origin);
+        if (!origin)
+          return res
+            .status(400)
+            .json({ success: false, message: "Origen inválido" });
         if (!canBilling) {
           return res
             .status(403)
             .json({ success: false, message: "Sin permisos" });
         }
+        if (fiscalSearch && (!isDateKey(fromStr) || !isDateKey(toStr) || fromStr > toStr)) {
+          return res
+            .status(400)
+            .json({ success: false, message: "Rango de fechas inválido" });
+        }
         const fromInt = parseInt(fromStr.replace(/-/g, ""), 10);
         const toInt = parseInt(toStr.replace(/-/g, ""), 10);
+        const ranges = fiscalSearch
+          ? [[fromInt, toInt], [String(fromInt), String(toInt)], [fromStr, toStr]]
+          : [[fromInt, toInt]];
+        const voucherDatePath = ["voucherData", "CbteFch"];
+        const existingOrigin = invoiceOriginWhere(auth.id_agency, origin);
+        const source = fiscalSearch && origin === "all"
+          ? { OR: [existingOrigin, { bookingId_booking: null, travel_group_id: null }] }
+          : existingOrigin;
 
         const invoices = await prisma.invoice.findMany({
           where: {
+            ...(fiscalSearch ? { id_agency: auth.id_agency } : {}),
             AND: [
+              source,
+              ...(fiscalSearch
+                ? [
+                    { OR: [{ bookingId_booking: null }, { booking: { id_agency: auth.id_agency } }] },
+                    { OR: [{ travel_group_id: null }, { travelGroup: { id_agency: auth.id_agency } }] },
+                  ]
+                : []),
               {
-                payloadAfip: { path: ["voucherData", "CbteFch"], gte: fromInt },
+                OR: ranges.map(([gte, lte]) => ({
+                  AND: [
+                    { payloadAfip: { path: voucherDatePath, gte } },
+                    { payloadAfip: { path: voucherDatePath, lte } },
+                  ],
+                })),
               },
-              { payloadAfip: { path: ["voucherData", "CbteFch"], lte: toInt } },
-              { booking: { id_agency: auth.id_agency } }, // 🔒 multi-agencia
             ],
           },
           include: {
+            travelGroup: {
+              select: {
+                id_travel_group: true,
+                agency_travel_group_id: true,
+                name: true,
+              },
+            },
             booking: {
               select: {
                 id_booking: true,
                 agency_booking_id: true,
                 id_agency: true,
-                titular: {
+                titular: !fiscalSearch && {
                   select: {
                     first_name: true,
                     last_name: true,
@@ -270,7 +235,7 @@ export default async function handler(
                 },
               },
             },
-            client: {
+            client: !fiscalSearch && {
               select: {
                 first_name: true,
                 last_name: true,
@@ -281,7 +246,10 @@ export default async function handler(
             },
           },
         });
-        const normalized = invoices.map((inv) => ({
+        const results = fiscalSearch
+          ? invoices.filter((invoice) => getInvoiceCae(invoice.payloadAfip))
+          : invoices;
+        const normalized = results.map((inv) => ({
           ...inv,
           public_id:
             inv.agency_invoice_id != null
@@ -325,16 +293,16 @@ export default async function handler(
         select: { id_booking: true, id_agency: true, id_user: true },
       });
       if (!booking) {
-        return res
-          .status(403)
-          .json({
-            success: false,
-            message: "Reserva no pertenece a tu agencia.",
-          });
+        return res.status(403).json({
+          success: false,
+          message: "Reserva no pertenece a tu agencia.",
+        });
       }
       const canReadByRole = await canAccessBookingByRole(auth, booking);
       if (!canBilling && !canReadByRole) {
-        return res.status(403).json({ success: false, message: "Sin permisos" });
+        return res
+          .status(403)
+          .json({ success: false, message: "Sin permisos" });
       }
 
       const invoices = await listInvoices(bookingId);
@@ -357,101 +325,92 @@ export default async function handler(
     }
   }
 
-  /* ---------- POST ---------- */
-  if (req.method === "POST") {
-    const auth = await getUserFromAuth(req);
-    if (!auth?.id_user || !auth.id_agency) {
-      return res
-        .status(401)
-        .json({ success: false, message: "No autenticado" });
-    }
-    const bookingGrants = await getBookingComponentGrants(
-      auth.id_agency,
-      auth.id_user,
-    );
-    const canBilling = canAccessBookingComponent(
-      auth.role,
-      bookingGrants,
-      "billing",
-    );
-    if (!canBilling) {
-      return res.status(403).json({ success: false, message: "Sin permisos" });
-    }
-
-    const parsedB = bodySchema.safeParse(req.body);
-    if (!parsedB.success) {
-      return res.status(400).json({
-        success: false,
-        message: parsedB.error.errors.map((e) => e.message).join(", "),
-      });
-    }
-
-    try {
-      await refreshIssuerRegime(auth.id_agency);
-      const issuer = await prisma.agencyArcaConfig.findUnique({
-        where: { agencyId: auth.id_agency },
-        select: { status: true, taxRegime: true, observedTaxRegime: true, taxRegimeCheckedAt: true, authorizedServices: true },
-      });
-      if (issuer?.status === "disconnected" || issuer?.status === "error") {
-        return res.status(409).json({ success: false, message: "La conexión ARCA requiere atención. Revisá el punto de venta o reconectá antes de facturar." });
-      }
-      if (issuer?.authorizedServices.includes("ws_sr_constancia_inscripcion") &&
-          (!issuer.taxRegimeCheckedAt || Date.now() - issuer.taxRegimeCheckedAt.getTime() >= 24 * 60 * 60 * 1000)) {
-        return res.status(503).json({ success: false, message: "No pude verificar el régimen fiscal en ARCA. Volvé a intentar antes de emitir." });
-      }
-      if (issuer?.taxRegime && issuer.observedTaxRegime && issuer.taxRegime !== issuer.observedTaxRegime) {
-        return res.status(409).json({
-          success: false,
-          message: "ARCA informa un cambio de régimen fiscal. Reconectá ARCA antes de emitir nuevas facturas.",
-        });
-      }
-      if (issuer?.taxRegime === "mono") {
-        return res.status(409).json({
-          success: false,
-          message: "Este CUIT es monotributista. La emisión de Factura C todavía no está disponible; no se enviará una Factura A o B a ARCA.",
-        });
-      }
-      // createInvoices ya resuelve agencia por el req (mismo token/cookie)
-      const result = await createInvoices(req, parsedB.data);
-      if (!result.success) {
-        return res.status(400).json({
-          success: false,
-          complete: result.complete ?? false,
-          plannedCount: result.plannedCount,
-          completedCount: result.completedCount,
-          requestKey: result.requestKey,
-          message: result.message,
-        });
-      }
-      const invoices = (result.invoices ?? []).map((inv) => ({
-        ...inv,
-        public_id:
-          inv.agency_invoice_id != null
-            ? encodePublicId({
-                t: "invoice",
-                a: inv.id_agency,
-                i: inv.agency_invoice_id,
-              })
-            : null,
-      }));
-      return res.status(201).json({
-        success: true,
-        complete: result.complete ?? true,
-        plannedCount: result.plannedCount ?? invoices.length,
-        completedCount: result.completedCount ?? invoices.length,
-        requestKey: result.requestKey,
-        message: result.message,
-        invoices,
-      });
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : "Error interno";
-      console.error("[invoices][POST]", msg);
-      return res.status(500).json({ success: false, message: msg });
-    }
-  }
+  if (req.method === "POST") return handleInvoiceCreation(req, res);
 
   res.setHeader("Allow", ["GET", "POST"]);
   return res
     .status(405)
     .json({ success: false, message: "Método no permitido" });
+}
+
+export async function handleInvoiceCreation(
+  req: NextApiRequest,
+  res: NextApiResponse,
+  groupSource?: GroupInvoiceSource,
+) {
+  const auth = await getUserFromAuth(req);
+  if (!auth?.id_user || !auth.id_agency) {
+    return res.status(401).json({ success: false, message: "No autenticado" });
+  }
+  if (groupSource && groupSource.agencyId !== auth.id_agency) {
+    return res
+      .status(403)
+      .json({
+        success: false,
+        message: "La grupal no pertenece a tu agencia.",
+      });
+  }
+  const bookingGrants = await getBookingComponentGrants(
+    auth.id_agency,
+    auth.id_user,
+  );
+  const canBilling = canAccessBookingComponent(
+    auth.role,
+    bookingGrants,
+    "billing",
+  );
+  if (!canBilling) {
+    return res.status(403).json({ success: false, message: "Sin permisos" });
+  }
+
+  const parsedB = bodySchema.safeParse(req.body);
+  if (!parsedB.success) {
+    return res.status(400).json({
+      success: false,
+      message: parsedB.error.errors.map((e) => e.message).join(", "),
+      canStartAgain: true,
+    });
+  }
+
+  try {
+    const result = await createInvoices(req, parsedB.data, groupSource, auth.id_agency);
+    if (!result.success) {
+      return res.status(400).json({
+        success: false,
+        complete: result.complete ?? false,
+        plannedCount: result.plannedCount,
+        completedCount: result.completedCount,
+        requestKey: result.requestKey,
+        attemptStatus: result.attemptStatus,
+        canStartAgain: result.canStartAgain ?? !result.requestKey,
+        message: result.message,
+      });
+    }
+    const invoices = (result.invoices ?? []).map((inv) => ({
+      ...inv,
+      public_id:
+        inv.agency_invoice_id != null
+          ? encodePublicId({
+              t: "invoice",
+              a: inv.id_agency,
+              i: inv.agency_invoice_id,
+            })
+          : null,
+    }));
+    return res.status(201).json({
+      success: true,
+      complete: result.complete ?? true,
+      plannedCount: result.plannedCount ?? invoices.length,
+      completedCount: result.completedCount ?? invoices.length,
+      requestKey: result.requestKey,
+      attemptStatus: result.attemptStatus,
+      canStartAgain: result.canStartAgain,
+      message: result.message,
+      invoices,
+    });
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : "Error interno";
+    console.error("[invoices][POST]", msg);
+    return res.status(500).json({ success: false, message: msg });
+  }
 }

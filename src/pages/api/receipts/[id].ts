@@ -419,21 +419,11 @@ async function deleteCreditEntriesForReceipt(
   });
 
   for (const entry of entries) {
-    const account = await tx.creditAccount.findUnique({
+    const delta = entry.amount.mul(creditSignForDoc(entry.doc_type));
+    await tx.creditAccount.updateMany({
       where: { id_credit_account: entry.account_id },
-      select: { balance: true },
+      data: { balance: { decrement: delta } },
     });
-
-    if (account) {
-      const delta = new Prisma.Decimal(entry.amount).mul(
-        new Prisma.Decimal(creditSignForDoc(entry.doc_type)),
-      );
-      const next = account.balance.minus(delta);
-      await tx.creditAccount.update({
-        where: { id_credit_account: entry.account_id },
-        data: { balance: next },
-      });
-    }
 
     await tx.creditEntry.delete({ where: { id_entry: entry.id_entry } });
   }

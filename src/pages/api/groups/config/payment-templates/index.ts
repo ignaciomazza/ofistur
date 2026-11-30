@@ -37,6 +37,9 @@ export default async function handler(
           id_agency: auth.id_agency,
           ...(target ? { OR: [{ target_type: target }, { target_type: null }] } : {}),
           ...(onlyActive ? { is_active: true } : {}),
+          ...(!canManageGroupConfig(auth.role) ? {
+            AND: [{OR: [{assigned_user_ids: {isEmpty:true}}, {assigned_user_ids: {has:auth.id_user}}]}],
+          } : {}),
         },
         orderBy: [{ is_preloaded: "desc" }, { name: "asc" }],
         select: {

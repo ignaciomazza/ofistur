@@ -1,84 +1,99 @@
 "use client";
-
-import Spinner from "@/components/Spinner";
+import Link from "next/link";
+import InvoiceList from "@/components/invoices/InvoiceList";
 import type { Invoice } from "@/types";
-import { formatDateOnlyInBuenosAires } from "@/lib/buenosAiresDate";
+import {
+  formatDateOnlyInBuenosAires,
+  toDateKeyInBuenosAiresLegacySafe,
+} from "@/lib/buenosAiresDate";
+import { normalizeCurrencyCode } from "@/lib/groups/currency";
 
-type Props = {
+function getFiscalSearchHref(
+  invoice: Invoice,
+  groupId: string,
+  passengerId: number,
+) {
+  const params = new URLSearchParams({
+    buscar: "historico",
+    group: groupId,
+    passenger: String(invoice.travel_group_passenger_id ?? passengerId),
+    record: String(-invoice.id_invoice),
+  });
+  const date = toDateKeyInBuenosAiresLegacySafe(invoice.issue_date);
+  if (date) {
+    params.set("from", date);
+    params.set("to", date);
+  }
+  if (invoice.currency?.trim()) {
+    params.set("currency", normalizeCurrencyCode(invoice.currency));
+  }
+  if (Number.isFinite(invoice.total_amount)) {
+    params.set("amount", invoice.total_amount.toFixed(2));
+  }
+  return `/invoices?${params}`;
+}
+
+export default function GroupInvoiceList({
+  invoices,
+  groupId,
+  passengerId,
+  loading = false,
+}: {
   invoices: Invoice[];
+  groupId: string;
+  passengerId: number;
   loading?: boolean;
-};
-
-const money = (amount: number, currency?: string) => {
-  const code = String(currency || "ARS")
-    .trim()
-    .toUpperCase();
-  try {
-    return new Intl.NumberFormat("es-AR", {
-      style: "currency",
-      currency: code,
-      minimumFractionDigits: 2,
-    }).format(Number.isFinite(amount) ? amount : 0);
-  } catch {
-    return `${Number.isFinite(amount) ? amount.toFixed(2) : "0.00"} ${code}`;
-  }
-};
-
-const invoiceStatusLabel = (status?: string | null) => {
-  const normalized = String(status || "")
-    .trim()
-    .toLowerCase();
-  if (!normalized) return "Emitida";
-  if (normalized === "approved" || normalized === "aprobada") return "Aprobada";
-  if (normalized === "pending" || normalized === "pendiente") return "Pendiente";
-  if (normalized === "issued" || normalized === "emitida") return "Emitida";
-  if (normalized === "cancelled" || normalized === "canceled" || normalized === "anulada")
-    return "Anulada";
-  return status?.trim() || "Emitida";
-};
-
-export default function GroupInvoiceList({ invoices, loading = false }: Props) {
-  if (loading) {
-    return (
-      <div className="flex h-40 items-center justify-center">
-        <Spinner />
-      </div>
-    );
-  }
-
-  if (!invoices || invoices.length === 0) {
-    return (
-      <div className="rounded-2xl border border-sky-300/80 bg-white p-5 text-center text-[13px] text-slate-700 shadow-sm shadow-slate-900/10 backdrop-blur-sm dark:border-sky-600/30 dark:bg-sky-950/10 dark:text-slate-300 md:text-sm">
-        No hay facturas registradas en esta grupal.
-      </div>
-    );
-  }
-
+}) {
+  const fiscal = invoices.filter((invoice) => !invoice.is_internal);
+  const internal = invoices.filter((invoice) => invoice.is_internal);
   return (
-    <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-      {invoices.map((invoice) => (
-        <article
-          key={`group-invoice-${invoice.id_invoice}`}
-          className="rounded-2xl border border-sky-300/80 bg-white p-4 shadow-sm shadow-slate-900/10 backdrop-blur-sm dark:border-sky-600/30 dark:bg-sky-950/10"
-        >
-          <p className="text-[11px] uppercase tracking-[0.08em] text-slate-500 dark:text-slate-400">
-            Factura Nº {invoice.invoice_number}
+    <div className="space-y-4">
+      <InvoiceList
+        invoices={fiscal}
+        loading={loading}
+        emptyMessage="Todavía no hay facturas fiscales para este pasajero."
+      />
+      {internal.length ? (
+        <details className="rounded-2xl border border-white/10 bg-white/10 p-4 text-sm">
+          <summary className="cursor-pointer font-medium">
+            Registros internos históricos ({internal.length})
+          </summary>
+          <p className="mt-2">
+            Estos registros guardan los datos internos de la grupal. La
+            referencia interna identifica el registro. El CAE y el PDF figuran
+            en el comprobante fiscal si se emitió por separado.
           </p>
-          <p className="mt-2 text-lg font-semibold text-slate-900 dark:text-slate-100">
-            {money(Number(invoice.total_amount || 0), String(invoice.currency || "ARS"))}
-          </p>
-          <p className="mt-2 text-xs text-slate-700 dark:text-slate-300">
-            {invoice.recipient || `Cliente ${invoice.client_id}`}
-          </p>
-          <p className="mt-2 text-xs text-slate-600 dark:text-slate-400">
-            Fecha:{" "}
-            {invoice.issue_date
-              ? formatDateOnlyInBuenosAires(invoice.issue_date)
-              : "-"}
-            {" · "}Estado: {invoiceStatusLabel(invoice.status)}
-          </p>
-        </article>
-      ))}
+          <ul className="mt-3 divide-y divide-sky-950/10 dark:divide-white/10">
+            {internal.map((invoice) => (
+              <li
+                key={invoice.id_invoice}
+                className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 py-2"
+              >
+                <span>
+                  Referencia interna {invoice.invoice_number} ·{" "}
+                  {invoice.recipient} ·{" "}
+                  {invoice.total_amount.toLocaleString("es-AR", {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })}{" "}
+                  {invoice.currency} ·{" "}
+                  {formatDateOnlyInBuenosAires(invoice.issue_date)}
+                </span>
+                <Link
+                  href={getFiscalSearchHref(invoice, groupId, passengerId)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  prefetch={false}
+                  className="font-medium underline underline-offset-2"
+                  aria-label={`Buscar comprobante fiscal por la referencia interna ${invoice.invoice_number} (abre en otra pestaña)`}
+                >
+                  Buscar comprobante fiscal
+                </Link>
+              </li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
     </div>
   );
 }

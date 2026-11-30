@@ -9,6 +9,7 @@ import {
   requireAuth,
 } from "@/lib/groups/apiShared";
 import { groupApiError } from "@/lib/groups/apiErrors";
+import { countGroupFiscalActivity } from "@/lib/groups/fiscalActivity";
 
 function pickParam(value: string | string[] | undefined): string | null {
   if (!value) return null;
@@ -70,18 +71,29 @@ export default async function handler(
   const auth = await requireAuth(req, res);
   if (!auth) return;
   if (!canWriteGroups(auth.role)) {
-    return groupApiError(res, 403, "No tenés permisos para eliminar pasajeros.", {
-      code: "GROUP_PASSENGER_DELETE_FORBIDDEN",
-      solution: "Solicitá permisos de edición de grupales a un administrador.",
-    });
+    return groupApiError(
+      res,
+      403,
+      "No tenés permisos para eliminar pasajeros.",
+      {
+        code: "GROUP_PASSENGER_DELETE_FORBIDDEN",
+        solution:
+          "Solicitá permisos de edición de grupales a un administrador.",
+      },
+    );
   }
 
   const rawGroupId = pickParam(req.query.id);
   if (!rawGroupId) {
-    return groupApiError(res, 400, "El identificador de la grupal es inválido.", {
-      code: "GROUP_ID_INVALID",
-      solution: "Volvé al listado de grupales y abrila nuevamente.",
-    });
+    return groupApiError(
+      res,
+      400,
+      "El identificador de la grupal es inválido.",
+      {
+        code: "GROUP_ID_INVALID",
+        solution: "Volvé al listado de grupales y abrila nuevamente.",
+      },
+    );
   }
   const groupWhere = parseGroupWhereInput(rawGroupId, auth.id_agency);
   if (!groupWhere) {
@@ -115,10 +127,15 @@ export default async function handler(
   const passengerIdRaw = pickParam(req.query.passengerId);
   const passengerId = parsePositiveInt(passengerIdRaw);
   if (!passengerId) {
-    return groupApiError(res, 400, "El identificador del pasajero es inválido.", {
-      code: "GROUP_PASSENGER_ID_INVALID",
-      solution: "Refrescá la pantalla y volvé a intentarlo.",
-    });
+    return groupApiError(
+      res,
+      400,
+      "El identificador del pasajero es inválido.",
+      {
+        code: "GROUP_PASSENGER_ID_INVALID",
+        solution: "Refrescá la pantalla y volvé a intentarlo.",
+      },
+    );
   }
 
   const passenger = await prisma.travelGroupPassenger.findFirst({
@@ -134,10 +151,15 @@ export default async function handler(
     },
   });
   if (!passenger) {
-    return groupApiError(res, 404, "No encontramos ese pasajero en la grupal.", {
-      code: "GROUP_PASSENGER_NOT_FOUND",
-      solution: "Refrescá la lista y volvé a intentar.",
-    });
+    return groupApiError(
+      res,
+      404,
+      "No encontramos ese pasajero en la grupal.",
+      {
+        code: "GROUP_PASSENGER_NOT_FOUND",
+        solution: "Refrescá la lista y volvé a intentar.",
+      },
+    );
   }
 
   const [
@@ -194,7 +216,15 @@ export default async function handler(
     ),
   ]);
 
+  const fiscalActivity = await countGroupFiscalActivity(prisma, {
+    agencyId: auth.id_agency,
+    groupId: group.id_travel_group,
+    passengerId: passenger.id_travel_group_passenger,
+    includeInactiveAttempts: true,
+  });
   const linkedFinanceCount =
+    fiscalActivity.invoices +
+    fiscalActivity.attempts +
     clientPaymentsCount +
     receiptsCount +
     invoicesCount +

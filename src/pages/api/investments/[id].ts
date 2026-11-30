@@ -583,17 +583,10 @@ async function removeLinkedCreditEntries(
   });
 
   for (const e of entries) {
-    const acc = await tx.creditAccount.findUnique({
-      where: { id_credit_account: e.account_id },
-      select: { balance: true },
-    });
-    if (!acc) continue;
-
-    // Revertir el efecto que aplicó el alta: balance -= sign(dt) * amount
-    const next = acc.balance.minus(deltaDecimal(Number(e.amount), e.doc_type));
+    const delta = deltaDecimal(Number(e.amount), e.doc_type);
     await tx.creditAccount.update({
       where: { id_credit_account: e.account_id },
-      data: { balance: next },
+      data: { balance: { decrement: delta } },
     });
 
     await tx.creditEntry.delete({ where: { id_entry: e.id_entry } });
@@ -711,17 +704,10 @@ async function createCreditEntryForInvestment(
   });
 
   // Aplicar efecto en balance (investment => negativo)
-  const acc = await tx.creditAccount.findUnique({
+  await tx.creditAccount.update({
     where: { id_credit_account: account_id },
-    select: { balance: true },
+    data: { balance: { increment: deltaDecimal(amountAbs, "investment") } },
   });
-  if (acc) {
-    const next = acc.balance.add(deltaDecimal(amountAbs, "investment"));
-    await tx.creditAccount.update({
-      where: { id_credit_account: account_id },
-      data: { balance: next },
-    });
-  }
 
   return entry;
 }
@@ -768,19 +754,10 @@ async function createCreditEntryForInvestmentAmount(
     select: { id_entry: true },
   });
 
-  const acc = await tx.creditAccount.findUnique({
+  await tx.creditAccount.update({
     where: { id_credit_account: account_id },
-    select: { balance: true },
+    data: { balance: { increment: deltaDecimal(Math.abs(amountAbs), opts?.doc_type || "investment") } },
   });
-  if (acc) {
-    const next = acc.balance.add(
-      deltaDecimal(Math.abs(amountAbs), opts?.doc_type || "investment"),
-    );
-    await tx.creditAccount.update({
-      where: { id_credit_account: account_id },
-      data: { balance: next },
-    });
-  }
 
   return entry;
 }

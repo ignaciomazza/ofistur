@@ -4,6 +4,8 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
+    "dev:websites": "node scripts/websites-local.mjs",
+    "test:websites:local": "node scripts/test-websites-local.mjs",
     "build": "prisma generate && next build",
     "start": "next start",
     "lint": "eslint . --ext .js,.jsx,.ts,.tsx",
@@ -32,6 +34,7 @@
     "react-dom": "^18.2.0",
     "react-toastify": "^10.0.6",
     "recharts": "^2.15.3",
+    "sharp": "0.34.5",
     "workflow": "^4.8.9",
     "zod": "^3.25.7"
   },

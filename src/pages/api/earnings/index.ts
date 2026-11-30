@@ -5,7 +5,6 @@ import { jwtVerify, type JWTPayload } from "jose";
 import { computeBillingAdjustments } from "@/utils/billingAdjustments";
 import { getGrossIncomeTaxAmountFromBillingOverride } from "@/utils/billingOverride";
 import type { BillingAdjustmentConfig } from "@/types";
-import type { CommissionRule } from "@/types/commission";
 import { getFinanceSectionGrants } from "@/lib/accessControl";
 import { canAccessFinanceSection } from "@/utils/permissions";
 import { ensurePlanFeatureAccess } from "@/lib/planAccess.server";
@@ -22,10 +21,13 @@ import {
 } from "@/lib/buenosAiresDate";
 import {
   calculateAgencyShare,
-  calculateBookingCommissionBase,
+  calculateBookingCommissionAmounts,
   calculateCommissionVatTotal,
-  calculateServiceCommissionBase,
+  calculateServiceCommissionAmounts,
+  selectCommissionBase,
+  type CommissionAmounts,
 } from "@/lib/earnings/commissionMath";
+import { loadCommissionRules } from "@/lib/earnings/commissionRules";
 
 interface EarningItem {
   currency: string;
@@ -319,8 +321,10 @@ export default async function handler(
     // 2) Servicios del rango (por fecha seleccionada en booking) SOLO de mi agencia
     const services = await prisma.service.findMany({
       where: {
+        id_agency: auth.id_agency,
         booking: {
           id_agency: auth.id_agency,
+          travel_group_id: null,
           ...bookingDateFilter,
           ...(clientStatusArr?.length
             ? { clientStatus: { in: clientStatusArr } }
@@ -997,42 +1001,7 @@ export default async function handler(
     const uniqueOwners = Array.from(
       new Set(Array.from(bookingOwners.values()).map((o) => o.userId)),
     );
-    const ruleSets = await prisma.commissionRuleSet.findMany({
-      where: { id_agency: auth.id_agency, owner_user_id: { in: uniqueOwners } },
-      include: { shares: true },
-      orderBy: [{ owner_user_id: "asc" }, { valid_from: "asc" }], // ordenadas crecientes
-    });
-    const rulesByOwner = new Map<number, typeof ruleSets>();
-    ruleSets.forEach((rs) => {
-      const arr = rulesByOwner.get(rs.owner_user_id) || [];
-      arr.push(rs);
-      rulesByOwner.set(rs.owner_user_id, arr);
-    });
-
-    function resolveRule(
-      ownerId: number,
-      bookingCreatedAt: Date,
-    ): CommissionRule {
-      const list = rulesByOwner.get(ownerId);
-      if (!list || list.length === 0) return { sellerPct: 100, leaders: [] };
-      // tomamos la última con valid_from <= bookingCreatedAt
-      let chosen = list[0];
-      for (const r of list) {
-        if (r.valid_from <= bookingCreatedAt) chosen = r;
-        else break;
-      }
-      if (chosen.valid_from > bookingCreatedAt) {
-        // todas empiezan después → usar default 100
-        return { sellerPct: 100, leaders: [] };
-      }
-      return {
-        sellerPct: Number(chosen.own_pct),
-        leaders: chosen.shares.map((s) => ({
-          userId: s.beneficiary_user_id,
-          pct: Number(s.percent),
-        })),
-      };
-    }
+    const resolveRule = await loadCommissionRules(auth.id_agency, uniqueOwners);
 
     // 8) Filtrar servicios válidos por % pago
     const filteredServices = services.filter((svc) => {
@@ -1053,7 +1022,7 @@ export default async function handler(
     const statsByCurrency: EarningsResponse["statsByCurrency"] = {};
     const byCountry: EarningsResponse["breakdowns"]["byCountry"] = {};
     const byMethod: EarningsResponse["breakdowns"]["byMethod"] = {};
-    const commissionByBooking = new Map<number, Record<string, number>>();
+    const marginByBooking = new Map<number, Record<string, number>>();
 
     const inc = (rec: Record<string, number>, cur: string, amount: number) => {
       rec[cur] = (rec[cur] || 0) + amount;
@@ -1183,7 +1152,7 @@ export default async function handler(
       return true;
     }
 
-    const commissionBaseByBooking = new Map<number, Record<string, number>>();
+    const commissionAmountsByBooking = new Map<number, Record<string, CommissionAmounts>>();
 
     saleTotalsByBooking.forEach((totalsByCur, bid) => {
       const useBookingSaleTotal =
@@ -1191,7 +1160,7 @@ export default async function handler(
       if (!useBookingSaleTotal) return;
       const costTotals = costTotalsByBooking.get(bid) || {};
       const taxTotals = taxTotalsByBooking.get(bid) || {};
-      const baseByCur: Record<string, number> = {};
+      const amountsByCur: Record<string, CommissionAmounts> = {};
 
       for (const [cur, total] of Object.entries(totalsByCur)) {
         const sale = Number(total) || 0;
@@ -1212,7 +1181,7 @@ export default async function handler(
         ).total;
         const iibb =
           grossIncomeTaxByBooking.get(bid)?.[cur] || 0;
-        baseByCur[cur] = calculateBookingCommissionBase({
+        amountsByCur[cur] = calculateBookingCommissionAmounts({
           sale,
           cost,
           taxes,
@@ -1222,10 +1191,10 @@ export default async function handler(
         });
       }
 
-      commissionBaseByBooking.set(bid, baseByCur);
+      commissionAmountsByBooking.set(bid, amountsByCur);
     });
 
-    for (const [bid, baseByCur] of commissionBaseByBooking.entries()) {
+    for (const [bid, amountsByCur] of commissionAmountsByBooking.entries()) {
       const owner = bookingOwners.get(bid);
       if (!owner) continue;
       const {
@@ -1242,8 +1211,9 @@ export default async function handler(
         ),
       );
 
-      for (const [cur, commissionBase] of Object.entries(baseByCur)) {
+      for (const [cur, amounts] of Object.entries(amountsByCur)) {
         if (!validBookingCurrency.has(`${bid}-${cur}`)) continue;
+        const commissionBase = selectCommissionBase(rule.basis, amounts);
         const { sellerPct, leaderPcts } = resolveCommissionForContext({
           rule,
           overrides,
@@ -1256,7 +1226,7 @@ export default async function handler(
           0,
         );
         const agencyShareAmt = calculateAgencyShare({
-          commissionBase,
+          margin: amounts.margin,
           sellerCommission: sellerComm,
           leaderCommission: leaderComm,
         });
@@ -1273,9 +1243,9 @@ export default async function handler(
           bid,
         );
         if (added) {
-          const bookingComm = commissionByBooking.get(bid) || {};
-          bookingComm[cur] = (bookingComm[cur] || 0) + commissionBase;
-          commissionByBooking.set(bid, bookingComm);
+          const bookingMargin = marginByBooking.get(bid) || {};
+          bookingMargin[cur] = (bookingMargin[cur] || 0) + amounts.margin;
+          marginByBooking.set(bid, bookingMargin);
         }
         addBookingCommissionTotals(
           bid,
@@ -1315,28 +1285,11 @@ export default async function handler(
         bookingCreatedAt,
       } = owner;
 
-      // base de comisión (con tu ajuste actual)
-      const sale = Number(svc.sale_price) || 0;
-      const pct =
-        svc.transfer_fee_pct != null
-          ? Number(svc.transfer_fee_pct)
-          : agencyFeePct;
-      const fee =
-        svc.transfer_fee_amount != null
-          ? Number(svc.transfer_fee_amount)
-          : sale * (Number.isFinite(pct) ? pct : 0.024);
-      const dbCommission = Number(svc.totalCommissionWithoutVAT ?? 0);
-      const extraCosts = Number(svc.extra_costs_amount ?? 0);
-      const extraTaxes = Number(svc.extra_taxes_amount ?? 0);
-      const commissionBase = calculateServiceCommissionBase({
-        commissionWithoutVat: dbCommission,
-        fee,
-        extraCosts,
-        extraTaxes,
-      });
+      const amounts = calculateServiceCommissionAmounts(svc, agencyFeePct);
 
       // regla efectiva por fecha de creación de la reserva
       const rule = resolveRule(sellerId, bookingCreatedAt);
+      const commissionBase = selectCommissionBase(rule.basis, amounts);
       const overrides = sanitizeCommissionOverrides(
         pruneOverridesByLeaderIds(
           overridesByBooking.get(bid) || null,
@@ -1357,7 +1310,7 @@ export default async function handler(
         0,
       );
       const agencyShareAmt = calculateAgencyShare({
-        commissionBase,
+        margin: amounts.margin,
         sellerCommission: sellerComm,
         leaderCommission: leaderComm,
       });
@@ -1376,9 +1329,9 @@ export default async function handler(
         bid,
       );
       if (added) {
-        const bookingComm = commissionByBooking.get(bid) || {};
-        bookingComm[cur] = (bookingComm[cur] || 0) + commissionBase;
-        commissionByBooking.set(bid, bookingComm);
+        const bookingMargin = marginByBooking.get(bid) || {};
+        bookingMargin[cur] = (bookingMargin[cur] || 0) + amounts.margin;
+        marginByBooking.set(bid, bookingMargin);
       }
       addBookingCommissionTotals(
         bid,
@@ -1434,7 +1387,7 @@ export default async function handler(
       });
     });
 
-    commissionByBooking.forEach((byCur, bid) => {
+    marginByBooking.forEach((byCur, bid) => {
       const label = bookingCountry.get(bid) || "Sin pais";
       const bucket = byCountry[label] || {};
       for (const [cur, amount] of Object.entries(byCur)) {

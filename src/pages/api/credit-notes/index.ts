@@ -2,32 +2,31 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import { z } from "zod";
 import prisma from "@/lib/prisma";
-import { listCreditNotes, createCreditNote } from "@/services/creditNotes";
+import {
+  listCreditNotes,
+  createCreditNote,
+  creditNotePublicId,
+  CreditNoteRequestError,
+} from "@/services/creditNotes";
 import type { CreditNoteWithItems } from "@/services/creditNotes";
-import { jwtVerify, type JWTPayload } from "jose";
+import { resolveAuth } from "@/lib/auth";
 import { encodePublicId } from "@/lib/publicIds";
 import {
   canAccessBookingByRole,
   getBookingComponentGrants,
 } from "@/lib/accessControl";
 import { canAccessBookingComponent } from "@/utils/permissions";
-import { refreshIssuerRegime } from "@/services/arca/regimeMonitor";
+import { requireGroupFinanceContext } from "@/lib/groups/financeShared";
+import { isDateKey } from "@/lib/buenosAiresDate";
+import { hasSchemaColumn } from "@/lib/schemaColumns";
+import {
+  invoiceOriginWhere,
+  parseOperationOrigin,
+} from "@/lib/operationOrigin";
 
-/* ================= JWT SECRET (igual que bookings/invoices) ================= */
-const JWT_SECRET = process.env.JWT_SECRET;
-if (!JWT_SECRET) throw new Error("JWT_SECRET no configurado");
+export const config = { maxDuration: 60 };
 
 /* ================= Tipos ================= */
-type TokenPayload = JWTPayload & {
-  id_user?: number;
-  userId?: number;
-  uid?: number;
-  role?: string;
-  id_agency?: number;
-  agencyId?: number;
-  aid?: number;
-  email?: string;
-};
 
 type DecodedUser = {
   id_user?: number;
@@ -37,80 +36,11 @@ type DecodedUser = {
 };
 
 /* ================= Helpers de auth (mismo patrón que bookings) ================= */
-function getTokenFromRequest(req: NextApiRequest): string | null {
-  // 1) cookie "token" (más robusto en prod)
-  if (req.cookies?.token) return req.cookies.token;
-
-  // 2) Authorization: Bearer
-  const auth = req.headers.authorization || "";
-  if (auth.startsWith("Bearer ")) return auth.slice(7);
-
-  // 3) otros posibles nombres de cookie
-  const c = req.cookies || {};
-  for (const k of [
-    "session",
-    "auth_token",
-    "access_token",
-    "next-auth.session-token",
-  ]) {
-    const v = c[k];
-    if (typeof v === "string" && v) return v;
-  }
-  return null;
-}
 
 async function getUserFromAuth(
   req: NextApiRequest,
 ): Promise<DecodedUser | null> {
-  try {
-    const token = getTokenFromRequest(req);
-    if (!token) return null;
-
-    const { payload } = await jwtVerify(
-      token,
-      new TextEncoder().encode(JWT_SECRET),
-    );
-    const p = payload as TokenPayload;
-
-    const id_user = Number(p.id_user ?? p.userId ?? p.uid) || undefined;
-    const id_agency = Number(p.id_agency ?? p.agencyId ?? p.aid) || undefined;
-    const role = p.role;
-    const email = p.email;
-
-    // completar por email si falta id_user
-    if (!id_user && email) {
-      const u = await prisma.user.findUnique({
-        where: { email },
-        select: { id_user: true, id_agency: true, role: true, email: true },
-      });
-      if (u)
-        return {
-          id_user: u.id_user,
-          id_agency: u.id_agency,
-          role: u.role,
-          email: u.email,
-        };
-    }
-
-    // completar agency si falta
-    if (id_user && !id_agency) {
-      const u = await prisma.user.findUnique({
-        where: { id_user },
-        select: { id_agency: true, role: true, email: true },
-      });
-      if (u)
-        return {
-          id_user,
-          id_agency: u.id_agency,
-          role: role ?? u.role,
-          email: email ?? u.email ?? undefined,
-        };
-    }
-
-    return { id_user, id_agency, role, email };
-  } catch {
-    return null;
-  }
+  return resolveAuth(req);
 }
 
 /* ================= Utils ================= */
@@ -134,6 +64,7 @@ const bookingQuerySchema = z.object({
 });
 
 const bodySchema = z.object({
+  idempotencyKey: z.string().trim().min(16).max(100).optional(),
   invoiceId: z
     .union([z.string(), z.number()])
     .transform((v) => Number(v))
@@ -146,7 +77,7 @@ const bodySchema = z.object({
     .union([z.string(), z.number()])
     .optional()
     .transform((v) => (v == null ? undefined : Number(v)))
-    .refine((n) => n == null || (typeof n === "number" && n > 0), {
+    .refine((n) => n == null || (Number.isFinite(n) && n > 0), {
       message: "exchangeRate debe ser un número positivo",
     }),
   manualTotals: z
@@ -161,9 +92,74 @@ const bodySchema = z.object({
     .optional(),
   invoiceDate: z
     .string()
-    .regex(/^\d{4}-\d{2}-\d{2}$/, "Formato de fecha inválido (YYYY-MM-DD)")
+    .refine(isDateKey, "Fecha inválida (YYYY-MM-DD)")
     .optional(),
 });
+
+async function issueCreditNote(
+  res: NextApiResponse,
+  data: z.infer<typeof bodySchema>,
+  scope: { agencyId: number; groupId?: number },
+) {
+  const { tipoNota, ...request } = data;
+  try {
+    const [attemptsReady, publicIdReady] = await Promise.all([
+      hasSchemaColumn("CreditNoteIssuanceAttempt", "prepared_payload"),
+      hasSchemaColumn("CreditNote", "public_id"),
+    ]);
+    if (!attemptsReady || !publicIdReady) {
+      throw new CreditNoteRequestError(
+        "La recuperación de notas de crédito requiere las migraciones fiscales pendientes.",
+        503,
+        "CREDIT_NOTE_SCHEMA_NOT_READY",
+      );
+    }
+    const { items, ...creditNote } = await createCreditNote(
+      { ...request, tipoNota: tipoNota as 3 | 8 },
+      scope,
+    );
+    const public_id = creditNotePublicId(creditNote);
+    return res
+      .status(201)
+      .json({ success: true, creditNote: { ...creditNote, public_id }, items });
+  } catch (error) {
+    if (error instanceof CreditNoteRequestError) {
+      return res.status(error.status).json({
+        success: false,
+        message: error.message,
+        code: error.code,
+        canStartAgain: error.canStartAgain,
+      });
+    }
+    console.error(
+      "[credit-notes][POST]",
+      error instanceof Error ? error.message : error,
+    );
+    return res.status(500).json({
+      success: false,
+      message: "No se pudo completar la nota de crédito.",
+    });
+  }
+}
+
+function invalidBody(res: NextApiResponse, error: z.ZodError) {
+  return res.status(400).json({
+    success: false,
+    message: error.errors.map((issue) => issue.message).join(", "),
+    code: "CREDIT_NOTE_BODY_INVALID",
+    canStartAgain: true,
+  });
+}
+
+export async function handleGroupCreditNoteCreation(
+  req: NextApiRequest,
+  res: NextApiResponse,
+  scope: { agencyId: number; groupId: number },
+) {
+  const body = bodySchema.safeParse(req.body);
+  if (!body.success) return invalidBody(res, body.error);
+  return issueCreditNote(res, body.data, scope);
+}
 
 /* ================= Handler ================= */
 export default async function handler(
@@ -203,6 +199,11 @@ export default async function handler(
         const fromInt = parseInt(fromStr.replace(/-/g, ""), 10);
         const toInt = parseInt(toStr.replace(/-/g, ""), 10);
 
+        const origin = parseOperationOrigin(req.query.origin);
+        if (!origin)
+          return res
+            .status(400)
+            .json({ success: false, message: "Origen inválido" });
         const creditNotes = await prisma.creditNote.findMany({
           where: {
             AND: [
@@ -214,13 +215,20 @@ export default async function handler(
                 },
               },
               // Solo NC de facturas cuya reserva es de la agencia del usuario
-              { invoice: { booking: { id_agency: auth.id_agency } } },
+              { invoice: invoiceOriginWhere(auth.id_agency, origin) },
             ],
           },
           include: {
             items: true,
             invoice: {
               include: {
+                travelGroup: {
+                  select: {
+                    id_travel_group: true,
+                    agency_travel_group_id: true,
+                    name: true,
+                  },
+                },
                 booking: { include: { titular: true } },
                 client: {
                   select: {
@@ -247,14 +255,7 @@ export default async function handler(
 
           return {
             ...note,
-            public_id:
-              note.agency_credit_note_id != null
-                ? encodePublicId({
-                    t: "credit_note",
-                    a: note.id_agency,
-                    i: note.agency_credit_note_id,
-                  })
-                : null,
+            public_id: creditNotePublicId(note),
             invoice: note.invoice
               ? {
                   ...note.invoice,
@@ -291,10 +292,7 @@ export default async function handler(
             message: "La reserva no pertenece a tu agencia.",
           });
         }
-        const canReadByRole = await canAccessBookingByRole(
-          authUser,
-          booking,
-        );
+        const canReadByRole = await canAccessBookingByRole(authUser, booking);
         if (!canBilling && !canReadByRole) {
           return res
             .status(403)
@@ -310,14 +308,7 @@ export default async function handler(
         });
         const normalized = creditNotes.map((note) => ({
           ...note,
-          public_id:
-            note.agency_credit_note_id != null
-              ? encodePublicId({
-                  t: "credit_note",
-                  a: note.id_agency,
-                  i: note.agency_credit_note_id,
-                })
-              : null,
+          public_id: creditNotePublicId(note),
         }));
         return res.status(200).json({ success: true, creditNotes: normalized });
       }
@@ -336,7 +327,7 @@ export default async function handler(
       const belongs = await prisma.invoice.findFirst({
         where: {
           id_invoice: invoiceId,
-          booking: { id_agency: auth.id_agency },
+          id_agency: auth.id_agency,
         },
         select: {
           id_invoice: true,
@@ -344,33 +335,26 @@ export default async function handler(
         },
       });
       if (!belongs) {
-        return res
-          .status(403)
-          .json({
-            success: false,
-            message: "La factura no pertenece a tu agencia.",
-          });
+        return res.status(403).json({
+          success: false,
+          message: "La factura no pertenece a tu agencia.",
+        });
       }
       const canReadByRole = await canAccessBookingByRole(
         auth,
         belongs.booking ?? { id_user: 0, id_agency: 0 },
       );
       if (!canBilling && !canReadByRole) {
-        return res.status(403).json({ success: false, message: "Sin permisos" });
+        return res
+          .status(403)
+          .json({ success: false, message: "Sin permisos" });
       }
 
       const creditNotes: CreditNoteWithItems[] =
         await listCreditNotes(invoiceId);
       const normalized = creditNotes.map((note) => ({
         ...note,
-        public_id:
-          note.agency_credit_note_id != null
-            ? encodePublicId({
-                t: "credit_note",
-                a: note.id_agency,
-                i: note.agency_credit_note_id,
-              })
-            : null,
+        public_id: creditNotePublicId(note),
       }));
       return res.status(200).json({ success: true, creditNotes: normalized });
     } catch (e) {
@@ -380,15 +364,9 @@ export default async function handler(
     }
   }
 
-  /* ---------- POST ---------- */
   if (req.method === "POST") {
-    const parsedB = bodySchema.safeParse(req.body);
-    if (!parsedB.success) {
-      return res.status(400).json({
-        success: false,
-        message: parsedB.error.errors.map((e) => e.message).join(", "),
-      });
-    }
+    const body = bodySchema.safeParse(req.body);
+    if (!body.success) return invalidBody(res, body.error);
 
     try {
       const auth = await getUserFromAuth(req);
@@ -401,83 +379,44 @@ export default async function handler(
         auth.id_agency,
         auth.id_user,
       );
-      const canBilling = canAccessBookingComponent(
-        auth.role,
-        bookingGrants,
-        "billing",
-      );
-      if (!canBilling) {
-        return res.status(403).json({ success: false, message: "Sin permisos" });
-      }
-
-      // seguridad: la NC solo se crea sobre una factura de la misma agencia
-      const invoiceOk = await prisma.invoice.findFirst({
-        where: {
-          id_invoice: parsedB.data.invoiceId,
-          booking: { id_agency: auth.id_agency },
-        },
-        select: { id_invoice: true },
-      });
-      if (!invoiceOk) {
+      if (!canAccessBookingComponent(auth.role, bookingGrants, "billing")) {
         return res
           .status(403)
-          .json({
-            success: false,
-            message: "La factura no pertenece a tu agencia.",
-          });
+          .json({ success: false, message: "Sin permisos" });
       }
 
-      await refreshIssuerRegime(auth.id_agency);
-      const issuer = await prisma.agencyArcaConfig.findUnique({
-        where: { agencyId: auth.id_agency },
-        select: { status: true, taxRegime: true, observedTaxRegime: true, taxRegimeCheckedAt: true, authorizedServices: true },
+      const invoice = await prisma.invoice.findFirst({
+        where: { id_invoice: body.data.invoiceId, id_agency: auth.id_agency },
+        select: { travel_group_id: true },
       });
-      const stale = issuer?.authorizedServices.includes("ws_sr_constancia_inscripcion") &&
-        (!issuer.taxRegimeCheckedAt || Date.now() - issuer.taxRegimeCheckedAt.getTime() >= 24 * 60 * 60 * 1000);
-      if (issuer?.status === "disconnected" || issuer?.status === "error" || stale || issuer?.taxRegime === "mono" ||
-          (issuer?.taxRegime && issuer.observedTaxRegime && issuer.taxRegime !== issuer.observedTaxRegime)) {
-        return res.status(409).json({
+      if (!invoice) {
+        return res.status(403).json({
           success: false,
-          message: "El régimen fiscal actual no permite emitir esta nota de crédito automáticamente. Revisá la conexión ARCA o solicitá asistencia para corregir el comprobante histórico.",
+          message: "La factura no pertenece a tu agencia.",
         });
       }
-
-      const { invoiceId, tipoNota, exchangeRate, invoiceDate, manualTotals } =
-        parsedB.data;
-
-      // Pasamos el req para inicializar AFIP con la agencia correcta
-      const result = await createCreditNote(req, {
-        invoiceId,
-        tipoNota: tipoNota as 3 | 8,
-        exchangeRate,
-        invoiceDate,
-        manualTotals,
-      });
-
-      if (!result.success) {
-        return res
-          .status(400)
-          .json({ success: false, message: result.message });
+      if (invoice.travel_group_id != null) {
+        const ctx = await requireGroupFinanceContext(req, res, {
+          operation: "billing",
+          write: true,
+          groupId: invoice.travel_group_id,
+        });
+        if (!ctx) return;
+        return issueCreditNote(res, body.data, {
+          agencyId: ctx.auth.id_agency,
+          groupId: ctx.group.id_travel_group,
+        });
       }
-      const public_id =
-        result.creditNote?.agency_credit_note_id != null
-          ? encodePublicId({
-              t: "credit_note",
-              a: result.creditNote.id_agency,
-              i: result.creditNote.agency_credit_note_id,
-            })
-          : null;
-      return res.status(201).json({
-        success: true,
-        creditNote: result.creditNote
-          ? { ...result.creditNote, public_id }
-          : result.creditNote,
-        items: result.items,
+      return issueCreditNote(res, body.data, { agencyId: auth.id_agency });
+    } catch (error) {
+      console.error(
+        "[credit-notes][POST]",
+        error instanceof Error ? error.message : error,
+      );
+      return res.status(500).json({
+        success: false,
+        message: "No se pudo completar la nota de crédito.",
       });
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : "Error interno";
-      console.error("[credit-notes][POST]", msg);
-      return res.status(500).json({ success: false, message: msg });
     }
   }
 

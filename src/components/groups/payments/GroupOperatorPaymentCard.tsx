@@ -7,6 +7,16 @@ import Spinner from "@/components/Spinner";
 import { formatDateInBuenosAires } from "@/lib/buenosAiresDate";
 import { authFetch } from "@/utils/authFetch";
 import { responseErrorMessage } from "@/utils/httpError";
+import type {
+  GroupOperatorPaymentAllocation,
+  GroupOperatorPaymentLine,
+} from "@/lib/groups/operatorPaymentsValidation";
+
+export type GroupPaymentExcess = {
+  status: "credited" | "pending" | "historical";
+  amount: number;
+  currency: string;
+};
 
 export type OperatorLite = { id_operator: number; name: string | null };
 export type UserLite = {
@@ -29,11 +39,13 @@ export type InvestmentItem = {
   context_id?: number | null;
   booking_id?: number | null;
   serviceIds?: number[] | null;
-  allocations?: Array<{
-    service_id?: number | string | null;
-    service_currency?: string | null;
-    amount_service?: number | string | null;
-  }> | null;
+  allocations?: GroupOperatorPaymentAllocation[] | null;
+  payments?: GroupOperatorPaymentLine[];
+  payment_fee_amount?: number;
+  excess_managed?: boolean;
+  excess_action?: "carry" | "credit_entry";
+  excess_missing_account_action?: "carry" | "block" | "create";
+  excess?: GroupPaymentExcess | null;
   context?: { id_context: number; agency_context_id?: number | null } | null;
   booking?: { id_booking: number; agency_booking_id?: number | null } | null;
   operator?: OperatorLite | null;
@@ -254,7 +266,10 @@ function GroupOperatorPaymentCard({
       toast.error("Sesión expirada. Volvé a iniciar sesión.");
       return;
     }
-    if (!confirm("¿Seguro querés eliminar este pago al operador?")) return;
+    const confirmation = item.excess?.status === "credited"
+      ? "¿Querés eliminar este pago y revertir su saldo a favor en Cuentas Corrientes?"
+      : "¿Seguro querés eliminar este pago al operador?";
+    if (!confirm(confirmation)) return;
 
     setLoadingDelete(true);
     try {
@@ -394,6 +409,20 @@ function GroupOperatorPaymentCard({
 
       <section className="flex flex-col gap-2">
         {serviceDetailCard}
+        {item.excess && (
+          <div className={metaItemClass}>
+            <p className="text-[10px] uppercase tracking-wide text-slate-500 dark:text-slate-400">
+              {item.excess.status === "credited"
+                ? "Saldo a favor en Cuentas Corrientes"
+                : item.excess.status === "historical"
+                  ? "Excedente histórico sin asiento"
+                  : "Excedente pendiente de acreditar"}
+            </p>
+            <p className="mt-1 text-[13px] font-medium tabular-nums md:text-sm">
+              {fmtMoney(item.excess.amount, item.excess.currency)}
+            </p>
+          </div>
+        )}
         <div className={metaItemClass}>
           <p className="text-[10px] uppercase tracking-wide text-slate-500 dark:text-slate-400">
             Concepto

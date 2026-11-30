@@ -1,5 +1,7 @@
 // src/app/cashbox/page.tsx
 "use client";
+import OperationOriginSelect from "@/components/finance/OperationOriginSelect";
+import { cashMovementOrigin, type OperationOrigin } from "@/lib/operationOrigin";
 
 import { useState, useEffect, useCallback, useMemo } from "react";
 import ProtectedRoute from "@/components/ProtectedRoute";
@@ -280,6 +282,7 @@ export default function CashboxPage() {
 
   // Filtros locales para tabla
   const [filterCurrency, setFilterCurrency] = useState<string>("ALL");
+  const [filterOrigin,setFilterOrigin] = useState<OperationOrigin>("all");
   const [filterType, setFilterType] = useState<MovementKind | "ALL">("ALL");
   const [filterPaymentMethod, setFilterPaymentMethod] = useState<string>("ALL");
   const [filterAccount, setFilterAccount] = useState<string>("ALL");
@@ -536,6 +539,7 @@ export default function CashboxPage() {
    * ------------------------------ */
   const filteredMovements = useMemo(() => {
     return movements.filter((m) => {
+      if (filterOrigin !== "all" && cashMovementOrigin(m.id) !== filterOrigin) return false;
       // Sólo queremos ingresos y egresos en la tabla de movimientos
       if (m.type !== "income" && m.type !== "expense") {
         return false;
@@ -575,6 +579,7 @@ export default function CashboxPage() {
     });
   }, [
     movements,
+    filterOrigin,
     filterCurrency,
     filterType,
     filterPaymentMethod,
@@ -1123,6 +1128,7 @@ export default function CashboxPage() {
                     </p>
                   </div>
                   <div className="flex items-center gap-2">
+                    <OperationOriginSelect value={filterOrigin} onChange={setFilterOrigin} />
                     <ExportSheetButton
                       onClick={downloadCSV}
                       loading={exportingCsv}

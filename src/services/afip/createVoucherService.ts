@@ -5,6 +5,7 @@ import {
   getAgencyCUITFromRequest,
   getAgencyIdFromRequest,
   type AfipClient,
+  type AfipIssuanceSession,
 } from "@/services/afip/afipConfig";
 import { resolveSalesPoint } from "@/services/afip/salesPoints";
 import qrcode from "qrcode";
@@ -14,18 +15,24 @@ import {
   type ManualTotalsInput,
 } from "@/services/afip/manualTotals";
 import prisma from "@/lib/prisma";
-import { toDateKeyInBuenosAires } from "@/lib/buenosAiresDate";
+import { isDateKey, todayDateKeyInBuenosAires, toDateKeyInBuenosAires } from "@/lib/buenosAiresDate";
+import { getInvoiceCae } from "@/utils/invoiceFiscalAuthorization";
 
 /** ---------------- Tipos ---------------- */
 interface VoucherResponse {
   success: boolean;
   message: string;
+  rejected?: boolean;
+  occupiedBeforeSubmission?: boolean;
   details?: Prisma.JsonObject;
   qrBase64?: string;
 }
 
 export interface VoucherLifecycleHooks {
+  agencyId?: number;
+  session?: AfipIssuanceSession;
   onPrepared?: (voucherData: Prisma.JsonObject) => Promise<void>;
+  onSubmitting?: () => Promise<void>;
   onAuthorized?: (details: Prisma.JsonObject) => Promise<void>;
 }
 
@@ -64,7 +71,7 @@ function sameMoney(
 ): boolean {
   const a = Number(left);
   const b = Number(right);
-  return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= 0.01;
+  return Number.isFinite(a) && Number.isFinite(b) && Math.round(a * 100) === Math.round(b * 100);
 }
 
 function sameNumberWhenReturned(
@@ -96,6 +103,10 @@ function voucherMatchesPrepared(
         .trim()
         .toUpperCase() &&
     sameMoney(prepared.ImpTotal, existing.ImpTotal) &&
+    sameNumberWhenReturned(prepared, existing, "PtoVta") &&
+    sameNumberWhenReturned(prepared, existing, "CbteTipo") &&
+    sameNumberWhenReturned(prepared, existing, "CbteDesde") &&
+    sameNumberWhenReturned(prepared, existing, "CbteHasta") &&
     sameNumberWhenReturned(prepared, existing, "Concepto") &&
     sameNumberWhenReturned(prepared, existing, "FchServDesde") &&
     sameNumberWhenReturned(prepared, existing, "FchServHasta") &&
@@ -113,16 +124,23 @@ function voucherMatchesPrepared(
   );
 }
 
+function voucherDate(value: unknown): string {
+  return String(value ?? "").trim().replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3");
+}
+
+function readAuthorization(caeValue: unknown, expiryValue: unknown) {
+  const CAE = getInvoiceCae({ voucherData: { CAE: caeValue } });
+  const CAEFchVto = voucherDate(expiryValue);
+  return CAE && isDateKey(CAEFchVto) ? { CAE, CAEFchVto } : null;
+}
+
 async function generateVoucherQrBase64(
   agencyCUIT: number,
   details: Prisma.JsonObject,
-  qrDate?: string,
 ): Promise<string> {
-  const authorizationCode =
-    details.CAE ?? details.CodAutorizacion ?? details.CodAut;
   const qrPayload = {
     ver: 1,
-    fecha: qrDate ?? String(details.CbteFch ?? ""),
+    fecha: voucherDate(details.CbteFch),
     cuit: agencyCUIT,
     ptoVta: Number(details.PtoVta),
     tipoCmp: Number(details.CbteTipo),
@@ -133,15 +151,19 @@ async function generateVoucherQrBase64(
     tipoDocRec: Number(details.DocTipo),
     nroDocRec: Number(details.DocNro),
     tipoCodAut: "E",
-    codAut: Number(authorizationCode),
+    codAut: Number(details.CAE),
   };
 
-  if (!qrPayload.fecha || !Number.isFinite(qrPayload.codAut)) {
+  if (
+    !isDateKey(qrPayload.fecha) ||
+    !/^\d{11}$/.test(String(agencyCUIT)) ||
+    !readAuthorization(details.CAE, details.CAEFchVto)
+  ) {
     throw new Error("No se pudo reconstruir el QR del comprobante autorizado.");
   }
 
   return qrcode.toDataURL(
-    `https://www.afip.gob.ar/fe/qr/?p=${Buffer.from(
+    `https://www.arca.gob.ar/fe/qr/?p=${Buffer.from(
       JSON.stringify(qrPayload),
     ).toString("base64")}`,
   );
@@ -150,6 +172,7 @@ async function generateVoucherQrBase64(
 export async function recoverPreparedVoucherService(
   req: NextApiRequest,
   prepared: Prisma.JsonObject,
+  session?: AfipIssuanceSession,
 ): Promise<VoucherRecoveryResponse> {
   try {
     const ptoVta = jsonNumber(prepared.PtoVta);
@@ -169,23 +192,18 @@ export async function recoverPreparedVoucherService(
       };
     }
 
-    const afipClient = await getAfipFromRequest(req);
-    let existing: Record<string, unknown> | null = null;
-    try {
-      existing = (await afipClient.ElectronicBilling.getVoucherInfo(
-        voucherNumber,
-        ptoVta,
-        cbteTipo,
-      )) as Record<string, unknown> | null;
-    } catch {
-      existing = null;
-    }
+    const afipClient = session?.client ?? await getAfipFromRequest(req);
+    const existing = (await afipClient.ElectronicBilling.getVoucherInfo(
+      voucherNumber,
+      ptoVta,
+      cbteTipo,
+    )) as Record<string, unknown> | null;
 
-    if (!existing) {
+    if (existing === null) {
       const lastVoucher = Number(
         await afipClient.ElectronicBilling.getLastVoucher(ptoVta, cbteTipo),
       );
-      if (Number.isFinite(lastVoucher) && lastVoucher < voucherNumber) {
+      if (Number.isInteger(lastVoucher) && lastVoucher === voucherNumber - 1) {
         return { status: "NOT_FOUND" };
       }
       return {
@@ -195,7 +213,13 @@ export async function recoverPreparedVoucherService(
       };
     }
 
-    if (!voucherMatchesPrepared(prepared, existing)) {
+    if (
+      !existing ||
+      !voucherMatchesPrepared(prepared, existing) ||
+      (existing.Resultado != null && existing.Resultado !== "A") ||
+      (existing.EmisionTipo != null && existing.EmisionTipo !== "CAE") ||
+      (session && existing.Cuit != null && String(existing.Cuit) !== session.issuer.cuit)
+    ) {
       return {
         status: "CONFLICT",
         message:
@@ -203,28 +227,19 @@ export async function recoverPreparedVoucherService(
       };
     }
 
-    const details: Prisma.JsonObject = {
-      ...prepared,
-      ...(existing as Prisma.JsonObject),
-      PtoVta: ptoVta,
-      CbteTipo: cbteTipo,
-      CbteDesde: voucherNumber,
-      CbteHasta: voucherNumber,
-      CAE: String(
-        existing.CAE ?? existing.CodAutorizacion ?? existing.CodAut ?? "",
-      ),
-      CAEFchVto: String(
-        existing.CAEFchVto ?? existing.FchVto ?? existing.FchVtoCAE ?? "",
-      ),
-    };
-    if (!details.CAE) {
+    const authorization = readAuthorization(
+      existing.CodAutorizacion ?? existing.CAE ?? existing.CodAut,
+      existing.FchVto ?? existing.CAEFchVto ?? existing.FchVtoCAE,
+    );
+    if (!authorization) {
       return {
         status: "ERROR",
-        message: "ARCA devolvió el comprobante sin código de autorización.",
+        message: "ARCA devolvió el comprobante sin un CAE y vencimiento válidos.",
       };
     }
 
-    const agencyCUIT = await getAgencyCUITFromRequest(req);
+    const details: Prisma.JsonObject = { ...prepared, ...authorization, Resultado: "A" };
+    const agencyCUIT = session ? Number(session.issuer.cuit) : await getAgencyCUITFromRequest(req);
     const qrBase64 = await generateVoucherQrBase64(agencyCUIT, details);
     return { status: "AUTHORIZED", details, qrBase64 };
   } catch (error) {
@@ -233,6 +248,92 @@ export async function recoverPreparedVoucherService(
       message: error instanceof Error ? error.message : String(error),
     };
   }
+}
+
+/** Reconcile exact identity before resending the same durable WSFE payload. */
+export async function submitPreparedInvoiceVoucher(
+  req: NextApiRequest,
+  session: AfipIssuanceSession,
+  prepared: Prisma.JsonObject,
+  initialSubmission = false,
+  beforeSubmit?: () => Promise<void>,
+): Promise<VoucherResponse> {
+  const prior = await recoverPreparedVoucherService(req, prepared, session);
+  if (prior.status === "AUTHORIZED" && !initialSubmission) {
+    return { success: true, message: "Factura recuperada.", ...prior };
+  }
+  if (prior.status === "AUTHORIZED" || (initialSubmission && prior.status === "CONFLICT")) {
+    return {
+      success: false,
+      occupiedBeforeSubmission: true,
+      message: "El número reservado en ARCA ya está ocupado. Iniciá un nuevo intento para obtener la numeración actual.",
+    };
+  }
+  if (prior.status !== "NOT_FOUND") {
+    return { success: false, message: prior.message };
+  }
+  if (!session.submitInvoice) {
+    return { success: false, message: "Falta el servicio de emisión de facturas de ARCA." };
+  }
+
+  await beforeSubmit?.();
+  const raw = await session.submitInvoice(prepared) as {
+    FECAESolicitarResult?: {
+      FeCabResp?: Record<string, unknown>;
+      FeDetResp?: { FECAEDetResponse?: unknown };
+    };
+  };
+  const result = raw?.FECAESolicitarResult;
+  const header = result?.FeCabResp;
+  const rows = result?.FeDetResp?.FECAEDetResponse;
+  const [detail, extra] = (Array.isArray(rows) ? rows : [rows]) as Record<string, unknown>[];
+  if (
+    !header || !detail || extra ||
+    String(header.Cuit) !== session.issuer.cuit ||
+    Number(header.CantReg) !== 1 ||
+    Number(header.PtoVta) !== Number(prepared.PtoVta) ||
+    Number(header.CbteTipo) !== Number(prepared.CbteTipo) ||
+    Number(detail.CbteDesde) !== Number(prepared.CbteDesde) ||
+    Number(detail.CbteHasta) !== Number(prepared.CbteHasta) ||
+    !sameNumberWhenReturned(prepared, detail, "DocTipo") ||
+    !sameNumberWhenReturned(prepared, detail, "DocNro") ||
+    !sameNumberWhenReturned(prepared, detail, "CbteFch")
+  ) {
+    return { success: false, message: "ARCA no confirmó la identidad del comprobante. Recuperá el intento." };
+  }
+
+  if (header.Resultado === "A" && detail.Resultado === "A" && header.Reproceso === "N") {
+    const authorization = readAuthorization(detail.CAE, detail.CAEFchVto);
+    if (!authorization) {
+      return { success: false, message: "ARCA no confirmó un CAE y vencimiento válidos. Recuperá el intento." };
+    }
+    const details: Prisma.JsonObject = { ...prepared, ...authorization, Resultado: "A" };
+    const qrBase64 = await generateVoucherQrBase64(Number(session.issuer.cuit), details);
+    return { success: true, message: "Factura autorizada.", details, qrBase64 };
+  }
+
+  const confirmed = await recoverPreparedVoucherService(req, prepared, session);
+  if (confirmed.status === "AUTHORIZED") {
+    return { success: true, message: "Factura recuperada.", ...confirmed };
+  }
+  if (
+    confirmed.status === "NOT_FOUND" && header.Resultado === "R" &&
+    detail.Resultado === "R" && /^0*$/.test(String(detail.CAE ?? "").trim())
+  ) {
+    const obs = (detail.Observaciones as { Obs?: { Msg?: string } | { Msg?: string }[] } | undefined)?.Obs;
+    const messages = (Array.isArray(obs) ? obs : [obs]).flatMap((item) => item?.Msg ? [item.Msg] : []);
+    return {
+      success: false,
+      rejected: true,
+      message: messages.join(" · ") || "ARCA rechazó el comprobante.",
+    };
+  }
+  return {
+    success: false,
+    message: confirmed.status === "NOT_FOUND"
+      ? "ARCA no confirmó la autorización. Recuperá el intento más tarde."
+      : confirmed.message,
+  };
 }
 
 function splitZeroVatEntries(entries: IVAEntry[]): {
@@ -327,6 +428,7 @@ async function getValidExchangeRate(
   client: AfipClient,
   currency: string,
   startDate: Date,
+  testing: boolean,
 ): Promise<number> {
   const date = new Date(startDate);
   for (let i = 0; i < 5; i++) {
@@ -349,7 +451,7 @@ async function getValidExchangeRate(
     date.setDate(date.getDate() - 1);
   }
 
-  if (process.env.AFIP_ENV === "testing") {
+  if (testing) {
     console.warn("[createVoucherService] Testing mode: defaulting rate to 1");
     return 1;
   }
@@ -387,8 +489,9 @@ export async function createVoucherService(
 ): Promise<VoucherResponse> {
   try {
     // 1) Resolver AFIP según la agencia del usuario + CUIT real de esa agencia
-    const afipClient = await getAfipFromRequest(req);
-    const agencyCUIT = await getAgencyCUITFromRequest(req);
+    const { session } = lifecycle ?? {};
+    const afipClient = session?.client ?? await getAfipFromRequest(req);
+    const agencyCUIT = session ? Number(session.issuer.cuit) : await getAgencyCUITFromRequest(req);
 
     let adjustedTotal = 0;
     let totalIVA = 0;
@@ -558,7 +661,7 @@ export async function createVoucherService(
       throw new Error("AFIP no disponible");
     }
 
-    const agencyId = await getAgencyIdFromRequest(req);
+    const agencyId = lifecycle?.agencyId ?? await getAgencyIdFromRequest(req);
     const pref = await prisma.agencyArcaConfig.findUnique({
       where: { agencyId },
       select: { selectedSalesPoint: true },
@@ -594,11 +697,7 @@ export async function createVoucherService(
     const lastDate = lastInfo ? parseInt(String(lastInfo.CbteFch), 10) : null;
 
     // 5) Fechas
-    const now = new Date();
-    const yyyy = now.getFullYear();
-    const mm = String(now.getMonth() + 1).padStart(2, "0");
-    const dd = String(now.getDate()).padStart(2, "0");
-    const todayStrFallback = `${yyyy}${mm}${dd}`;
+    const todayStrFallback = todayDateKeyInBuenosAires().replace(/-/g, "");
 
     const cbteFch = invoiceDate
       ? parseInt(invoiceDate.replace(/-/g, ""), 10)
@@ -616,6 +715,7 @@ export async function createVoucherService(
             afipClient,
             currency,
             new Date(Date.now() - 86400000),
+            session ? session.issuer.environment === "testing" : process.env.AFIP_ENV === "testing",
           )));
 
     const fmt = (d: Date) =>
@@ -655,24 +755,20 @@ export async function createVoucherService(
 
     await lifecycle?.onPrepared?.(voucherData);
 
-    const created =
-      await afipClient.ElectronicBilling.createVoucher(voucherData);
-    if (!created.CAE) {
-      return { success: false, message: "CAE no devuelto" };
+    if (session) {
+      return await submitPreparedInvoiceVoucher(req, session, voucherData, true, lifecycle?.onSubmitting);
     }
 
-    const details = { ...voucherData, ...created } as Prisma.JsonObject;
-    await lifecycle?.onAuthorized?.(details);
+    const created =
+      await afipClient.ElectronicBilling.createVoucher(voucherData);
+    const authorization = readAuthorization(created.CAE, created.CAEFchVto);
+    if (!authorization || (created.Resultado != null && created.Resultado !== "A")) {
+      return { success: false, message: "ARCA no devolvió un CAE válido." };
+    }
 
-    // 7) QR con CUIT de la agencia del usuario (resuelto desde DB)
-    const qrFecha = invoiceDate
-      ? invoiceDate.replace(/-/g, "")
-      : todayStrFallback;
-    const qrBase64 = await generateVoucherQrBase64(
-      agencyCUIT,
-      details,
-      qrFecha,
-    );
+    const details = { ...voucherData, ...authorization, Resultado: "A" } as Prisma.JsonObject;
+    await lifecycle?.onAuthorized?.(details);
+    const qrBase64 = await generateVoucherQrBase64(agencyCUIT, details);
 
     return {
       success: true,

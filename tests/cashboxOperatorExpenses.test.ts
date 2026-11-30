@@ -303,4 +303,21 @@ describe("cashbox operator expenses", () => {
       }),
     );
   });
+
+  it("keeps split group operator payments in their individual accounts without changing their total", async () => {
+    const {default:handler} = await import("@/pages/api/cashbox");
+    prismaMock.travelGroupOperatorPayment.findMany.mockResolvedValue([{...groupOperatorPayment,payload:{payments:[
+      {amount:3000,payment_currency:"ARS",payment_method:"Transferencia",account:"Banco"},
+      {amount:1200,payment_currency:"ARS",payment_method:"Efectivo",account:"Caja"},
+    ]}}]);
+    const res = createResponse();
+    await handler({method:"GET",query:{year:"2026",month:"4"},cookies:{token:"token"},headers:{}} as never,res as never);
+    const data = (res.body as {data:{movements:Array<{id:string;amount:number;account:string}>}}).data;
+    const groupPayments = data.movements.filter(row=>row.id.startsWith("group_operator_payment:"));
+    expect(groupPayments).toHaveLength(2);
+    expect(groupPayments).toEqual(expect.arrayContaining([
+      expect.objectContaining({amount:3000,account:"Banco"}),expect.objectContaining({amount:1200,account:"Caja"}),
+    ]));
+    expect(groupPayments.reduce((sum,row)=>sum+row.amount,0)).toBe(4200);
+  });
 });

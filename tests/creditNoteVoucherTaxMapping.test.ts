@@ -1,55 +1,20 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { NextApiRequest } from "next";
+import type { AfipClient } from "@/services/afip/afipConfig";
+import {
+  prepareCreditNoteVoucher,
+  type CreditNoteVoucherContext,
+} from "@/services/afip/creditNoteService";
 
-const mocks = vi.hoisted(() => {
-  const afipClient = {
-    ElectronicBilling: {
-      getServerStatus: vi.fn(),
-      getLastVoucher: vi.fn(),
-      getVoucherInfo: vi.fn(),
-      createVoucher: vi.fn(),
-      executeRequest: vi.fn(),
-    },
-  };
-
-  return {
-    afipClient,
-    getAfipFromRequest: vi.fn(),
-    getAgencyCUITFromRequest: vi.fn(),
-    getAgencyIdFromRequest: vi.fn(),
-    resolveSalesPoint: vi.fn(),
-    agencyArcaConfigFindUnique: vi.fn(),
-    qrToDataUrl: vi.fn(),
-  };
-});
-
-vi.mock("@/services/afip/afipConfig", () => ({
-  getAfipFromRequest: mocks.getAfipFromRequest,
-  getAgencyCUITFromRequest: mocks.getAgencyCUITFromRequest,
-  getAgencyIdFromRequest: mocks.getAgencyIdFromRequest,
-}));
-
-vi.mock("@/services/afip/salesPoints", () => ({
-  resolveSalesPoint: mocks.resolveSalesPoint,
-}));
-
-vi.mock("@/lib/prisma", () => ({
-  default: {
-    agencyArcaConfig: {
-      findUnique: mocks.agencyArcaConfigFindUnique,
-    },
-  },
-}));
-
-vi.mock("qrcode", () => ({
-  default: {
-    toDataURL: mocks.qrToDataUrl,
-  },
-}));
-
-import { createCreditNoteVoucher } from "@/services/afip/creditNoteService";
-
-const reqStub = {} as unknown as NextApiRequest;
+const getLastVoucher = vi.fn();
+const getVoucherInfo = vi.fn();
+const context: CreditNoteVoucherContext = {
+  client: {
+    ElectronicBilling: { getLastVoucher, getVoucherInfo },
+  } as unknown as AfipClient,
+  issuer: { cuit: "20401234567", environment: "testing" },
+  salesPoint: 3,
+  submitCreditNote: vi.fn(),
+};
 
 function detail(overrides: Record<string, unknown> = {}) {
   return {
@@ -70,35 +35,16 @@ function detail(overrides: Record<string, unknown> = {}) {
   };
 }
 
-describe("createCreditNoteVoucher tax mapping", () => {
+describe("credit-note voucher tax mapping", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-
-    mocks.getAfipFromRequest.mockResolvedValue(mocks.afipClient);
-    mocks.getAgencyCUITFromRequest.mockResolvedValue(20401234567);
-    mocks.getAgencyIdFromRequest.mockResolvedValue(10);
-    mocks.resolveSalesPoint.mockResolvedValue(3);
-    mocks.agencyArcaConfigFindUnique.mockResolvedValue({ selectedSalesPoint: null });
-    mocks.qrToDataUrl.mockResolvedValue("data:image/png;base64,qr");
-
-    mocks.afipClient.ElectronicBilling.getServerStatus.mockResolvedValue({
-      AppServer: "OK",
-      DbServer: "OK",
-      AuthServer: "OK",
-    });
-    mocks.afipClient.ElectronicBilling.getLastVoucher.mockResolvedValue(44);
-    mocks.afipClient.ElectronicBilling.getVoucherInfo.mockResolvedValue({
-      CbteFch: "20260501",
-    });
-    mocks.afipClient.ElectronicBilling.createVoucher.mockResolvedValue({
-      CAE: "12345678901234",
-      CAEFchVto: "20260531",
-    });
+    getLastVoucher.mockResolvedValue(44);
+    getVoucherInfo.mockResolvedValue({ CbteFch: "20260501" });
   });
 
   it("keeps regular taxed breakdown in IVA and neto gravado", async () => {
-    const response = await createCreditNoteVoucher(
-      reqStub,
+    const payload = await prepareCreditNoteVoucher(
+      context,
       8,
       "12345678",
       96,
@@ -107,10 +53,8 @@ describe("createCreditNoteVoucher tax mapping", () => {
       undefined,
       "2026-05-10",
       [{ Tipo: 6, PtoVta: 3, Nro: 100 }],
+      [],
     );
-
-    expect(response.success).toBe(true);
-    const payload = mocks.afipClient.ElectronicBilling.createVoucher.mock.calls[0][0];
     expect(payload.ImpTotal).toBe(1210);
     expect(payload.ImpNeto).toBe(1000);
     expect(payload.ImpIVA).toBe(210);
@@ -120,8 +64,8 @@ describe("createCreditNoteVoucher tax mapping", () => {
   });
 
   it("moves zero-IVA legacy base to ImpOpEx instead of IVA list", async () => {
-    const response = await createCreditNoteVoucher(
-      reqStub,
+    const payload = await prepareCreditNoteVoucher(
+      context,
       8,
       "12345678",
       96,
@@ -130,10 +74,8 @@ describe("createCreditNoteVoucher tax mapping", () => {
       undefined,
       "2026-05-10",
       [{ Tipo: 6, PtoVta: 3, Nro: 100 }],
+      [],
     );
-
-    expect(response.success).toBe(true);
-    const payload = mocks.afipClient.ElectronicBilling.createVoucher.mock.calls[0][0];
     expect(payload.ImpTotal).toBe(1000);
     expect(payload.ImpNeto).toBe(0);
     expect(payload.ImpIVA).toBe(0);
@@ -143,8 +85,8 @@ describe("createCreditNoteVoucher tax mapping", () => {
   });
 
   it("splits no gravado and exento into their dedicated AFIP fields", async () => {
-    const response = await createCreditNoteVoucher(
-      reqStub,
+    const payload = await prepareCreditNoteVoucher(
+      context,
       8,
       "12345678",
       96,
@@ -153,10 +95,8 @@ describe("createCreditNoteVoucher tax mapping", () => {
       undefined,
       "2026-05-10",
       [{ Tipo: 6, PtoVta: 3, Nro: 100 }],
+      [],
     );
-
-    expect(response.success).toBe(true);
-    const payload = mocks.afipClient.ElectronicBilling.createVoucher.mock.calls[0][0];
     expect(payload.ImpTotal).toBe(1200);
     expect(payload.ImpNeto).toBe(0);
     expect(payload.ImpIVA).toBe(0);
@@ -166,8 +106,8 @@ describe("createCreditNoteVoucher tax mapping", () => {
   });
 
   it("maps mixed gravado + exento into IVA taxable lines plus ImpOpEx", async () => {
-    const response = await createCreditNoteVoucher(
-      reqStub,
+    const payload = await prepareCreditNoteVoucher(
+      context,
       8,
       "12345678",
       96,
@@ -176,10 +116,8 @@ describe("createCreditNoteVoucher tax mapping", () => {
       undefined,
       "2026-05-10",
       [{ Tipo: 6, PtoVta: 3, Nro: 100 }],
+      [],
     );
-
-    expect(response.success).toBe(true);
-    const payload = mocks.afipClient.ElectronicBilling.createVoucher.mock.calls[0][0];
     expect(payload.ImpTotal).toBe(6560);
     expect(payload.ImpNeto).toBe(1044.35);
     expect(payload.ImpIVA).toBe(219.31);

@@ -178,6 +178,16 @@ export default async function handler(
   if (existing.id_agency !== auth.id_agency) {
     return res.status(403).json({ error: "No autorizado para esta agencia." });
   }
+  if (existing.travel_group_receipt_id && (req.method === "PUT" || req.method === "DELETE")) {
+    return res.status(409).json({
+      error: "Editá o eliminá el recibo desde la grupal para modificar este movimiento.",
+    });
+  }
+  if (existing.travel_group_operator_payment_id && (req.method === "PUT" || req.method === "DELETE")) {
+    return res.status(409).json({
+      error: "Editá o eliminá el pago desde la grupal para modificar este movimiento.",
+    });
+  }
 
   // ========= GET /api/credit/entry/:id =========
   if (req.method === "GET") {
@@ -195,6 +205,12 @@ export default async function handler(
           },
           booking: { select: { id_booking: true, details: true } },
           receipt: { select: { id_receipt: true, receipt_number: true } },
+          travelGroupReceipt: {
+            select: { travel_group_id: true, travel_group_passenger_id: true, agency_travel_group_receipt_id: true },
+          },
+          travelGroupOperatorPayment: {
+            select: { travel_group_id: true, agency_travel_group_operator_payment_id: true },
+          },
           investment: { select: { id_investment: true, description: true } },
           operatorDue: { select: { id_due: true, concept: true } },
           createdBy: {
@@ -284,22 +300,15 @@ export default async function handler(
           });
           if (!before) throw new Error("Movimiento inexistente (TX).");
 
-          const acc = await tx.creditAccount.findUnique({
-            where: { id_credit_account: before.account_id },
-            select: { balance: true },
-          });
-          if (!acc) throw new Error("Cuenta inexistente (TX).");
-
           const oldSign = signForDocType(before.doc_type);
           const newSign = signForDocType(data.doc_type ?? before.doc_type);
           if (oldSign !== newSign) {
             const amt = new Prisma.Decimal(before.amount);
             // diff = (nuevo efecto) - (efecto previo)
             const diff = amt.mul(newSign).minus(amt.mul(oldSign));
-            const next = acc.balance.add(diff);
             await tx.creditAccount.update({
               where: { id_credit_account: before.account_id },
-              data: { balance: next },
+              data: { balance: { increment: diff } },
             });
           }
         }
@@ -394,20 +403,13 @@ export default async function handler(
           throw new Error("No autorizado para esta agencia.");
         }
 
-        const account = await tx.creditAccount.findUnique({
-          where: { id_credit_account: entry.account_id },
-          select: { balance: true },
-        });
-        if (!account) throw new Error("Cuenta no encontrada.");
-
         // Se revierte el efecto aplicado en el alta:
         // balance nuevo = balance actual - (signo(doc_type) * amount)
         const delta = deltaDecimal(Number(entry.amount), entry.doc_type);
-        const next = account.balance.minus(delta);
 
         await tx.creditAccount.update({
           where: { id_credit_account: entry.account_id },
-          data: { balance: next },
+          data: { balance: { decrement: delta } },
         });
 
         return tx.creditEntry.delete({ where: { id_entry: entryId } });

@@ -13,6 +13,7 @@ import {
 } from "@/lib/bookingVisibility";
 import { canAccessBookingComponent, normalizeRole } from "@/utils/permissions";
 import { normalizeCommissionOverrides } from "@/utils/commissionOverrides";
+import { commissionRuleOrder } from "@/lib/earnings/commissionRules";
 
 /* ================== Tipos ================== */
 type DecodedUser = {
@@ -318,22 +319,15 @@ async function normalizeAndValidateCommissionOverrides(args: {
     return { value: null };
   }
 
-  const ruleSets = await prisma.commissionRuleSet.findMany({
+  const chosen = await prisma.commissionRuleSet.findFirst({
     where: {
       id_agency: authAgencyId,
       owner_user_id: existing.id_user,
+      valid_from: { lte: existing.creation_date },
     },
     include: { shares: true },
-    orderBy: { valid_from: "asc" },
+    orderBy: commissionRuleOrder,
   });
-
-  const createdAt = existing.creation_date;
-  let chosen: (typeof ruleSets)[number] | null = ruleSets[0] ?? null;
-  for (const r of ruleSets) {
-    if (r.valid_from <= createdAt) chosen = r;
-    else break;
-  }
-  if (chosen && chosen.valid_from > createdAt) chosen = null;
 
   const leaderIds = (chosen?.shares || []).map((s) =>
     Number(s.beneficiary_user_id),

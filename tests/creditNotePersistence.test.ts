@@ -1,139 +1,137 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { NextApiRequest } from "next";
 
 const mocks = vi.hoisted(() => {
-  const transactionClient = {
-    creditNote: { create: vi.fn() },
-    creditNoteItem: { create: vi.fn() },
+  const creditNote = { create: vi.fn(), findUniqueOrThrow: vi.fn() };
+  const attempts = {
+    findUnique: vi.fn(),
+    findUniqueOrThrow: vi.fn(),
+    update: vi.fn(),
   };
-
   return {
-    transactionClient,
-    invoiceFindUnique: vi.fn(),
+    creditNote,
+    attempts,
+    transactionClient: {
+      creditNote,
+      creditNoteIssuanceAttempt: attempts,
+      $queryRaw: vi.fn(),
+    },
+    findInvoice: vi.fn(),
     transaction: vi.fn(),
-    getNextAgencyCounter: vi.fn(),
-    createCreditNoteVoucher: vi.fn(),
+    nextCounter: vi.fn(),
+    settle: vi.fn(),
     logArca: vi.fn(),
   };
 });
 
 vi.mock("@/lib/prisma", () => ({
   default: {
-    invoice: { findUnique: mocks.invoiceFindUnique },
+    invoice: { findFirst: mocks.findInvoice },
+    creditNote: mocks.creditNote,
+    creditNoteIssuanceAttempt: mocks.attempts,
     $transaction: mocks.transaction,
   },
 }));
-
+vi.mock("@/lib/publicIds", () => ({
+  encodePublicId: () => "nota-publica-simulada",
+}));
+vi.mock("@/services/afip/afipConfig", () => ({
+  getAfipIssuanceSession: vi.fn().mockResolvedValue({}),
+}));
 vi.mock("@/lib/agencyCounters", () => ({
-  getNextAgencyCounter: mocks.getNextAgencyCounter,
+  getNextAgencyCounter: mocks.nextCounter,
 }));
-
-vi.mock("@/services/afip/creditNoteService", () => ({
-  createCreditNoteVoucher: mocks.createCreditNoteVoucher,
-}));
-
-vi.mock("@/services/arca/logger", () => ({
-  logArca: mocks.logArca,
+vi.mock("@/services/arca/logger", () => ({ logArca: mocks.logArca }));
+vi.mock("@/services/afip/creditNoteService", async (original) => ({
+  ...(await original<typeof import("@/services/afip/creditNoteService")>()),
+  settlePreparedCreditNote: mocks.settle,
+  creditNoteQr: vi.fn().mockResolvedValue("data:image/png;base64,qr"),
 }));
 
 import { createCreditNote } from "@/services/creditNotes";
 
-const request = {} as NextApiRequest;
+const data = { invoiceId: 55, tipoNota: 8 } as const;
+const scope = { agencyId: 136 };
+const attempt = {
+  id: 1,
+  status: "PROCESSING",
+  id_agency: scope.agencyId,
+  invoice_id: data.invoiceId,
+  issuer_cuit: "20000000001",
+  issuer_environment: "testing",
+  prepared_payload: {
+    voucher: {
+      PtoVta: 7,
+      CbteTipo: 8,
+      CbteDesde: 3,
+      CbteFch: 20260510,
+      ImpTotal: 1500,
+      MonId: "PES",
+      CbtesAsoc: [{ Tipo: 6, PtoVta: 4, Nro: 78 }],
+    },
+    recipient: "Receptor simulado",
+    serviceDates: [],
+    items: [],
+  },
+};
 
 describe("credit note local persistence", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-
-    mocks.invoiceFindUnique.mockResolvedValue({
-      id_invoice: 55,
-      id_agency: 136,
-      currency: "PES",
-      payloadAfip: {
-        voucherData: {
-          PtoVta: 4,
-          CbteTipo: 6,
-          CbteDesde: 78,
-          DocTipo: 96,
-          DocNro: 30111222,
-          Iva: [],
-          ImpTotConc: 0,
-          ImpOpEx: 0,
-          MonId: "PES",
-        },
-      },
-      client: {
-        company_name: "Agencia de prueba",
-        first_name: "",
-        last_name: "",
-      },
-      InvoiceItem: [],
+    mocks.findInvoice.mockResolvedValue({});
+    mocks.attempts.findUnique.mockImplementation(async () => ({
+      ...attempt,
+      request_hash: (
+        await import("@/services/invoiceIssuanceAttempts")
+      ).buildInvoiceAttemptHash(data),
+    }));
+    mocks.attempts.findUniqueOrThrow.mockResolvedValue(attempt);
+    mocks.transactionClient.$queryRaw.mockResolvedValue([{ locked: true }]);
+    mocks.nextCounter.mockResolvedValue(9);
+    mocks.settle.mockResolvedValue({
+      authorization: { CAE: "12345678901234", CAEFchVto: "2026-05-20" },
     });
-    mocks.getNextAgencyCounter.mockResolvedValue(9);
-    mocks.createCreditNoteVoucher.mockResolvedValue({
-      success: true,
-      details: {
-        PtoVta: 7,
-        CbteTipo: 8,
-        CbteDesde: 3,
-        ImpTotal: 1500,
-        CAE: "12345678901234",
-      },
-      qrBase64: "data:image/png;base64,qr",
-    });
-    mocks.transactionClient.creditNote.create.mockResolvedValue({
+    mocks.creditNote.create.mockResolvedValue({
       id_credit_note: 100,
-      agency_credit_note_id: 9,
-      id_agency: 136,
-      credit_number: "3",
-      pto_vta: 7,
-      cbte_tipo: 8,
+      items: [],
     });
-    mocks.transaction.mockImplementation(async (callback) =>
+    mocks.transaction.mockImplementation((callback) =>
       callback(mocks.transactionClient),
     );
   });
 
-  it("stores the full ARCA voucher identity instead of a global number", async () => {
-    const result = await createCreditNote(request, {
-      invoiceId: 55,
-      tipoNota: 8,
-    });
-
-    expect(result.success).toBe(true);
-    expect(mocks.transactionClient.creditNote.create).toHaveBeenCalledWith(
+  it("stores the reserved voucher identity, including its effective date, and releases it atomically", async () => {
+    const note = await createCreditNote(data, scope);
+    expect(note.id_credit_note).toBe(100);
+    expect(mocks.creditNote.create).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({
           id_agency: 136,
           pto_vta: 7,
           cbte_tipo: 8,
           credit_number: "3",
+          issue_date: new Date("2026-05-10T03:00:00.000Z"),
         }),
       }),
     );
-    expect(mocks.logArca).toHaveBeenCalledWith(
-      "info",
-      "Credit note authorized",
-      expect.objectContaining({
-        agencyId: 136,
-        salesPoint: 7,
-        voucherType: 8,
-        voucherNumber: "3",
+    expect(mocks.attempts.update).toHaveBeenCalledWith({
+      where: { id: attempt.id },
+      data: expect.objectContaining({
+        status: "PERSISTED",
+        credit_note_id: 100,
+        active_series: null,
       }),
-    );
-    expect(mocks.logArca).toHaveBeenCalledWith(
-      "info",
-      "Credit note persisted",
-      expect.objectContaining({ creditNoteId: 100 }),
-    );
+    });
   });
 
-  it("logs the authorized voucher identity if the local save fails", async () => {
-    mocks.transaction.mockRejectedValueOnce(new Error("database unavailable"));
-
-    await expect(
-      createCreditNote(request, { invoiceId: 55, tipoNota: 8 }),
-    ).rejects.toThrow("database unavailable");
-
+  it("leaves the reservation recoverable when an authorized note cannot be saved", async () => {
+    mocks.creditNote.create.mockRejectedValueOnce(
+      new Error("database unavailable"),
+    );
+    await expect(createCreditNote(data, scope)).rejects.toMatchObject({
+      status: 409,
+      code: "CREDIT_NOTE_RECOVERY_PENDING",
+    });
+    expect(mocks.attempts.update).not.toHaveBeenCalled();
     expect(mocks.logArca).toHaveBeenCalledWith(
       "error",
       "Credit note local persistence failed",
@@ -142,8 +140,33 @@ describe("credit note local persistence", () => {
         salesPoint: 7,
         voucherType: 8,
         voucherNumber: "3",
-        message: "database unavailable",
       }),
     );
+    await expect(createCreditNote(data, scope)).resolves.toMatchObject({
+      id_credit_note: 100,
+    });
+  });
+
+  it("returns the persisted note with its original public ID before touching the provider", async () => {
+    const { buildInvoiceAttemptHash } = await import(
+      "@/services/invoiceIssuanceAttempts"
+    );
+    mocks.attempts.findUnique.mockResolvedValueOnce({
+      ...attempt,
+      status: "PERSISTED",
+      request_hash: buildInvoiceAttemptHash(data),
+      credit_note_id: 100,
+    });
+    const saved = { id_credit_note: 100, public_id: "original", items: [] };
+    mocks.creditNote.findUniqueOrThrow.mockResolvedValueOnce(saved);
+
+    await expect(
+      createCreditNote(
+        { ...data, idempotencyKey: "original-request-key" },
+        scope,
+      ),
+    ).resolves.toBe(saved);
+    expect(mocks.settle).not.toHaveBeenCalled();
+    expect(mocks.transaction).not.toHaveBeenCalled();
   });
 });

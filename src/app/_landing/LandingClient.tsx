@@ -11,6 +11,14 @@ import {
 import Spinner from "@/components/Spinner";
 import { authFetch } from "@/utils/authFetch";
 import { trackCompleteRegistration, trackContact } from "@/lib/meta/pixel";
+import AgencySignupForm from "@/components/auth/AgencySignupForm";
+import {
+  calcMonthlyTotal,
+  EXTRA_USER_PRICE_USD,
+  INCLUDED_USERS,
+  PLAN_DATA,
+  type PlanKey,
+} from "@/lib/billing/pricing";
 
 /* ===========================
  * Config
@@ -41,20 +49,12 @@ const hoverPreset = {
 /* ===========================
  * Pricing logic
  * =========================== */
-type PlanKey = "basico" | "medio" | "pro";
-
 type BspRateResponse = {
   ok?: boolean;
   arsPerUsd?: number;
   date?: string | null;
   source?: string;
   error?: string;
-};
-
-const PLAN_BASE_PRICES: Record<PlanKey, number> = {
-  basico: 20,
-  medio: 40,
-  pro: 50,
 };
 
 const PLAN_FEATURES: Record<
@@ -141,30 +141,6 @@ const MODULE_GROUPS: {
     ],
   },
 ];
-
-// Costo usuarios extra (4–10 = $5 c/u, 11+ = $10 c/u)
-function calcExtraUsersCost(users: number): number {
-  if (users <= 3) return 0;
-  if (users <= 10) {
-    return (users - 3) * 5;
-  }
-  // usuarios >10
-  // hasta 10 => 7 * 5 = 35
-  // resto => 10 c/u
-  return 35 + (users - 10) * 10;
-}
-
-// Infraestructura / Nube:
-// 1–3 = 0
-// 4–7 = 20
-// 8–12 = 30
-// 13+ = 30 + 10 c/u extra
-function calcCloudCost(users: number): number {
-  if (users <= 3) return 0;
-  if (users <= 7) return 20;
-  if (users <= 12) return 30;
-  return 30 + (users - 12) * 10;
-}
 
 /* ===========================
  * Primitives
@@ -872,7 +848,7 @@ function LeadForm() {
  * Pricing section (refinado)
  * =========================== */
 
-function PricingSection() {
+function PricingSection({ onPlanSelect }: { onPlanSelect: (plan: PlanKey) => void }) {
   return (
     <section id="pricing" className="scroll-mt-24 py-16 sm:py-20">
       <div className="mx-auto max-w-7xl px-1 md:px-8">
@@ -885,8 +861,8 @@ function PricingSection() {
             Planes y estimador
           </h2>
           <p className="mt-2 max-w-xl text-sm text-sky-950/70">
-            Todos los planes incluyen acceso web y mobile. Podés cancelar cuando
-            quieras.
+            Todos los planes incluyen {INCLUDED_USERS} usuarios, grupales y acceso
+            web y mobile. Podés cancelar cuando quieras.
           </p>
         </motion.header>
 
@@ -901,19 +877,19 @@ function PricingSection() {
             {/* Columna izquierda: 3 planes */}
             <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
               {(["basico", "medio", "pro"] as PlanKey[]).map((p) => (
-                <PriceTierCard key={p} planKey={p} />
+                <PriceTierCard key={p} planKey={p} onPlanSelect={onPlanSelect} />
               ))}
             </div>
 
             {/* Columna derecha */}
             <div className="flex flex-col">
-              <PricingCalculator />
+              <PricingCalculator onPlanSelect={onPlanSelect} />
             </div>
           </div>
 
           <p className="mt-8 text-[11px] leading-relaxed text-sky-950/60">
-            Valores estimados en USD + IVA (según corresponda). La
-            infraestructura en la nube escala con tu equipo. Sin período mínimo.
+            Precios en USD con impuestos incluidos. Cada usuario extra cuesta
+            USD {EXTRA_USER_PRICE_USD} por mes. Sin período mínimo.
           </p>
         </div>
       </div>
@@ -921,9 +897,9 @@ function PricingSection() {
   );
 }
 
-function PriceTierCard({ planKey }: { planKey: PlanKey }) {
+function PriceTierCard({ planKey, onPlanSelect }: { planKey: PlanKey; onPlanSelect: (plan: PlanKey) => void }) {
   const info = PLAN_FEATURES[planKey];
-  const base = PLAN_BASE_PRICES[planKey];
+  const base = PLAN_DATA[planKey].base;
 
   const highlight = !!info.highlight;
 
@@ -966,11 +942,11 @@ function PriceTierCard({ planKey }: { planKey: PlanKey }) {
 
         <div className="mt-3 text-3xl font-semibold leading-none">
           USD {base}{" "}
-          <span className="text-sm font-medium opacity-70">+ IVA /mes</span>
+          <span className="text-sm font-medium opacity-70">/mes</span>
         </div>
 
         <p className="mt-2 text-[11px] font-medium leading-snug opacity-70">
-          Incluye 3 usuarios.
+          Impuestos incluidos · {INCLUDED_USERS} usuarios incluidos.
         </p>
       </div>
 
@@ -1008,16 +984,14 @@ function PriceTierCard({ planKey }: { planKey: PlanKey }) {
               : "border-white/20 bg-white/50 text-sky-950/70 shadow-sky-950/5",
           ].join(" ")}
         >
-          <p className="font-semibold">Usuarios</p>
-          <p>3 usuarios incluidos. +USD 5 c/u (4–10). +USD 10 c/u (11+).</p>
-
-          <p className="mt-3 font-semibold">Nube / Infraestructura</p>
           <p>
-            Hasta 3 usuarios sin costo. Desde 4 usuarios sumamos
-            infraestructura: USD 20 /mes (4–7), USD 30 /mes (8–12), luego +USD
-            10 por usuario.
+            USD {EXTRA_USER_PRICE_USD} por cada usuario extra al mes, con impuestos
+            incluidos.
           </p>
         </div>
+        <a href="#registro" onClick={() => onPlanSelect(planKey)} className="mt-5 rounded-full bg-sky-950 px-4 py-2.5 text-center text-sm font-medium text-white transition hover:bg-sky-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400">
+          Elegir {info.label}
+        </a>
       </div>
     </motion.div>
   );
@@ -1026,7 +1000,7 @@ function PriceTierCard({ planKey }: { planKey: PlanKey }) {
 /* ===========================
  * Cotizador
  * =========================== */
-function PricingCalculator() {
+function PricingCalculator({ onPlanSelect }: { onPlanSelect: (plan: PlanKey) => void }) {
   const [plan, setPlan] = useState<PlanKey>("medio");
   const [users, setUsers] = useState<number>(6);
   const [bspRate, setBspRate] = useState<number | null>(null);
@@ -1040,10 +1014,7 @@ function PricingCalculator() {
     date: string | null;
   } | null>(null);
 
-  const basePrice = PLAN_BASE_PRICES[plan];
-  const extraUsers = calcExtraUsersCost(users);
-  const cloud = calcCloudCost(users);
-  const total = basePrice + extraUsers + cloud;
+  const total = calcMonthlyTotal(plan, users);
 
   useEffect(() => {
     const now = Date.now();
@@ -1155,7 +1126,8 @@ function PricingCalculator() {
         </div>
 
         <p className="mt-2 text-[11px] text-sky-950/60">
-          {PLAN_FEATURES[plan].label}: USD {PLAN_BASE_PRICES[plan]} + IVA / mes.
+          {INCLUDED_USERS} usuarios incluidos. USD {EXTRA_USER_PRICE_USD} por cada
+          usuario extra al mes. Impuestos incluidos.
         </p>
       </div>
 
@@ -1200,35 +1172,17 @@ function PricingCalculator() {
         </div>
       </div>
 
-      {/* Breakdown */}
+      {/* Final monthly price */}
       <div className="mb-6 grid gap-4 rounded-xl border border-white/20 bg-white/60 p-4 text-sky-950 shadow-inner shadow-sky-950/5">
-        <BreakdownRow
-          icon={<IconPlan className="size-4" />}
-          label={`Plan ${PLAN_FEATURES[plan].label}`}
-          note="incluye hasta 3 usuarios"
-          amount={basePrice}
-        />
-        <BreakdownRow
-          icon={<IconUsers className="size-4" />}
-          label="Usuarios extra"
-          note="4–10 = USD 5 c/u · 11+ = USD 10 c/u"
-          amount={extraUsers}
-        />
-        <BreakdownRow
-          icon={<IconCloud className="size-4" />}
-          label="Infraestructura / Nube"
-          note="escala según usuarios"
-          amount={cloud}
-        />
-
-        <div className="border-t border-white/40 pt-4 text-right">
+        <div className="text-right">
           <div className="text-[13px] font-medium text-sky-950">
             Estimación mensual:
           </div>
           <div className="text-xl font-semibold tabular-nums text-sky-950">
             USD {total.toFixed(2)}{" "}
-            <span className="text-base font-normal opacity-70"> + IVA</span>
+            <span className="text-base font-normal opacity-70"> / mes</span>
           </div>
+          <p className="mt-1 text-xs text-sky-950/70">Impuestos incluidos</p>
           {bspStatus === "loading" && (
             <div className="mt-1 text-[11px] text-sky-950/60">
               Cargando TC BSP...
@@ -1240,9 +1194,9 @@ function PricingCalculator() {
                 Estimacion en ARS
               </div>
               <div className="text-base font-semibold tabular-nums text-sky-950">
-                {formatArs(total * bspRate + total * bspRate * 0.21)}{" "}
+                {formatArs(total * bspRate)}{" "}
                 <span className="text-xs font-light tabular-nums text-sky-950/70">
-                  con IVA incluido
+                  con impuestos incluidos
                 </span>
               </div>
               <div className="mt-1 text-[10px] text-sky-950/60">
@@ -1256,13 +1210,13 @@ function PricingCalculator() {
               TC BSP no disponible.
             </div>
           )}
-          {/* <div className="text-[11px] text-sky-950/60">
-            + IVA según corresponda. Valores estimados en USD.
-          </div> */}
         </div>
       </div>
 
       <div className="flex flex-wrap items-center gap-3">
+        <a href="#registro" onClick={() => onPlanSelect(plan)} className="rounded-full bg-sky-950 px-4 py-2 text-sm font-medium text-white transition hover:bg-sky-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400">
+          Crear mi agencia con {PLAN_DATA[plan].label}
+        </a>
         <ButtonPrimary
           variant="emerald"
           href={WA_URL}
@@ -1279,41 +1233,11 @@ function PricingCalculator() {
   );
 }
 
-function BreakdownRow({
-  icon,
-  label,
-  note,
-  amount,
-}: {
-  icon: React.ReactNode;
-  label: string;
-  note?: string;
-  amount: number;
-}) {
-  return (
-    <div className="flex items-start justify-between gap-4 text-sm leading-snug text-sky-950">
-      <div className="flex min-w-0 items-start gap-2">
-        <span className="mt-[2px] flex size-8 shrink-0 items-center justify-center rounded-full bg-white/70 text-sky-950 shadow-sm shadow-sky-950/10 ring-1 ring-sky-900/10">
-          {icon}
-        </span>
-        <div className="min-w-0">
-          <p className="font-medium text-sky-950">{label}</p>
-          {note && (
-            <p className="text-[11px] leading-snug text-sky-950/60">{note}</p>
-          )}
-        </div>
-      </div>
-      <div className="text-right font-semibold tabular-nums text-sky-950">
-        USD {amount.toFixed(2)}
-      </div>
-    </div>
-  );
-}
-
 /* ===========================
  * Landing page
  * =========================== */
 export default function LandingClient() {
+  const [signupPlan, setSignupPlan] = useState<PlanKey>("basico");
   return (
     <>
       {/* Hero */}
@@ -1366,8 +1290,8 @@ export default function LandingClient() {
               >
                 Agendar Meet por WhatsApp
               </ButtonPrimary>
-              <ButtonGhost href="#contacto" size="sm">
-                Dejar mis datos
+              <ButtonGhost href="#registro" size="sm">
+                Crear mi agencia
               </ButtonGhost>
             </motion.div>
 
@@ -1519,7 +1443,19 @@ export default function LandingClient() {
       </Section>
 
       {/* Pricing + cotizador */}
-      <PricingSection />
+      <PricingSection onPlanSelect={setSignupPlan} />
+
+      <Section id="registro" title="Creá tu agencia" eyebrow="Empezá con Ofistur">
+        <div className="grid items-start gap-6 md:grid-cols-[0.8fr,1.2fr]">
+          <div className="space-y-4 text-sm leading-relaxed text-sky-950/80">
+            <h3 className="text-xl font-semibold text-sky-950">Tu agencia y tu primer usuario, en un solo paso</h3>
+            <p>Elegí el plan que mejor se adapte a tu equipo y completá los datos reales de tu agencia. Tu primer usuario tendrá rol gerente para administrar el equipo.</p>
+            <p>Después de crear la cuenta, vas a poder ingresar con tu email y la contraseña que elijas.</p>
+            <a href="#contacto" className="inline-block font-medium text-sky-900 underline underline-offset-4">¿Preferís hablar antes? Contactanos</a>
+          </div>
+          <AgencySignupForm source="landing" plan={signupPlan} onPlanChange={setSignupPlan} />
+        </div>
+      </Section>
 
       {/* Contacto */}
       <Section id="contacto" title="Dejá tus datos" eyebrow="Contacto">
@@ -1749,52 +1685,6 @@ function IconCheckMini(props: React.SVGProps<SVGSVGElement>) {
       {...props}
     >
       <path d="M4 8l3 3 5-5" />
-    </svg>
-  );
-}
-
-function IconPlan(props: React.SVGProps<SVGSVGElement>) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      strokeWidth={1.8}
-      stroke="currentColor"
-      fill="none"
-      {...props}
-    >
-      <rect x="4" y="4" width="16" height="16" rx="3" />
-      <path d="M8 9h8M8 13h5M8 17h3" />
-    </svg>
-  );
-}
-
-function IconUsers(props: React.SVGProps<SVGSVGElement>) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      strokeWidth={1.8}
-      stroke="currentColor"
-      fill="none"
-      {...props}
-    >
-      <circle cx="9" cy="8" r="4" />
-      <path d="M2 20c0-4 3-6 7-6" />
-      <circle cx="17" cy="10" r="3" />
-      <path d="M22 20c0-3-2-5-5-5" />
-    </svg>
-  );
-}
-
-function IconCloud(props: React.SVGProps<SVGSVGElement>) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      strokeWidth={1.8}
-      stroke="currentColor"
-      fill="none"
-      {...props}
-    >
-      <path d="M7 18h10a4 4 0 0 0 0-8h-.5A6.5 6.5 0 0 0 4 11.5 4.5 4.5 0 0 0 7 18z" />
     </svg>
   );
 }

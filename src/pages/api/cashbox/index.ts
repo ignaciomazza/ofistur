@@ -11,6 +11,7 @@ import {
   toDateKeyInBuenosAiresLegacySafe,
 } from "@/lib/buenosAiresDate";
 import { readGroupReceiptPaymentsFromMetadata } from "@/lib/groups/groupReceiptMetadata";
+import { groupOperatorCashLines, groupReceiptCashLines } from "@/lib/groups/cashLines";
 
 /* =========================================================
  * Tipos de dominio para Cashbox
@@ -268,16 +269,6 @@ function decimalToNumber(value: DecimalLike | null | undefined): number {
 
 const round2 = (value: number) =>
   Math.round((Number(value) + Number.EPSILON) * 100) / 100;
-
-function normalizeCashboxCurrencyCode(value: unknown): string {
-  const code = String(value ?? "")
-    .trim()
-    .toUpperCase();
-  if (!code) return "ARS";
-  if (code === "PES") return "ARS";
-  if (code === "DOL" || code === "U$S") return "USD";
-  return code;
-}
 
 function compactPersonName(
   value?: {
@@ -882,64 +873,29 @@ async function getMonthlyMovements(
         receipt.metadata,
       ).filter((payment) => Number(payment.amount) > 0);
 
-      if (storedPayments.length > 0) {
-        return storedPayments.map((payment, index) => ({
-          id: `group_receipt:${receipt.id_travel_group_receipt}:payment:${index + 1}`,
+      const lines = groupReceiptCashLines(receipt);
+      return lines.map((line, index) => ({
+          id: storedPayments.length > 0
+            ? `group_receipt:${receipt.id_travel_group_receipt}:payment:${index + 1}`
+            : `group_receipt:${receipt.id_travel_group_receipt}`,
           date: toCashboxDateIso(receipt.issue_date),
           type: "income" as const,
           source: "receipt" as const,
           description:
-            storedPayments.length > 1
+            lines.length > 1
               ? `${baseDescription} (pago ${index + 1})`
               : baseDescription,
-          currency: normalizeCashboxCurrencyCode(payment.payment_currency),
-          amount: decimalToNumber(payment.amount),
+          currency: line.currency,
+          amount: line.amount,
           clientName,
           bookingLabel,
           dueDate: null,
           paymentMethod:
-            (payment.payment_method_id &&
-              methodNameById?.get(payment.payment_method_id)) ||
-            payment.payment_method ||
-            receipt.payment_method ||
-            null,
+            (line.paymentMethodId && methodNameById?.get(line.paymentMethodId)) || line.paymentMethod,
           account:
-            (payment.account_id && accountNameById?.get(payment.account_id)) ||
-            payment.account ||
-            receipt.account ||
-            null,
+            (line.accountId && accountNameById?.get(line.accountId)) || line.account,
           counterpartyName: clientName,
         }));
-      }
-
-      const hasCounter =
-        receipt.counter_amount != null && receipt.counter_currency;
-      const currency = normalizeCashboxCurrencyCode(
-        hasCounter
-          ? receipt.counter_currency
-          : receipt.amount_currency || receipt.currency,
-      );
-      const amount = hasCounter
-        ? decimalToNumber(receipt.counter_amount)
-        : decimalToNumber(receipt.amount);
-
-      return [
-        {
-          id: `group_receipt:${receipt.id_travel_group_receipt}`,
-          date: toCashboxDateIso(receipt.issue_date),
-          type: "income" as const,
-          source: "receipt" as const,
-          description: baseDescription,
-          currency,
-          amount,
-          clientName,
-          bookingLabel,
-          dueDate: null,
-          paymentMethod: receipt.payment_method ?? null,
-          account: receipt.account ?? null,
-          counterpartyName: clientName,
-        },
-      ];
     },
   );
 
@@ -1159,6 +1115,7 @@ async function getMonthlyMovements(
       created_at: true,
       payment_method: true,
       account: true,
+      payload: true,
     },
   });
 
@@ -1203,7 +1160,7 @@ async function getMonthlyMovements(
     groups.map((group) => [group.id_travel_group, group]),
   );
 
-  const groupOperatorPaymentMovements: CashboxMovement[] = groupOperatorPayments.map(
+  const groupOperatorPaymentMovements: CashboxMovement[] = groupOperatorPayments.flatMap(
     (payment) => {
       const date = payment.paid_at ?? payment.created_at;
       const operatorName = payment.operator_id
@@ -1218,22 +1175,25 @@ async function getMonthlyMovements(
         payment.category?.trim() ||
         "Pago a operador (grupal)";
 
-      return {
-        id: `group_operator_payment:${payment.id_travel_group_operator_payment}`,
+      const lines = groupOperatorCashLines(payment);
+      return lines.map((line, index) => ({
+        id: lines.length > 1
+          ? `group_operator_payment:${payment.id_travel_group_operator_payment}:payment:${index + 1}`
+          : `group_operator_payment:${payment.id_travel_group_operator_payment}`,
         date: toCashboxDateIso(date),
-        type: "expense",
-        source: "investment",
+        type: "expense" as const,
+        source: "investment" as const,
         description,
-        currency: payment.currency,
-        amount: decimalToNumber(payment.amount),
+        currency: line.currency,
+        amount: line.amount,
         operatorName,
         bookingLabel,
         dueDate: null,
         categoryName: payment.category ?? "Pago a operador (grupal)",
         payeeName: operatorName,
-        paymentMethod: payment.payment_method ?? null,
-        account: payment.account ?? null,
-      };
+        paymentMethod: line.paymentMethod,
+        account: line.account,
+      }));
     },
   );
 

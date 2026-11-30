@@ -22,6 +22,10 @@ import {
 } from "@/utils/receipts/paymentAdjustments";
 import { formatMoneyInput, shouldPreferDotDecimal } from "@/utils/moneyInput";
 import {
+  getOrCreateOperationRequestKey,
+  storeInvoiceRequestKey,
+} from "@/utils/invoiceRequestKey";
+import {
   getOperatorPaymentAllocatableAmount,
   shouldConfirmFullExcessWithServices,
 } from "@/utils/investments/allocations";
@@ -31,7 +35,10 @@ import ServiceAllocationsEditor, {
   type ExcessAction,
   type ExcessMissingAccountAction,
 } from "@/components/investments/ServiceAllocationsEditor";
-import type { InvestmentItem as GroupOperatorPaymentItem } from "@/components/groups/payments/GroupOperatorPaymentCard";
+import type {
+  GroupPaymentExcess,
+  InvestmentItem as GroupOperatorPaymentItem,
+} from "@/components/groups/payments/GroupOperatorPaymentCard";
 
 /* ========= Helpers ========= */
 const norm = (s: string) =>
@@ -451,17 +458,6 @@ type Props = {
   onCreated?: () => void;
 };
 
-// respuesta mínima del investment creado
-type InvestmentLite = {
-  id_investment: number;
-  category: string;
-  description: string;
-  amount: number;
-  currency: string;
-  paid_at?: string | null;
-  operator_id?: number | null;
-};
-
 type OperatorPaymentOption = {
   id_investment: number;
   agency_investment_id?: number | null;
@@ -474,6 +470,8 @@ type OperatorPaymentOption = {
   created_at?: string | null;
   paid_at?: string | null;
   serviceIds?: number[] | null;
+  excess_managed?: boolean;
+  excess_status?: string;
 };
 
 export default function GroupOperatorPaymentForm({
@@ -750,6 +748,8 @@ export default function GroupOperatorPaymentForm({
                 created_at: getStr(rec, "created_at"),
                 paid_at: getStr(rec, "paid_at"),
                 serviceIds,
+                excess_managed: typeof rec.excess_managed === "boolean" ? rec.excess_managed : undefined,
+                excess_status: isRecord(rec.excess) ? getStr(rec.excess, "status") : undefined,
               };
             })
             .filter((x): x is OperatorPaymentOption => x !== null);
@@ -814,6 +814,7 @@ export default function GroupOperatorPaymentForm({
   const [excessAction, setExcessAction] = useState<ExcessAction>("carry");
   const [excessMissingAccountAction, setExcessMissingAccountAction] =
     useState<ExcessMissingAccountAction>("carry");
+  const [reconcileExcess, setReconcileExcess] = useState(false);
   const [allocationResetKey, setAllocationResetKey] = useState(0);
   const [serviceAllocationsEnabled, setServiceAllocationsEnabled] =
     useState(false);
@@ -825,6 +826,30 @@ export default function GroupOperatorPaymentForm({
   const editingPaymentId = toPositiveInt(editingPayment?.id_investment ?? null);
   const isEditing = editingPaymentId != null;
   const editHydratedRef = useRef<number | null>(null);
+  const savedOperator = editingPayment?.operator;
+  const savedOperatorId = toPositiveInt(
+    editingPayment?.operator_id ?? savedOperator?.id_operator,
+  );
+  const operatorPickerOptions = useMemo(() => {
+    if (
+      savedOperatorId == null ||
+      savedOperator?.id_operator !== savedOperatorId ||
+      operators.some((operator) => operator.id_operator === savedOperatorId)
+    ) {
+      return operators;
+    }
+    return [...operators, savedOperator];
+  }, [operators, savedOperator, savedOperatorId]);
+  const isHistorical = groupId && (
+    action === "attach" ? selectedPayment?.excess_managed === false : editingPayment?.excess_managed === false
+  );
+  const isExcessPending = (
+    action === "attach" ? selectedPayment?.excess_status : editingPayment?.excess?.status
+  ) === "pending";
+
+  useEffect(() => {
+    setReconcileExcess(false);
+  }, [action, editingPaymentId, selectedPayment?.id_investment]);
 
   useEffect(() => {
     if (servicesFromContext.length === 0) return;
@@ -1026,7 +1051,6 @@ export default function GroupOperatorPaymentForm({
           .map((id) => toPositiveInt(id))
           .filter((id): id is number => !!id)
       : [];
-    const selectedOperator = toPositiveInt(editingPayment?.operator_id ?? null);
     const amountRaw = Number(editingPayment?.amount || 0);
     const normalizedAmount = Number.isFinite(amountRaw) && amountRaw > 0 ? amountRaw : 0;
     const paidAtDate =
@@ -1043,11 +1067,7 @@ export default function GroupOperatorPaymentForm({
     setVisible(true);
     setAction("create");
     setSelectedIds(selectedServiceIds);
-    if (selectedOperator != null) {
-      setOperatorId(selectedOperator);
-    } else {
-      setOperatorId("");
-    }
+    setOperatorId(savedOperatorId ?? "");
     setCategory(
       typeof editingPayment?.category === "string" && editingPayment.category.trim()
         ? editingPayment.category.trim()
@@ -1059,7 +1079,22 @@ export default function GroupOperatorPaymentForm({
         : "",
     );
     setPaidAt(paidAtDate);
-    setPaymentLines([
+    const legacyFee = editingPayment?.payment_fee_amount ?? 0;
+    const savedLines = editingPayment?.payments ?? [];
+    setPaymentLines(savedLines.length ? savedLines.map((line) => {
+      const lineCurrency = line.payment_currency;
+      const feeMode = line.fee_mode ?? (line.fee_amount > 0 ? "FIXED" : "NONE");
+      return {
+        key: uid(),
+        amount: formatMoneyInput(String(line.amount), lineCurrency),
+        payment_method: line.payment_method,
+        account: line.account ?? "",
+        payment_currency: lineCurrency,
+        fee_mode: feeMode,
+        fee_value: String(line.fee_value ?? line.fee_amount),
+        fee_label: DEFAULT_RECEIPT_ADJUSTMENT_LABEL,
+      };
+    }) : [
       {
         key: uid(),
         amount:
@@ -1075,8 +1110,8 @@ export default function GroupOperatorPaymentForm({
             ? editingPayment.account
             : "",
         payment_currency: paymentCurrency,
-        fee_mode: "NONE",
-        fee_value: "",
+        fee_mode: legacyFee > 0 ? "FIXED" : "NONE",
+        fee_value: legacyFee > 0 ? String(legacyFee) : "",
         fee_label: DEFAULT_RECEIPT_ADJUSTMENT_LABEL,
       },
     ]);
@@ -1102,14 +1137,17 @@ export default function GroupOperatorPaymentForm({
     setConversionEnabled(
       editingPayment?.base_amount != null || editingPayment?.counter_amount != null,
     );
-    setAttachInitialAllocations([]);
-    setExcessAction("carry");
-    setExcessMissingAccountAction("carry");
+    const savedAllocations = parseAllocations(editingPayment?.allocations);
+    setAttachInitialAllocations(savedAllocations);
+    setServiceAllocationsEnabled(savedAllocations.length > 0);
+    setExcessAction(editingPayment?.excess_action ?? "carry");
+    setExcessMissingAccountAction(editingPayment?.excess_missing_account_action ?? "carry");
     setAllocationResetKey((k) => k + 1);
   }, [
     isEditing,
     editingPaymentId,
     editingPayment,
+    savedOperatorId,
     lockedSvcCurrency,
     currencyOptions,
     operatorCategories,
@@ -1385,14 +1423,13 @@ export default function GroupOperatorPaymentForm({
 
   // Reacciones a selección de servicios
   useEffect(() => {
-    if (operatorIdFromSelection != null) {
-      setOperatorId((prev) => {
-        const prevId = toPositiveInt(prev);
-        if (prevId === operatorIdFromSelection) return prev;
-        return operatorIdFromSelection;
-      });
-    } else if (selectedServices.length === 0) {
-      setOperatorId("");
+    // Existing payments keep the saved or manually selected operator.
+    if (!isEditing) {
+      if (operatorIdFromSelection != null) {
+        setOperatorId(operatorIdFromSelection);
+      } else if (selectedServices.length === 0) {
+        setOperatorId("");
+      }
     }
 
     if (selectedServices.length > 0 && allSameCurrency) {
@@ -1897,12 +1934,30 @@ export default function GroupOperatorPaymentForm({
   );
 
   /* ========= Submit ========= */
+  const excessPolicy = isHistorical && !reconcileExcess ? {} : {
+    excess_action: excessAction,
+    excess_missing_account_action: excessMissingAccountAction,
+    ...(reconcileExcess && { reconcile_excess: true }),
+  };
+
+  function notifyPendingExcess(result: { excess?: GroupPaymentExcess | null } | null) {
+    if (result?.excess?.status === "pending") {
+      toast.info("El excedente quedó pendiente de acreditar en Cuentas Corrientes.");
+    }
+  }
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!token) return;
+    if (!token || loading) return;
+
+    const confirmFullExcess = () => window.confirm(
+      groupId
+        ? "Hay servicios seleccionados sin importe asignado. Todo el importe imputable quedará sin asignar. ¿Querés continuar?"
+        : "Hay servicios seleccionados pero sin monto asignado. El pago quedará completo como saldo a favor. ¿Querés continuar?",
+    );
 
     if (action === "attach") {
-      if (!selectedPayment) {
+      if (!selectedPayment || loadingSelectedPaymentDetail) {
         toast.error("Elegí un pago existente.");
         return;
       }
@@ -1934,14 +1989,13 @@ export default function GroupOperatorPaymentForm({
           excess: allocationSummary.excess,
           tolerance: EXCESS_TOLERANCE,
         }) &&
-        !window.confirm(
-          "Hay servicios seleccionados pero sin monto asignado. El pago quedará completo como saldo a favor. ¿Querés continuar?",
-        )
+        !confirmFullExcess()
       ) {
         return;
       }
 
       if (
+        !groupId &&
         excessAction === "credit_entry" &&
         allocationSummary.excess > EXCESS_TOLERANCE
       ) {
@@ -1966,8 +2020,7 @@ export default function GroupOperatorPaymentForm({
             method: "PUT",
             body: JSON.stringify({
               allocations: allocationSummary.allocations,
-              excess_action: excessAction,
-              excess_missing_account_action: excessMissingAccountAction,
+              ...excessPolicy,
             }),
           },
           token,
@@ -1982,6 +2035,7 @@ export default function GroupOperatorPaymentForm({
         }
 
         toast.success("Pago asociado correctamente.");
+        notifyPendingExcess(await safeJson<{ excess?: GroupPaymentExcess }>(res));
         onCreated?.();
         setSelectedIds([]);
         setPaymentQuery("");
@@ -2137,9 +2191,7 @@ export default function GroupOperatorPaymentForm({
         excess: allocationSummary.excess,
         tolerance: EXCESS_TOLERANCE,
       }) &&
-      !window.confirm(
-        "Hay servicios seleccionados pero sin monto asignado. El pago quedará completo como saldo a favor. ¿Querés continuar?",
-      )
+      !confirmFullExcess()
     ) {
       return;
     }
@@ -2152,6 +2204,7 @@ export default function GroupOperatorPaymentForm({
     if (!assertAccountMatchesCurrency()) return;
 
     if (
+      !groupId &&
       !payingWithCredit &&
       excessAction === "credit_entry" &&
       allocationSummary.excess > EXCESS_TOLERANCE
@@ -2201,8 +2254,7 @@ export default function GroupOperatorPaymentForm({
         operator_id: selectedOperatorId,
         paid_at: paidAt || undefined,
         allocations: allocationSummary.allocations,
-        excess_action: excessAction,
-        excess_missing_account_action: excessMissingAccountAction,
+        ...excessPolicy,
         payment_method: normalizedPaymentsPayload[0]?.payment_method,
         account: normalizedPaymentsPayload[0]?.account,
         payment_fee_amount: paymentsFeeTotalNum > 0 ? paymentsFeeTotalNum : undefined,
@@ -2239,6 +2291,10 @@ export default function GroupOperatorPaymentForm({
             : "/api/investments";
       const method =
         groupId && isEditing && editingPaymentId ? "PATCH" : "POST";
+      const requestScope = groupId && method === "POST" ? `group-operator-payment:${groupId}` : null;
+      if (requestScope) {
+        payload.request_key = getOrCreateOperationRequestKey(requestScope, JSON.stringify(payload));
+      }
       const res = await authFetch(
         endpoint,
         { method, body: JSON.stringify(payload) },
@@ -2254,7 +2310,8 @@ export default function GroupOperatorPaymentForm({
         throw new Error(msg);
       }
 
-      await safeJson<InvestmentLite>(res);
+      if (requestScope) storeInvoiceRequestKey(`operation:${requestScope}`, null);
+      const result = await safeJson<{ excess?: GroupPaymentExcess }>(res);
       toast.success(
         isEditing
           ? "Pago al operador actualizado."
@@ -2262,6 +2319,7 @@ export default function GroupOperatorPaymentForm({
           ? "Pago al operador cargado en la financiera de la grupal."
           : "Pago al operador cargado en Inversiones.",
       );
+      notifyPendingExcess(result);
 
       onCreated?.();
 
@@ -2724,7 +2782,7 @@ export default function GroupOperatorPaymentForm({
                   <Field id="operator" label="Operador" required>
                     <OperatorPicker
                       inputId="operator"
-                      operators={operators}
+                      operators={operatorPickerOptions}
                       valueId={selectedOperatorId}
                       onSelect={(operator) => setOperatorId(operator.id_operator)}
                       onClear={() => setOperatorId("")}
@@ -2788,8 +2846,9 @@ export default function GroupOperatorPaymentForm({
                       paymentCurrency={editorPaymentCurrency}
                       paymentAmount={editorPaymentAmount}
                       initialAllocations={
-                        action === "attach" ? attachInitialAllocations : undefined
+                        action === "attach" || isEditing ? attachInitialAllocations : undefined
                       }
+                      groupExcess={!!groupId}
                       resetKey={allocationResetKey}
                       excessAction={excessAction}
                       onExcessActionChange={setExcessAction}
@@ -2799,6 +2858,17 @@ export default function GroupOperatorPaymentForm({
                       }
                       onSummaryChange={setAllocationSummary}
                     />
+                    {groupId && (isHistorical || isExcessPending) && allocationSummary.excess > EXCESS_TOLERANCE && (
+                      <label className="mt-3 flex items-start gap-2 text-sm">
+                        <input
+                          type="checkbox"
+                          checked={reconcileExcess}
+                          onChange={(event) => setReconcileExcess(event.target.checked)}
+                          className="mt-1"
+                        />
+                        Acreditar este excedente en Cuentas Corrientes al guardar, según la política elegida.
+                      </label>
+                    )}
                   </div>
                 </Section>
               )}

@@ -6,6 +6,7 @@ import ThemeToggle from "@/components/ThemeToggle";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useBodyScrollLock } from "@/hooks/useBodyScrollLock";
 
 interface HeaderProps {
   toggleMenu: () => void;
@@ -106,17 +107,11 @@ export default function Header({
     };
   }, [isLanding, open]);
 
-  // Bloqueo del scroll del body cuando el menú está abierto (mejor UX móvil)
   useEffect(() => {
-    const b = document.body;
-    if (open) {
-      const prev = b.style.overflow;
-      b.style.overflow = "hidden";
-      return () => {
-        b.style.overflow = prev;
-      };
-    }
-  }, [open]);
+    setOpen(false);
+  }, [pathname]);
+
+  useBodyScrollLock(isLanding && open, "(max-width: 1279px)");
 
   /* ---------- Header LANDING ---------- */
   if (isLanding) {
@@ -138,7 +133,7 @@ export default function Header({
                   {/* Brand */}
                   <Link
                     href="/"
-                    className="flex select-none items-center gap-1"
+                    className="flex shrink-0 select-none items-center gap-1"
                   >
                     <img src="/logo-dark.png" alt="" className="size-6" />
                     <p className="text-base font-medium tracking-tight text-sky-950">
@@ -147,19 +142,20 @@ export default function Header({
                   </Link>
 
                   {/* Nav desktop */}
-                  <nav className="hidden items-center gap-5 text-sm text-sky-950 md:flex">
+                  <nav className="hidden items-center gap-1 text-sm text-sky-950 xl:flex">
                     {[
                       { href: "#producto", label: "Producto" },
                       { href: "#roles", label: "Para roles" },
                       { href: "#seguridad", label: "Seguridad" },
                       { href: "#faq", label: "FAQ" },
                       { href: "#pricing", label: "Precios" },
+                      { href: "#registro", label: "Registrarse" },
                       { href: "#contacto", label: "Contacto" },
                     ].map((item) => (
                       <a
                         key={item.href}
                         href={item.href}
-                        className="rounded-full px-3 py-1 transition-colors hover:bg-white/50"
+                        className="whitespace-nowrap rounded-full px-2 py-1 transition-colors hover:bg-white/50"
                       >
                         {item.label}
                       </a>
@@ -168,7 +164,7 @@ export default function Header({
 
                   {/* Acciones */}
                   <div className="flex items-center gap-1 sm:gap-2">
-                    <div className="hidden items-center gap-1 sm:gap-2 md:flex">
+                    <div className="hidden items-center gap-1 sm:gap-2 xl:flex">
                       <WhatsAppBtn />
                       <PlatformBtn />
                     </div>
@@ -176,7 +172,7 @@ export default function Header({
                     <button
                       type="button"
                       onClick={() => setOpen((v) => !v)}
-                      className="ml-1 inline-flex size-9 items-center justify-center rounded-full border border-white/40 bg-white/60 text-sky-950 shadow-sm transition hover:bg-white/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/40 md:hidden"
+                      className="ml-1 inline-flex size-9 items-center justify-center rounded-full border border-white/40 bg-white/60 text-sky-950 shadow-sm transition hover:bg-white/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/40 xl:hidden"
                       aria-label="Abrir menú"
                       aria-expanded={open}
                     >
@@ -224,11 +220,11 @@ export default function Header({
           <>
             <button
               onClick={() => setOpen(false)}
-              className="fixed inset-0 z-[65] bg-black/20 backdrop-blur-[2px] md:hidden"
+              className="fixed inset-0 z-[65] bg-black/20 backdrop-blur-[2px] xl:hidden"
               aria-label="Cerrar menú"
             />
             <div
-              className="fixed z-[75] md:hidden"
+              className="fixed z-[75] xl:hidden"
               style={{
                 top: panelTop + 10,
                 left: 0,
@@ -246,6 +242,8 @@ export default function Header({
                       { href: "#roles", label: "Para roles" },
                       { href: "#seguridad", label: "Seguridad" },
                       { href: "#faq", label: "FAQ" },
+                      { href: "#pricing", label: "Precios" },
+                      { href: "#registro", label: "Registrarse" },
                       { href: "#contacto", label: "Contacto" },
                     ].map((item) => (
                       <li key={item.href}>

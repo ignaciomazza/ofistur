@@ -1,7 +1,4 @@
-import {
-  normalizeCurrencyCode,
-  toAmountNumber,
-} from "@/lib/groups/financeShared";
+import { normalizeCurrencyCode, toAmountNumber } from "@/lib/groups/currency";
 
 export const GROUP_CONTEXT_BOOKING_BASE = 700_000_000;
 export const GROUP_INVENTORY_SERVICE_BASE = 900_000_000;
@@ -92,6 +89,7 @@ export type InventoryContextServiceRow = {
 
 type InventoryFinancialMeta = {
   v?: unknown;
+  operatorId?: unknown;
   pricingMode?: unknown;
   costTotalPrice?: unknown;
   saleUnitPrice?: unknown;
@@ -103,6 +101,26 @@ function toNonNegativeMoney(value: unknown): number | null {
   const parsed = toAmountNumber(value);
   if (!Number.isFinite(parsed) || parsed < 0) return null;
   return Number(parsed.toFixed(2));
+}
+
+function readStoredCost(value: unknown): number | null {
+  if (
+    typeof value !== "number" &&
+    typeof value !== "string" &&
+    !(
+      value &&
+      typeof value === "object" &&
+      "toNumber" in value &&
+      typeof value.toNumber === "function"
+    )
+  )
+    return null;
+  if (typeof value === "string" && !value.trim()) return null;
+  const parsed =
+    typeof value === "string" ? Number(value) : toAmountNumber(value);
+  return Number.isFinite(parsed) && parsed >= 0
+    ? Number(parsed.toFixed(2))
+    : null;
 }
 
 function parseInventoryFinancialMeta(
@@ -120,6 +138,39 @@ function parseInventoryFinancialMeta(
   } catch {
     return null;
   }
+}
+
+export function resolveInventoryOperator(note: string | null): number | null {
+  const id = parseInventoryFinancialMeta(note)?.operatorId;
+  return typeof id === "number" &&
+    Number.isSafeInteger(id) &&
+    id > 0 &&
+    id <= 2_147_483_647
+    ? id
+    : null;
+}
+
+export function readInventoryCost(
+  row: Pick<InventoryContextServiceRow, "unit_cost" | "total_qty" | "note">,
+) {
+  const recordedTotal = readStoredCost(
+    parseInventoryFinancialMeta(row.note)?.costTotalPrice,
+  );
+  const unitCost = readStoredCost(row.unit_cost);
+  const quantity = Number(row.total_qty);
+  if (recordedTotal != null)
+    return {
+      total: recordedTotal,
+      unitCost,
+      source: "inventory_total" as const,
+    };
+  if (unitCost != null && Number.isSafeInteger(quantity) && quantity > 0)
+    return {
+      total: Number((unitCost * quantity).toFixed(2)),
+      unitCost,
+      source: "inventory_unit" as const,
+    };
+  return { total: null, unitCost, source: null };
 }
 
 export function resolveInventorySaleUnitPrice(

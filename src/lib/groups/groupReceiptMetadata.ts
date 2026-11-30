@@ -1,4 +1,4 @@
-import { normalizeCurrencyCode } from "@/lib/groups/financeShared";
+import { normalizeCurrencyCode } from "@/lib/groups/currency";
 import {
   DEFAULT_RECEIPT_ADJUSTMENT_LABEL,
   normalizeReceiptAdjustmentLabel,
@@ -44,12 +44,22 @@ export type GroupReceiptStoredPaymentLine = {
   fee_amount: number;
   payment_method_id?: number | null;
   account_id?: number | null;
+  operator_id?: number | null;
+  credit_account_id?: number | null;
   payment_method?: string | null;
   account?: string | null;
   fee_mode?: "FIXED" | "PERCENT";
   fee_value?: number;
   fee_label?: string | null;
 };
+
+export const OPERATOR_CREDIT_METHOD = "Crédito operador";
+export const VIRTUAL_OPERATOR_CREDIT_METHOD_ID = 999_000_000;
+
+export function isOperatorCreditMethodName(value: unknown): boolean {
+  return typeof value === "string" &&
+    value.trim().toLowerCase() === OPERATOR_CREDIT_METHOD.toLowerCase();
+}
 
 export function normalizeGroupReceiptStoredPayments(
   raw: unknown,
@@ -60,14 +70,21 @@ export function normalizeGroupReceiptStoredPayments(
     if (!isRecord(item)) continue;
     const amount = Math.max(0, toNumber(item.amount));
     const feeAmount = Math.max(0, toNumber(item.fee_amount));
-    if (amount <= 0 && feeAmount <= 0) continue;
-
+    const operatorId = item.operator_id;
+    const creditAccountId = item.credit_account_id;
     const paymentCurrency = normalizeCurrencyCode(
       item.payment_currency ?? item.paymentCurrency ?? "ARS",
     );
     const paymentMethodId = toPositiveIntOrNull(
       item.payment_method_id ?? item.paymentMethodId,
     );
+    const paymentMethod = toOptionalString(item.payment_method ?? item.paymentMethod);
+    if (
+      amount <= 0 && feeAmount <= 0 &&
+      !operatorId && !creditAccountId &&
+      paymentMethodId !== VIRTUAL_OPERATOR_CREDIT_METHOD_ID &&
+      !isOperatorCreditMethodName(paymentMethod)
+    ) continue;
     const accountId = toPositiveIntOrNull(item.account_id ?? item.accountId);
     const feeModeRaw = String(item.fee_mode ?? item.feeMode ?? "")
       .trim()
@@ -88,7 +105,9 @@ export function normalizeGroupReceiptStoredPayments(
       fee_amount: feeAmount,
       payment_method_id: paymentMethodId,
       account_id: accountId,
-      payment_method: toOptionalString(item.payment_method ?? item.paymentMethod),
+      ...(operatorId != null ? { operator_id: parseCreditId(operatorId) } : {}),
+      ...(creditAccountId != null ? { credit_account_id: parseCreditId(creditAccountId) } : {}),
+      payment_method: paymentMethod,
       account: toOptionalString(item.account),
       fee_mode: feeMode,
       fee_value: feeValue,
@@ -103,6 +122,11 @@ export function normalizeGroupReceiptStoredPayments(
     });
   }
   return out;
+}
+
+function parseCreditId(value: unknown): number {
+  const id = typeof value === "number" || typeof value === "string" ? Number(value) : 0;
+  return Number.isInteger(id) && id > 0 && id <= 2_147_483_647 ? id : 0;
 }
 
 export function asGroupReceiptMetadata(raw: unknown): Record<string, unknown> {

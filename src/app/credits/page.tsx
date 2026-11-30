@@ -2,6 +2,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import ProtectedRoute from "@/components/ProtectedRoute";
 import Spinner from "@/components/Spinner";
 import { useAuth } from "@/context/AuthContext";
@@ -115,6 +116,14 @@ type CreditEntry = {
   doc_type?: string | null; // "investment" | "receipt" | ...
   booking_id?: number | null;
   receipt_id?: number | null;
+  travel_group_receipt_id?: number | null;
+  travelGroupReceipt?: { travel_group_id: number; agency_travel_group_receipt_id: number | null } | null;
+  travel_group_operator_payment_id?: number | null;
+  reference?: string | null;
+  travelGroupOperatorPayment?: {
+    travel_group_id: number;
+    agency_travel_group_operator_payment_id: number | null;
+  } | null;
   investment_id?: number | null;
   operator_due_id?: number | null;
   created_by?: number | null;
@@ -1221,6 +1230,7 @@ export default function CreditsPage() {
                                           ? "emerald"
                                           : "zinc";
                                     const meta = docTypeMeta(m.doc_type);
+                                    const groupPayment = m.travelGroupOperatorPayment;
 
                                     return (
                                       <div
@@ -1237,7 +1247,7 @@ export default function CreditsPage() {
                                               className={pillClasses(meta.tone)}
                                             >
                                               {meta.icon}
-                                              {meta.label}
+                                              {groupPayment ? "Pago grupal a operador" : meta.label}
                                             </span>
                                           </div>
 
@@ -1273,7 +1283,15 @@ export default function CreditsPage() {
                                           </div>
 
                                           <div className="mt-1 text-xs opacity-60">
-                                            {m.booking_id
+                                            {groupPayment ? (
+                                              <Link href={`/groups/${groupPayment.travel_group_id}`} className="underline" title={m.reference ?? undefined}>
+                                                Pago grupal N° {groupPayment.agency_travel_group_operator_payment_id ?? m.travel_group_operator_payment_id}
+                                              </Link>
+                                            ) : m.travelGroupReceipt ? (
+                                              <Link href={`/groups/${m.travelGroupReceipt.travel_group_id}`} className="underline">
+                                                Recibo grupal GR-{String(m.travelGroupReceipt.agency_travel_group_receipt_id ?? m.travel_group_receipt_id).padStart(6, "0")}
+                                              </Link>
+                                            ) : m.booking_id
                                               ? `Reserva ${m.booking_id}`
                                               : m.receipt_id
                                                 ? `Recibo ${m.receipt_id}`

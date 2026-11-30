@@ -28,7 +28,7 @@ export const PLAN_FEATURE_MIN: Record<PlanFeatureKey, PlanKey> = {
   calendar: "medio",
   resources: "medio",
   templates: "medio",
-  groups: "pro",
+  groups: "basico",
   insights: "medio",
   client_stats: "medio",
   cashbox: "medio",

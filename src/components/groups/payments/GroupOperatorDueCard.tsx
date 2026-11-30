@@ -1,9 +1,17 @@
 "use client";
-import { useMemo, useState, useCallback, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
 import { Operator, OperatorDue, Service } from "@/types";
 import type { GroupFinanceContext } from "@/components/groups/finance/contextTypes";
 import Spinner from "@/components/Spinner";
 import { toast } from "react-toastify";
+import { getRegisteredOperatorDueStatus } from "./operatorDueStatus";
 import {
   formatDateInBuenosAires,
   toDateKeyInBuenosAiresLegacySafe,
@@ -65,20 +73,12 @@ const Chip = ({ children, tone = "neutral" }: ChipProps) => {
 };
 
 const STATUS_OPTIONS = [
-  { value: "PENDIENTE", label: "Pendiente", tone: "warn" },
-  { value: "PAGADA", label: "Pagada", tone: "success" },
-  { value: "CANCELADA", label: "Cancelada", tone: "neutral" },
+  { value: "PENDIENTE", tone: "warn" },
+  { value: "PAGADA", tone: "success" },
+  { value: "CANCELADA", tone: "neutral" },
 ] as const;
 
 type StatusValue = (typeof STATUS_OPTIONS)[number]["value"];
-
-const normalizeStatus = (status?: string): StatusValue => {
-  const normalized = (status || "").trim().toUpperCase();
-  if (normalized === "PAGO" || normalized === "PAGADA") return "PAGADA";
-  if (normalized === "CANCELADA" || normalized === "CANCELADO")
-    return "CANCELADA";
-  return "PENDIENTE";
-};
 
 const todayKey = () => todayDateKeyInBuenosAires();
 
@@ -116,9 +116,12 @@ export default function GroupOperatorDueCard({
 }: Props) {
   const [loadingDelete, setLoadingDelete] = useState(false);
   const [updatingStatus, setUpdatingStatus] = useState(false);
-  const [localStatus, setLocalStatus] = useState<StatusValue>(() =>
-    normalizeStatus(due.status),
-  );
+  const [localStatus, setLocalStatus] = useState(due.status);
+  const statusSelectId = useId();
+
+  useEffect(() => {
+    setLocalStatus(due.status);
+  }, [due.status]);
 
   const fmtMoney = useCallback((v?: number | string | null, curr?: string) => {
     const n =
@@ -183,13 +186,12 @@ export default function GroupOperatorDueCard({
     return `Operador Nº ${formatAgencyNumber(entry?.displayId)}`;
   }, [service, operatorIndex]);
 
-  const statusMeta = useMemo(
-    () => STATUS_OPTIONS.find((opt) => opt.value === localStatus),
-    [localStatus],
+  const registeredStatus = getRegisteredOperatorDueStatus(localStatus);
+  const statusMeta = STATUS_OPTIONS.find(
+    (option) => option.value === registeredStatus.value,
   );
-
   const statusTone = statusMeta?.tone ?? "warn";
-  const statusLabel = statusMeta?.label ?? localStatus;
+  const statusLabel = registeredStatus.label || "Pendiente";
 
   const dueKey = useMemo(
     () => dateKeyFrom(due?.due_date),
@@ -212,7 +214,10 @@ export default function GroupOperatorDueCard({
     return dueKey < todayKey();
   }, [dueKey]);
 
-  const showOverdue = isOverdue && localStatus === "PENDIENTE";
+  const showOverdue =
+    isOverdue &&
+    registeredStatus.value !== "PAGADA" &&
+    registeredStatus.value !== "CANCELADA";
 
   const canEdit =
     role === "administrativo" ||
@@ -240,7 +245,7 @@ export default function GroupOperatorDueCard({
   };
 
   const updateStatus = async (next: StatusValue) => {
-    if (next === localStatus) return;
+    if (next === registeredStatus.value) return;
     setUpdatingStatus(true);
     const prev = localStatus;
     setLocalStatus(next);
@@ -293,18 +298,32 @@ export default function GroupOperatorDueCard({
       {canEdit && (
         <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-sky-300/70 pt-4 dark:border-sky-600/30">
           <div className="flex items-center gap-2">
-            <label className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400 md:text-xs">
+            <label
+              htmlFor={statusSelectId}
+              className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400 md:text-xs"
+            >
               Estado
             </label>
             <select
               className="min-w-[140px] cursor-pointer appearance-none rounded-full border border-sky-300/80 bg-white px-3 py-1 text-center text-[11px] font-medium outline-none dark:border-sky-600/30 dark:bg-sky-950/10 md:text-xs"
-              value={localStatus}
-              onChange={(e) => updateStatus(e.target.value as StatusValue)}
+              id={statusSelectId}
+              value={registeredStatus.value}
+              onChange={(event) => {
+                const option = STATUS_OPTIONS.find(
+                  ({ value }) => value === event.target.value,
+                );
+                if (option) void updateStatus(option.value);
+              }}
               disabled={updatingStatus}
             >
+              {!statusMeta ? (
+                <option value={registeredStatus.value} disabled>
+                  {statusLabel}
+                </option>
+              ) : null}
               {STATUS_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
-                  {opt.label}
+                  {getRegisteredOperatorDueStatus(opt.value).label}
                 </option>
               ))}
             </select>

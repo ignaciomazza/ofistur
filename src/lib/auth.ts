@@ -24,7 +24,9 @@ export type AuthContext = {
   email?: string;
 };
 
-function getTokenFromRequest(req: NextApiRequest): string | null {
+type AuthRequest = Pick<NextApiRequest, "headers" | "cookies">;
+
+function getTokenFromRequest(req: AuthRequest): string | null {
   if (req.cookies?.token) return req.cookies.token;
   const auth = req.headers.authorization || "";
   if (auth.startsWith("Bearer ")) return auth.slice(7);
@@ -41,7 +43,7 @@ function getTokenFromRequest(req: NextApiRequest): string | null {
 }
 
 export async function resolveAuth(
-  req: NextApiRequest,
+  req: AuthRequest,
 ): Promise<AuthContext | null> {
   const token = getTokenFromRequest(req);
   if (!token) return null;
@@ -54,8 +56,6 @@ export async function resolveAuth(
     const p = payload as TokenPayload;
 
     const id_user = Number(p.id_user ?? p.userId ?? p.uid) || 0;
-    const id_agency = Number(p.id_agency ?? p.agencyId ?? p.aid) || 0;
-    const role = normalizeRole(p.role);
     const email = p.email;
 
     if (id_user || email) {
@@ -67,15 +67,13 @@ export async function resolveAuth(
         return {
           id_user: user.id_user,
           id_agency: user.id_agency,
-          role: normalizeRole(user.role) || role,
+          role: normalizeRole(user.role),
           email: user.email ?? undefined,
         };
       }
     }
 
-    if (id_user && id_agency) {
-      return { id_user, id_agency, role, email: email ?? undefined };
-    }
+    // A valid signature does not keep a deleted user or an old role authenticated.
   } catch {
     return null;
   }

@@ -121,7 +121,7 @@ export default async function handler(
     return res.status(405).json({ error: `Method ${req.method} Not Allowed` });
   }
 
-  const ctx = await requireGroupFinanceContext(req, res);
+  const ctx = await requireGroupFinanceContext(req, res, { operation: "summary" });
   if (!ctx) return;
 
   const scope = parseSummaryScope(pickQueryValue(req.query.scope));
@@ -188,6 +188,7 @@ export default async function handler(
       operatorPayments,
       operatorDues,
       invoices,
+      fiscalInvoices,
       passengers,
     ] = await Promise.all([
       prisma.agency.findUnique({
@@ -297,6 +298,9 @@ export default async function handler(
           status: true,
         },
       }),
+      prisma.invoice.findMany({where:{id_agency:ctx.auth.id_agency,travel_group_id:ctx.group.id_travel_group,
+        ...(resolvedScope.type === "departure" ? {groupPassenger:{travel_group_departure_id:departureFilter}} : {})},
+        select:{total_amount:true,currency:true,status:true,credit_notes:{select:{total_amount:true,currency:true,status:true}}}}),
       prisma.travelGroupPassenger.findMany({
         where: {
           id_agency: ctx.auth.id_agency,
@@ -355,7 +359,10 @@ export default async function handler(
       })),
       operatorPayments,
       operatorDues,
-      invoices,
+      invoices: [...invoices,...fiscalInvoices.flatMap(invoice=>[
+        {total_amount:invoice.total_amount,currency:invoice.currency,status:invoice.status},
+        ...invoice.credit_notes.map(note=>({total_amount:-note.total_amount,currency:note.currency,status:note.status})),
+      ])],
       passengerSaleOverrides,
     });
 

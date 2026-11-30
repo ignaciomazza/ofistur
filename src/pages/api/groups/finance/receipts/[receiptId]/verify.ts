@@ -45,6 +45,7 @@ type ExistingGroupReceipt = {
   payment_method: string | null;
   account: string | null;
   metadata: Prisma.JsonValue | null;
+  edit_version: string;
 };
 
 type UpdatedGroupReceipt = {
@@ -77,7 +78,10 @@ export default async function handler(
     return res.status(403).json({ error: "Plan insuficiente" });
   }
 
-  const financeGrants = await getFinanceSectionGrants(auth.id_agency, auth.id_user);
+  const financeGrants = await getFinanceSectionGrants(
+    auth.id_agency,
+    auth.id_user,
+  );
   const canVerify = canAccessFinanceSection(
     auth.role,
     financeGrants,
@@ -87,11 +91,12 @@ export default async function handler(
     return res.status(403).json({ error: "Sin permisos" });
   }
 
-  const [hasVerificationStatus, hasVerifiedAt, hasVerifiedBy] = await Promise.all([
-    hasSchemaColumn("TravelGroupReceipt", "verification_status"),
-    hasSchemaColumn("TravelGroupReceipt", "verified_at"),
-    hasSchemaColumn("TravelGroupReceipt", "verified_by"),
-  ]);
+  const [hasVerificationStatus, hasVerifiedAt, hasVerifiedBy] =
+    await Promise.all([
+      hasSchemaColumn("TravelGroupReceipt", "verification_status"),
+      hasSchemaColumn("TravelGroupReceipt", "verified_at"),
+      hasSchemaColumn("TravelGroupReceipt", "verified_by"),
+    ]);
   const hasVerificationColumns =
     hasVerificationStatus && hasVerifiedAt && hasVerifiedBy;
 
@@ -115,7 +120,8 @@ export default async function handler(
       r."id_travel_group_receipt",
       r."payment_method",
       r."account",
-      r."metadata"
+      r."metadata",
+      r."updated_at"::TEXT AS "edit_version"
     FROM "TravelGroupReceipt" r
     WHERE r."id_travel_group_receipt" = ${receiptId}
       AND r."id_agency" = ${auth.id_agency}
@@ -152,7 +158,8 @@ export default async function handler(
   }
 
   const receiptForRule = {
-    payment_method_id: methodIdByName.get(normText(receipt.payment_method)) ?? null,
+    payment_method_id:
+      methodIdByName.get(normText(receipt.payment_method)) ?? null,
     account_id: accountIdByName.get(normText(receipt.account)) ?? null,
     payments: readGroupReceiptPaymentsFromMetadata(receipt.metadata).map(
       (line) => ({
@@ -172,7 +179,9 @@ export default async function handler(
     where: { id_agency: auth.id_agency },
     select: { receipt_verification_rules: true },
   });
-  const rules = normalizeReceiptVerificationRules(config?.receipt_verification_rules);
+  const rules = normalizeReceiptVerificationRules(
+    config?.receipt_verification_rules,
+  );
   const rule = pickReceiptVerificationRule(rules, auth.id_user);
 
   if (rule && ruleHasRestrictions(rule)) {
@@ -192,39 +201,37 @@ export default async function handler(
     verifiedBy: status === "VERIFIED" ? auth.id_user : null,
   });
 
-  let updated: UpdatedGroupReceipt | null = null;
-  if (hasVerificationColumns) {
-    updated = await prisma.travelGroupReceipt.update({
-      where: { id_travel_group_receipt: receipt.id_travel_group_receipt },
-      data: {
-        verification_status: status,
-        verified_at: status === "VERIFIED" ? now : null,
-        verified_by: status === "VERIFIED" ? auth.id_user : null,
-        metadata: nextMetadata as Prisma.InputJsonValue,
-      },
-      select: {
-        id_travel_group_receipt: true,
-        verification_status: true,
-        verified_at: true,
-        verified_by: true,
-        metadata: true,
-      },
-    });
-  } else {
-    updated = await prisma.travelGroupReceipt.update({
-      where: { id_travel_group_receipt: receipt.id_travel_group_receipt },
-      data: {
-        metadata: nextMetadata as Prisma.InputJsonValue,
-      },
-      select: {
-        id_travel_group_receipt: true,
-        metadata: true,
-      },
-    }) as UpdatedGroupReceipt;
-  }
-
+  // Compare the version read for authorization. An intervening edit must be
+  // reviewed again rather than verifying stale account/method information.
+  const [updated] = await prisma.$queryRaw<UpdatedGroupReceipt[]>(Prisma.sql`
+    UPDATE "TravelGroupReceipt"
+    SET "metadata" = ${nextMetadata}::jsonb,
+        "updated_at" = GREATEST(clock_timestamp(), "updated_at" + INTERVAL '1 millisecond')
+        ${
+          hasVerificationColumns
+            ? Prisma.sql`,
+          "verification_status" = ${status},
+          "verified_at" = ${status === "VERIFIED" ? now : null},
+          "verified_by" = ${status === "VERIFIED" ? auth.id_user : null}
+        `
+            : Prisma.empty
+        }
+    WHERE "id_travel_group_receipt" = ${receiptId}
+      AND "id_agency" = ${auth.id_agency}
+      AND "updated_at"::TEXT = ${receipt.edit_version}
+    RETURNING "id_travel_group_receipt", "metadata",
+      ${
+        hasVerificationColumns
+          ? Prisma.sql`"verification_status", "verified_at", "verified_by"`
+          : Prisma.sql`NULL::TEXT AS "verification_status", NULL::TIMESTAMP AS "verified_at", NULL::INTEGER AS "verified_by"`
+      }
+  `);
   if (!updated) {
-    return res.status(404).json({ error: "Recibo no encontrado" });
+    return res.status(409).json({
+      error:
+        "El recibo cambió mientras intentabas verificarlo. Actualizá la lista y revisalo nuevamente.",
+      code: "GROUP_FINANCE_RECEIPT_CHANGED",
+    });
   }
 
   const resolvedState = resolveGroupReceiptVerificationState({

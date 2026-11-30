@@ -201,8 +201,22 @@ const styles = StyleSheet.create({
     paddingTop: 6,
     alignItems: "flex-end",
   },
-  qr: { width: 120, height: 120, marginTop: 10 },
-  footer: { fontSize: 8, textAlign: "center", marginTop: 36, color: "#777" },
+  authorization: {
+    marginTop: 12,
+    flexDirection: "row",
+    alignItems: "center",
+    columnGap: 12,
+  },
+  qr: { width: 120, height: 120 },
+  footer: {
+    position: "absolute",
+    bottom: 30,
+    left: 60,
+    right: 60,
+    fontSize: 8,
+    textAlign: "center",
+    color: "#777",
+  },
 });
 
 /* ====== Componente ====== */
@@ -442,13 +456,16 @@ const InvoiceDocument: React.FC<{
           </Text>
         </View>
 
-        {/* QR + CAE */}
-        {qrBase64 && (
-          // eslint-disable-next-line jsx-a11y/alt-text
-          <Image style={styles.qr} src={qrBase64} />
-        )}
-        <Text>CAE N°: {CAE}</Text>
-        <Text>Vto. CAE: {caeVto}</Text>
+        <View style={styles.authorization} wrap={false}>
+          {qrBase64 && (
+            // eslint-disable-next-line jsx-a11y/alt-text
+            <Image style={styles.qr} src={qrBase64} />
+          )}
+          <View>
+            <Text>CAE N°: {CAE}</Text>
+            <Text>Vto. CAE: {caeVto}</Text>
+          </View>
+        </View>
 
         <Text style={styles.footer} fixed>
           Este comprobante es copia fiel de la factura electrónica.

@@ -60,3 +60,13 @@ npm run db:check-alignment
 Guía completa:
 
 - `docs/DATABASE_RUNTIME_MIGRATIONS.md`
+
+## Registro web de agencias
+
+- La landing (`/#registro`) y `/qr` comparten el formulario de alta y el servicio `src/services/users/agencySignup.ts`.
+- `POST /api/signup` y `POST /api/qr-signup` requieren nombre, agencia, razón social, CUIT real, email, contraseña y `plan_key` (`basico`, `medio`, `pro`).
+- Agencia, primer usuario gerente, configuración del plan y lead se crean en una sola transacción. El email se guarda en minúsculas y el CUIT sin formato; se rechazan duplicados sin vincular usuarios a agencias existentes.
+- El plan se guarda con los 3 usuarios incluidos. El alta no crea una suscripción de cobro ni cambia la activación de pagos existente. No se define un período de prueba automático.
+- Las contraseñas se guardan únicamente como hash bcrypt y no se devuelven en la respuesta. Después del alta se usa el login actual.
+- Ambos endpoints comparten controles de origen, tamaño del cuerpo, campo anti-bots y límite de 5 intentos por dirección cada 15 minutos. El límite es por instancia de servidor; un despliegue con varias instancias debe complementarlo con un límite compartido en la infraestructura.
+- No se agregan tablas ni migraciones. Las pruebas de alta/login usan persistencia simulada, sin crear agencias en producción.

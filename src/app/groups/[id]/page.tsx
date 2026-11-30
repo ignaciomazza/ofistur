@@ -5,18 +5,23 @@ import {
   ChangeEvent,
   FormEvent,
   ReactNode,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
-import { useParams } from "next/navigation";
+import { useParams, useSearchParams } from "next/navigation";
 import { toast, ToastContainer } from "react-toastify";
 import "react-toastify/dist/ReactToastify.css";
 import { AnimatePresence, motion } from "framer-motion";
 import { requestGroupApi } from "@/lib/groups/clientApi";
-import { authFetch } from "@/utils/authFetch";
+import type { GroupFinancePermissions } from "@/lib/groups/financePermissions";
+import { decodeInventoryServiceId } from "@/lib/groups/inventoryServiceRefs";
+import { normalizeCurrencyCode as normalizeFiscalCurrency } from "@/lib/groups/currency";
+import { getInvoiceCae } from "@/utils/invoiceFiscalAuthorization";
+import { parseAmountInput } from "@/utils/receipts/receiptForm";
 import ClientPicker from "@/components/clients/ClientPicker";
 import DestinationPicker, {
   DestinationOption,
@@ -42,22 +47,32 @@ import {
 } from "@/utils/clientConfig";
 import { useAuth } from "@/context/AuthContext";
 import GroupReceiptForm from "@/components/groups/collections/GroupReceiptForm";
+import GroupReceiptRecovery from "@/components/groups/collections/GroupReceiptRecovery";
+import { useGroupReceiptAttempts } from "@/components/groups/collections/useGroupReceiptAttempts";
 import GroupReceiptList from "@/components/groups/collections/GroupReceiptList";
 import GroupClientPaymentForm from "@/components/groups/collections/GroupClientPaymentForm";
 import GroupClientPaymentList from "@/components/groups/collections/GroupClientPaymentList";
+import GroupPaymentTemplatePanel from "@/components/groups/collections/GroupPaymentTemplatePanel";
 import GroupOperatorDueForm from "@/components/groups/payments/GroupOperatorDueForm";
 import GroupOperatorDueList from "@/components/groups/payments/GroupOperatorDueList";
 import GroupOperatorPaymentForm from "@/components/groups/payments/GroupOperatorPaymentForm";
 import GroupOperatorPaymentList from "@/components/groups/payments/GroupOperatorPaymentList";
+import GroupOperatorDetailPanel from "@/components/groups/payments/GroupOperatorDetailPanel";
 import type { InvestmentItem as GroupOperatorPaymentItem } from "@/components/groups/payments/GroupOperatorPaymentCard";
 import GroupInvoiceForm, {
   type InvoiceFormData,
 } from "@/components/groups/billing/GroupInvoiceForm";
 import GroupInvoiceList from "@/components/groups/billing/GroupInvoiceList";
+import { useGroupCreditNoteAttempt } from "@/components/groups/billing/useGroupCreditNoteAttempt";
+import { useGroupInvoiceAttempt } from "@/components/groups/billing/useGroupInvoiceAttempt";
+import InvoiceList from "@/components/invoices/InvoiceList";
 import GroupFinanceSummaryPanel, {
   type GroupFinanceSummaryPayload,
 } from "@/components/groups/finance/GroupFinanceSummaryPanel";
 import CreditNoteList from "@/components/credit-notes/CreditNoteList";
+import CreditNoteForm, {
+  type CreditNoteFormData,
+} from "@/components/credit-notes/CreditNoteForm";
 import type { ServiceLite, SubmitResult } from "@/types/receipts";
 import {
   computeManualTotals,
@@ -560,6 +575,7 @@ function formatSaleInputAmount(value: number | null | undefined): string {
 function toReceiptServiceLite(service: Service): ServiceLite {
   return {
     id_service: service.id_service,
+    agency_service_id: service.agency_service_id,
     description:
       service.description || service.type || `Servicio ${service.id_service}`,
     currency: normalizeCurrencyCode(service.currency || "ARS"),
@@ -759,15 +775,21 @@ type SectionFilterKey =
 
 const SECTION_FILTERS: ReadonlyArray<{
   id: SectionFilterKey;
+  slug: string;
   label: string;
   tone: "sky" | "emerald" | "amber";
 }> = [
-  { id: "RESUMEN", label: "Resumen", tone: "sky" },
-  { id: "GRUPAL", label: "Grupal", tone: "emerald" },
-  { id: "COBROS", label: "Cobros", tone: "sky" },
-  { id: "PAGOS", label: "Pagos", tone: "amber" },
-  { id: "FACTURACION", label: "Facturación", tone: "emerald" },
+  { id: "RESUMEN", slug: "summary", label: "Resumen", tone: "sky" },
+  { id: "GRUPAL", slug: "group", label: "Grupal", tone: "emerald" },
+  { id: "COBROS", slug: "collections", label: "Cobros", tone: "sky" },
+  { id: "PAGOS", slug: "payments", label: "Pagos", tone: "amber" },
+  { id: "FACTURACION", slug: "billing", label: "Facturación", tone: "emerald" },
 ] as const;
+
+function groupLinkId(value: string | null | undefined) {
+  const id = Number(value);
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
 
 const createEmptyInvoiceFormData = (): InvoiceFormData => ({
   tipoFactura: "6",
@@ -1529,9 +1551,52 @@ function toFriendlyServiceOptionsError(message: string): string {
 }
 
 export default function GroupDetailPage() {
+  return (
+    <Suspense fallback={<p role="status" className="p-6">Cargando grupal…</p>}>
+      <GroupDetail />
+    </Suspense>
+  );
+}
+
+function GroupDetail() {
   const params = useParams<{ id: string }>();
+  const searchParams = useSearchParams();
   const groupId = String(params?.id || "");
+  const requestedSection =
+    SECTION_FILTERS.find((section) => section.slug === searchParams?.get("section"))?.id ?? "RESUMEN";
+  const linkedDepartureId = groupLinkId(searchParams?.get("departureId"));
+  const linkedInventoryId = groupLinkId(searchParams?.get("inventoryId"));
+  const linkedOperatorId = groupLinkId(searchParams?.get("operatorId"));
+  const linkedDueId = groupLinkId(searchParams?.get("dueId"));
+  const linkedDues = searchParams?.get("view") === "dues";
   const { token, role } = useAuth();
+  const [financePermissions, setFinancePermissions] =
+    useState<GroupFinancePermissions | null>(null);
+  const [permissionsError, setPermissionsError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setFinancePermissions(null);
+    setPermissionsError(null);
+    if (!token || !groupId) return;
+    const abort = new AbortController();
+    void requestGroupApi<GroupFinancePermissions>(
+      `/api/groups/${encodeURIComponent(groupId)}/finance/permissions`,
+      { credentials: "include", cache: "no-store", signal: abort.signal },
+      "No pudimos validar los permisos financieros.",
+    )
+      .then((permissions) => {
+        if (!abort.signal.aborted) setFinancePermissions(permissions);
+      })
+      .catch((error: unknown) => {
+        if (!abort.signal.aborted)
+          setPermissionsError(
+            error instanceof Error
+              ? error.message
+              : "No pudimos validar los permisos financieros.",
+          );
+      });
+    return () => abort.abort();
+  }, [groupId, token]);
 
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
@@ -1636,8 +1701,30 @@ export default function GroupDetailPage() {
   const [inventoryDraft, setInventoryDraft] = useState<InventoryDraft>(() =>
     defaultInventoryDraft(undefined, { defaultTransferFeePct: 2.4 }),
   );
-  const [sectionFilter, setSectionFilter] =
-    useState<SectionFilterKey>("RESUMEN");
+  const visibleSectionFilters = useMemo(
+    () =>
+      SECTION_FILTERS.filter((section) => {
+        if (section.id === "GRUPAL") return true;
+        if (section.id === "RESUMEN") return financePermissions?.summary;
+        if (section.id === "COBROS")
+          return (
+            financePermissions?.paymentPlans || financePermissions?.receiptsRead
+          );
+        if (section.id === "PAGOS") return financePermissions?.operatorPayments;
+        return financePermissions?.billing;
+      }),
+    [financePermissions],
+  );
+  const sectionFilter =
+    financePermissions && !visibleSectionFilters.some((section) => section.id === requestedSection)
+      ? "GRUPAL"
+      : requestedSection;
+  useEffect(() => {
+    if (sectionFilter !== "GRUPAL" || linkedInventoryId == null || !inventories.length) return;
+    const inventory = document.getElementById(`group-inventory-${linkedInventoryId}`);
+    inventory?.focus({ preventScroll: true });
+    inventory?.scrollIntoView({ block: "nearest" });
+  }, [linkedInventoryId, sectionFilter, inventories]);
   const [summaryData, setSummaryData] =
     useState<GroupFinanceSummaryPayload | null>(null);
   const [summaryLoading, setSummaryLoading] = useState(false);
@@ -1659,16 +1746,47 @@ export default function GroupDetailPage() {
   const [editingCollectReceipt, setEditingCollectReceipt] =
     useState<Receipt | null>(null);
 
+  const collectReceiptAttempts = useGroupReceiptAttempts(group?.id_travel_group, groupId);
+  const collectPaymentSnapshotRef = useRef<{
+    passengerId: number;
+    payments: ClientPayment[];
+  } | null>(null);
+
   const [financeContext, setFinanceContext] =
     useState<GroupFinanceContextPayload | null>(null);
+  const financeDataScopeRef = useRef<string | null>(null);
+  const [financeDataScope, setFinanceDataScope] = useState<string | null>(null);
   const [financeInvoices, setFinanceInvoices] = useState<Invoice[]>([]);
   const [financeCreditNotes, setFinanceCreditNotes] = useState<
     CreditNoteWithItems[]
   >([]);
   const [financeInvoiceFormVisible, setFinanceInvoiceFormVisible] =
     useState(false);
-  const [financeInvoiceSubmitting, setFinanceInvoiceSubmitting] =
-    useState(false);
+  const [invoiceOutcomes, setInvoiceOutcomes] = useState<
+    Record<string, { invoices: Invoice[]; message: string; complete: boolean } | null>
+  >({});
+  const [creditNoteFormVisible, setCreditNoteFormVisible] = useState(false);
+  const creditNoteAttempt = useGroupCreditNoteAttempt(
+    group?.id_travel_group,
+    groupId,
+    token,
+  );
+  const [confirmedCreditNote, setConfirmedCreditNote] =
+    useState<{ groupId: string; publicId: string } | null>(null);
+  const [creditNoteFormData, setCreditNoteFormData] =
+    useState<CreditNoteFormData>({
+      invoiceId: "",
+      tipoNota: "",
+      exchangeRate: "",
+      invoiceDate: "",
+      manualTotalsEnabled: false,
+      manualTotal: "",
+      manualBase21: "",
+      manualIva21: "",
+      manualBase10_5: "",
+      manualIva10_5: "",
+      manualExempt: "",
+    });
   const [financeInvoiceFormData, setFinanceInvoiceFormData] =
     useState<InvoiceFormData>(() => createEmptyInvoiceFormData());
   const [financeLoading, setFinanceLoading] = useState(false);
@@ -1688,6 +1806,7 @@ export default function GroupDetailPage() {
     OperatorDue[]
   >([]);
   const [paymentsLoading, setPaymentsLoading] = useState(false);
+  const [operatorDetailReloadKey, setOperatorDetailReloadKey] = useState(0);
   const [paymentsLoadingError, setPaymentsLoadingError] = useState<
     string | null
   >(null);
@@ -1938,8 +2057,8 @@ export default function GroupDetailPage() {
   );
 
   useEffect(() => {
-    void fetchAll();
-  }, [fetchAll]);
+    void fetchAll(linkedDepartureId);
+  }, [fetchAll, linkedDepartureId]);
 
   useEffect(() => {
     activeDepartureRef.current = activeDepartureId;
@@ -1976,6 +2095,25 @@ export default function GroupDetailPage() {
   }, [selectedCollectPassenger?.client_id]);
 
   const selectedFinancePassenger = activePassenger;
+  const selectedFinancePassengerId =
+    selectedFinancePassenger?.id_travel_group_passenger;
+  const invoiceAttempt = useGroupInvoiceAttempt(
+    group?.id_travel_group,
+    groupId,
+    token,
+    selectedFinancePassengerId,
+  );
+  const invoiceOutcomeKey = `${groupId}:${selectedFinancePassengerId}`;
+  const financeSelectionRef = useRef({
+    groupId,
+    passengerId: selectedFinancePassengerId,
+  });
+  useEffect(() => {
+    financeSelectionRef.current = {
+      groupId,
+      passengerId: selectedFinancePassengerId,
+    };
+  }, [groupId, selectedFinancePassengerId]);
 
   const activeDeparture = useMemo(() => {
     if (activeDepartureId == null) return null;
@@ -2028,7 +2166,7 @@ export default function GroupDetailPage() {
       : "all";
 
   const fetchSummaryData = useCallback(async () => {
-    if (!activeSummaryScopeKey) return;
+    if (!activeSummaryScopeKey || !financePermissions?.summary) return;
     setSummaryLoading(true);
     setSummaryLoadingError(null);
     setSummaryData(null);
@@ -2053,7 +2191,7 @@ export default function GroupDetailPage() {
     } finally {
       setSummaryLoading(false);
     }
-  }, [activeSummaryScopeKey, groupId]);
+  }, [activeSummaryScopeKey, groupId, financePermissions?.summary]);
 
   useEffect(() => {
     if (sectionFilter !== "RESUMEN") return;
@@ -2691,7 +2829,14 @@ export default function GroupDetailPage() {
   const fetchCollectFinanceData = useCallback(
     async (clientId: number | null, passengerId: number | null) => {
       const requestId = ++collectFinanceRequestIdRef.current;
-      if (!clientId || clientId <= 0 || !passengerId || passengerId <= 0) {
+      collectPaymentSnapshotRef.current = null;
+      if (
+        !financePermissions ||
+        !clientId ||
+        clientId <= 0 ||
+        !passengerId ||
+        passengerId <= 0
+      ) {
         setCollectContext(null);
         setCollectReceipts([]);
         setCollectClientPayments([]);
@@ -2729,14 +2874,16 @@ export default function GroupDetailPage() {
       }
 
       try {
-        const receiptsData = await requestGroupApi<{ receipts?: Receipt[] }>(
-          `/api/groups/${encodeURIComponent(groupId)}/finance/receipts?passengerId=${passengerId}`,
-          {
-            credentials: "include",
-            cache: "no-store",
-          },
-          "No pudimos cargar los recibos del pasajero en la grupal.",
-        );
+        const receiptsData = financePermissions.receiptsRead
+          ? await requestGroupApi<{ receipts?: Receipt[] }>(
+              `/api/groups/${encodeURIComponent(groupId)}/finance/receipts?passengerId=${passengerId}`,
+              {
+                credentials: "include",
+                cache: "no-store",
+              },
+              "No pudimos cargar los recibos del pasajero en la grupal.",
+            )
+          : { receipts: [] };
         if (requestId !== collectFinanceRequestIdRef.current) return;
         const allReceipts = Array.isArray(receiptsData.receipts)
           ? receiptsData.receipts
@@ -2768,23 +2915,29 @@ export default function GroupDetailPage() {
       }
 
       try {
-        const clientPaymentsData = await requestGroupApi<{
-          payments?: ClientPayment[];
-          items?: ClientPayment[];
-        }>(
-          `/api/groups/${encodeURIComponent(groupId)}/finance/client-payments?passengerId=${passengerId}`,
-          {
-            credentials: "include",
-            cache: "no-store",
-          },
-          "No pudimos cargar las cuotas del pasajero en la grupal.",
-        );
+        const clientPaymentsData = financePermissions.paymentPlans
+          ? await requestGroupApi<{
+              payments?: ClientPayment[];
+              items?: ClientPayment[];
+              schema_ready?: boolean;
+            }>(
+              `/api/groups/${encodeURIComponent(groupId)}/finance/client-payments?passengerId=${passengerId}`,
+              {
+                credentials: "include",
+                cache: "no-store",
+              },
+              "No pudimos cargar las cuotas del pasajero en la grupal.",
+            )
+          : { payments: [] };
         if (requestId !== collectFinanceRequestIdRef.current) return;
         const rows = Array.isArray(clientPaymentsData.payments)
           ? clientPaymentsData.payments
           : Array.isArray(clientPaymentsData.items)
             ? clientPaymentsData.items
             : [];
+        if (financePermissions.paymentPlans && clientPaymentsData.schema_ready !== false) {
+          collectPaymentSnapshotRef.current = { passengerId, payments: rows };
+        }
         setCollectClientPayments(rows);
       } catch (error) {
         if (requestId !== collectFinanceRequestIdRef.current) return;
@@ -2798,7 +2951,7 @@ export default function GroupDetailPage() {
       setCollectLoadingError(errors.length > 0 ? errors[0] : null);
       setCollectLoading(false);
     },
-    [groupId],
+    [groupId, financePermissions],
   );
 
   const refreshCollectData = useCallback(async () => {
@@ -2893,13 +3046,20 @@ export default function GroupDetailPage() {
   );
 
   const refreshPaymentsData = useCallback(async () => {
+    setOperatorDetailReloadKey((value) => value + 1);
     await fetchPaymentsDataByScope(selectedPaymentsScope);
   }, [fetchPaymentsDataByScope, selectedPaymentsScope]);
 
   useEffect(() => {
-    if (sectionFilter !== "PAGOS") return;
+    if (sectionFilter !== "PAGOS" || !financePermissions?.operatorPayments)
+      return;
     void fetchPaymentsDataByScope(selectedPaymentsScope);
-  }, [sectionFilter, fetchPaymentsDataByScope, selectedPaymentsScope]);
+  }, [
+    sectionFilter,
+    financePermissions?.operatorPayments,
+    fetchPaymentsDataByScope,
+    selectedPaymentsScope,
+  ]);
 
   const fetchFinanceDataByScope = useCallback(
     async (
@@ -2908,12 +3068,23 @@ export default function GroupDetailPage() {
     ) => {
       const requestId = ++financeRequestIdRef.current;
       if (!scopeOption || !passengerId || passengerId <= 0) {
+        financeDataScopeRef.current = null;
+        setFinanceDataScope(null);
         setFinanceContext(null);
         setFinanceInvoices([]);
         setFinanceCreditNotes([]);
         setFinanceLoading(false);
         setFinanceLoadingError(null);
         return;
+      }
+
+      const scopeKey = `${groupId}:${passengerId}`;
+      if (financeDataScopeRef.current !== scopeKey) {
+        financeDataScopeRef.current = scopeKey;
+        setFinanceDataScope(scopeKey);
+        setFinanceContext(null);
+        setFinanceInvoices([]);
+        setFinanceCreditNotes([]);
       }
 
       setFinanceLoading(true);
@@ -2972,7 +3143,7 @@ export default function GroupDetailPage() {
         const notesResult = await requestGroupApi<{
           creditNotes?: CreditNoteWithItems[];
         }>(
-          `/api/groups/${encodeURIComponent(groupId)}/finance/credit-notes?scope=${scopeParam}`,
+          `/api/groups/${encodeURIComponent(groupId)}/finance/credit-notes?scope=${scopeParam}&passengerId=${passengerId}`,
           {
             credentials: "include",
             cache: "no-store",
@@ -3011,6 +3182,30 @@ export default function GroupDetailPage() {
     selectedFinanceScope,
   ]);
 
+  async function submitGroupCreditNote(
+    data?: Parameters<typeof creditNoteAttempt.submit>[0],
+  ) {
+    try {
+      const creditNote = await creditNoteAttempt.submit(data);
+      if (!creditNote) return;
+      setConfirmedCreditNote({ groupId, publicId: creditNote.public_id });
+      setCreditNoteFormVisible(false);
+      setCreditNoteFormData((previous) => ({
+        ...previous,
+        invoiceId: "",
+        tipoNota: "",
+      }));
+      toast.success("Nota de crédito confirmada.");
+      await refreshFinanceData();
+    } catch (error) {
+      toast.error(
+        error instanceof Error
+          ? error.message
+          : "No pudimos confirmar la nota de crédito.",
+      );
+    }
+  }
+
   useEffect(() => {
     if (sectionFilter !== "FACTURACION") return;
     void fetchFinanceDataByScope(
@@ -3038,14 +3233,6 @@ export default function GroupDetailPage() {
     setFinanceInvoiceFormData((prev) => ({ ...prev, [key]: value }));
   };
 
-  const parseManualAmount = (value?: string) => {
-    if (value == null) return undefined;
-    const trimmed = String(value).trim();
-    if (!trimmed) return undefined;
-    const num = Number(trimmed.replace(",", "."));
-    return Number.isFinite(num) ? num : undefined;
-  };
-
   const buildManualTotals = (data: {
     manualTotalsEnabled: boolean;
     manualTotal: string;
@@ -3058,12 +3245,12 @@ export default function GroupDetailPage() {
     if (!data.manualTotalsEnabled) return { manualTotals: undefined };
 
     const manualTotals: ManualTotalsInput = {
-      total: parseManualAmount(data.manualTotal),
-      base21: parseManualAmount(data.manualBase21),
-      iva21: parseManualAmount(data.manualIva21),
-      base10_5: parseManualAmount(data.manualBase10_5),
-      iva10_5: parseManualAmount(data.manualIva10_5),
-      exempt: parseManualAmount(data.manualExempt),
+      total: parseAmountInput(data.manualTotal) ?? undefined,
+      base21: parseAmountInput(data.manualBase21) ?? undefined,
+      iva21: parseAmountInput(data.manualIva21) ?? undefined,
+      base10_5: parseAmountInput(data.manualBase10_5) ?? undefined,
+      iva10_5: parseAmountInput(data.manualIva10_5) ?? undefined,
+      exempt: parseAmountInput(data.manualExempt) ?? undefined,
     };
 
     const hasManualValues = Object.values(manualTotals).some(
@@ -3204,9 +3391,82 @@ export default function GroupDetailPage() {
     return msg;
   };
 
+  async function submitGroupInvoice(
+    data?: Parameters<typeof invoiceAttempt.submit>[0],
+  ) {
+    setInvoiceOutcomes((previous) => ({
+      ...previous,
+      [invoiceOutcomeKey]: null,
+    }));
+    try {
+      const result = await invoiceAttempt.submit(data);
+      if (!result) return;
+      const message = result.complete
+        ? result.invoices.length === 1
+          ? "Factura autorizada por ARCA."
+          : "Facturas autorizadas por ARCA."
+        : getInvoiceErrorToast(
+            result.message || "La emisión sigue pendiente de confirmación.",
+          );
+      setInvoiceOutcomes((previous) => ({
+        ...previous,
+        [invoiceOutcomeKey]: {
+          invoices: result.invoices,
+          message,
+          complete: result.complete,
+        },
+      }));
+
+      const current = financeSelectionRef.current;
+      if (current.groupId !== groupId || current.passengerId !== result.passengerId)
+        return;
+
+      if (result.invoices.length) {
+        setFinanceInvoices((previous) => {
+          const byId = new Map(previous.map((row) => [row.id_invoice, row]));
+          result.invoices.forEach((row) => byId.set(row.id_invoice, row));
+          return [...byId.values()];
+        });
+      }
+      if (!result.complete || selectedFinancePassengerId !== result.passengerId)
+        return;
+
+      setFinanceInvoiceFormVisible(false);
+      const paxDni = String(
+        selectedFinanceInvoicePassenger?.client?.dni_number || "",
+      ).replace(/\D/g, "");
+      setFinanceInvoiceFormData({
+        ...createEmptyInvoiceFormData(),
+        clientIds: [String(selectedFinanceInvoiceClientId)],
+        distributionValues: ["100"],
+        paxDocTypes: [paxDni ? "DNI" : ""],
+        paxDocNumbers: [paxDni],
+        paxLookupData: [null],
+        paxLookupPersist: [false],
+      });
+      void refreshFinanceData();
+    } catch (error) {
+      setInvoiceOutcomes((previous) => ({
+        ...previous,
+        [invoiceOutcomeKey]: {
+          invoices: [],
+          complete: false,
+          message: getInvoiceErrorToast(
+            error instanceof Error ? error.message : undefined,
+          ),
+        },
+      }));
+    }
+  }
+
   const handleFinanceInvoiceSubmit = async (e: FormEvent<Element>) => {
     e.preventDefault();
-    if (financeInvoiceSubmitting) return;
+    if (
+      !invoiceAttempt.ready ||
+      invoiceAttempt.submitting ||
+      (invoiceAttempt.pending && !invoiceAttempt.pending.canResubmit)
+    )
+      return;
     if (!token) {
       toast.error("Necesitás sesión activa para facturar.");
       return;
@@ -3244,17 +3504,21 @@ export default function GroupDetailPage() {
       ? `${selectedFinanceInvoicePassenger.client.first_name} ${selectedFinanceInvoicePassenger.client.last_name}`.trim()
       : `Cliente ${selectedFinanceInvoiceClientId}`;
 
-    if (
-      !window.confirm(
-        `¿Emitir ${tipoLabel} para ${paxName} y ${serviceCount} servicio(s)?${dateLabel}`,
-      )
-    ) {
-      return;
-    }
-
     const manualBuild = buildManualTotals(financeInvoiceFormData);
     if (manualBuild.error) {
       toast.error(manualBuild.error);
+      return;
+    }
+
+    const exchangeRateInput = financeInvoiceFormData.exchangeRate?.trim();
+    const exchangeRate = exchangeRateInput
+      ? Number(exchangeRateInput.replace(",", "."))
+      : undefined;
+    if (
+      exchangeRate !== undefined &&
+      (!Number.isFinite(exchangeRate) || exchangeRate <= 0)
+    ) {
+      toast.error("Ingresá una cotización válida.");
       return;
     }
 
@@ -3264,6 +3528,18 @@ export default function GroupDetailPage() {
 
     if (selectedServiceIds.length === 0) {
       toast.error("Seleccioná al menos un servicio válido.");
+      return;
+    }
+    const selectedCurrencies = new Set(
+      financeContextServices
+        .filter((service) => selectedServiceIds.includes(service.id_service))
+        .map((service) => normalizeFiscalCurrency(service.currency)),
+    );
+    if (
+      selectedCurrencies.size !== 1 ||
+      (!selectedCurrencies.has("ARS") && !selectedCurrencies.has("USD"))
+    ) {
+      toast.error("Seleccioná servicios de una sola moneda en pesos o dólares.");
       return;
     }
 
@@ -3336,15 +3612,20 @@ export default function GroupDetailPage() {
       },
     );
 
+    if (
+      !window.confirm(
+        `¿Solicitar a ARCA la autorización de ${tipoLabel} para ${paxName} y ${serviceCount} servicio(s)?${dateLabel}`,
+      )
+    )
+      return;
+
     const payload = {
       passengerId: selectedFinanceInvoicePassenger.id_travel_group_passenger,
       clientId: selectedFinanceInvoiceClientId,
       scope: selectedFinanceScope?.key || undefined,
       services: selectedServiceIds,
       tipoFactura: parseInt(financeInvoiceFormData.tipoFactura, 10),
-      exchangeRate: financeInvoiceFormData.exchangeRate
-        ? parseFloat(financeInvoiceFormData.exchangeRate)
-        : undefined,
+      exchangeRate,
       description21:
         derivedDescriptions.description21.length > 0
           ? derivedDescriptions.description21
@@ -3369,70 +3650,7 @@ export default function GroupDetailPage() {
       manualTotals: manualBuild.manualTotals,
     };
 
-    setFinanceInvoiceSubmitting(true);
-    try {
-      const res = await authFetch(
-        `/api/groups/${encodeURIComponent(groupId)}/finance/invoices`,
-        { method: "POST", body: JSON.stringify(payload) },
-        token,
-      );
-      if (!res.ok) {
-        const raw = await res.text();
-        let message = raw;
-        try {
-          message = (JSON.parse(raw) as { message?: string }).message || raw;
-        } catch {
-          // mantiene raw si no es JSON
-        }
-        throw new Error(getInvoiceErrorToast(message));
-      }
-
-      const result = (await res.json()) as {
-        success?: boolean;
-        invoices?: Invoice[];
-        message?: string;
-      };
-
-      if (!result.success) {
-        toast.error(getInvoiceErrorToast(result.message));
-        return;
-      }
-
-      const createdInvoices = Array.isArray(result.invoices)
-        ? result.invoices
-        : [];
-      if (createdInvoices.length > 0) {
-        setFinanceInvoices((prev) => {
-          const map = new Map<number, Invoice>();
-          for (const row of prev) map.set(row.id_invoice, row);
-          for (const row of createdInvoices) map.set(row.id_invoice, row);
-          return [...map.values()];
-        });
-      }
-
-      toast.success("Factura creada exitosamente.");
-      setFinanceInvoiceFormVisible(false);
-
-      const paxDni = String(
-        selectedFinanceInvoicePassenger?.client?.dni_number || "",
-      ).replace(/\D/g, "");
-      setFinanceInvoiceFormData({
-        ...createEmptyInvoiceFormData(),
-        clientIds: [String(selectedFinanceInvoiceClientId)],
-        distributionValues: ["100"],
-        paxDocTypes: [paxDni ? "DNI" : ""],
-        paxDocNumbers: [paxDni],
-        paxLookupData: [null],
-        paxLookupPersist: [false],
-      });
-
-      void refreshFinanceData();
-    } catch (error: unknown) {
-      const msg = error instanceof Error ? error.message : "Error servidor.";
-      toast.error(getInvoiceErrorToast(msg));
-    } finally {
-      setFinanceInvoiceSubmitting(false);
-    }
+    await submitGroupInvoice(payload);
   };
 
   const financeRole = useMemo(() => String(role || "").toLowerCase(), [role]);
@@ -3589,11 +3807,18 @@ export default function GroupDetailPage() {
     selectedFinanceInvoicePassenger?.client?.dni_number,
   ]);
 
-  const showSummaryPanel = sectionFilter === "RESUMEN";
+  const showSummaryPanel =
+    sectionFilter === "RESUMEN" && financePermissions?.summary;
   const showGroupPanels = sectionFilter === "GRUPAL";
-  const showCobrosPanels = sectionFilter === "COBROS";
-  const showPagosPanels = sectionFilter === "PAGOS";
-  const showFacturacionPanel = sectionFilter === "FACTURACION";
+  const showCobrosPanels =
+    sectionFilter === "COBROS" &&
+    (financePermissions?.paymentPlans || financePermissions?.receiptsRead);
+  const showPagosPanels =
+    sectionFilter === "PAGOS" && financePermissions?.operatorPayments;
+  const showFacturacionPanel =
+    sectionFilter === "FACTURACION" && financePermissions?.billing;
+  const currentInvoiceOutcome = invoiceOutcomes[invoiceOutcomeKey];
+  const financeDataMatchesPassenger = financeDataScope === invoiceOutcomeKey;
   const showDepartureSelector = sortedDepartures.length > 0;
   const showDepartureSection =
     !isSingleDepartureMode ||
@@ -4641,14 +4866,23 @@ export default function GroupDetailPage() {
           </div>
         </header>
 
-        <nav className="sticky top-3 z-10 rounded-2xl border border-sky-200/80 bg-white p-2 shadow-sm shadow-slate-900/10 dark:border-sky-600/30 dark:bg-sky-950/20">
+        <nav aria-label="Secciones de la grupal" className="sticky top-3 z-10 rounded-2xl border border-sky-200/80 bg-white p-2 shadow-sm shadow-slate-900/10 dark:border-sky-600/30 dark:bg-sky-950/20">
           <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
             <div className="flex flex-wrap gap-2">
-              {SECTION_FILTERS.map((section) => (
+              {visibleSectionFilters.map((section) => (
                 <button
                   type="button"
                   key={`section-filter-${section.id}`}
-                  onClick={() => setSectionFilter(section.id)}
+                  aria-pressed={sectionFilter === section.id}
+                  onClick={() => {
+                    const next = new URLSearchParams(searchParams?.toString());
+                    next.set("section", section.slug);
+                    next.delete("operatorId");
+                    next.delete("dueId");
+                    next.delete("view");
+                    next.delete("inventoryId");
+                    window.history.pushState(null, "", `?${next}`);
+                  }}
                   className={pillClass(
                     sectionFilter === section.id,
                     section.tone,
@@ -4662,6 +4896,7 @@ export default function GroupDetailPage() {
             {showDepartureSelector ? (
               <label className="relative flex w-fit items-center rounded-xl border border-sky-300/80 bg-sky-50/70 px-2.5 py-1 text-[11px] font-medium dark:border-sky-500/60 dark:bg-sky-900/20">
                 <select
+                  aria-label="Salida activa de la grupal"
                   value={
                     activeDepartureId ??
                     sortedDepartures[0]?.id_travel_group_departure ??
@@ -4691,11 +4926,40 @@ export default function GroupDetailPage() {
           </div>
         </nav>
 
+        {permissionsError ? (
+          <p className={FLAT_WARN_CLASS}>{permissionsError}</p>
+        ) : null}
+        {requestedSection === "PAGOS" && financePermissions && !financePermissions.operatorPayments ? (
+          <p role="alert" className={FLAT_WARN_CLASS}>
+            Necesitás acceso a pagos de operadores para ver los vencimientos de esta grupal.
+          </p>
+        ) : null}
+
         {showSummaryPanel ? (
           <GroupFinanceSummaryPanel
             data={summaryData}
             loading={summaryLoading}
             error={summaryLoadingError}
+          />
+        ) : null}
+
+        {showCobrosPanels && financePermissions?.paymentPlans ? (
+          <GroupPaymentTemplatePanel
+            key={`payment-template-${groupId}-${activeDepartureId ?? "group"}`}
+            groupId={groupId}
+            groupType={group.type}
+            passengers={passengers}
+            initialPassengerId={activePassengerId}
+            initialBaseDate={
+              toDateKeyInBuenosAiresLegacySafe(group.start_date) || undefined
+            }
+            disabled={
+              group.status === "CERRADA" || group.status === "CANCELADA"
+            }
+            onApplied={async () => {
+              await fetchAll();
+              await refreshCollectData();
+            }}
           />
         ) : null}
 
@@ -5857,7 +6121,9 @@ export default function GroupDetailPage() {
                   return (
                     <article
                       key={item.id_travel_group_inventory}
-                      className="rounded-2xl border border-sky-300/80 bg-white p-3 dark:border-sky-600/30 dark:bg-sky-950/10"
+                      id={`group-inventory-${item.id_travel_group_inventory}`}
+                      tabIndex={linkedInventoryId === item.id_travel_group_inventory ? -1 : undefined}
+                      className="scroll-mt-24 rounded-2xl border border-sky-300/80 bg-white p-3 dark:border-sky-600/30 dark:bg-sky-950/10"
                     >
                       <div className="flex flex-wrap items-start justify-between gap-2">
                         <div>
@@ -5972,6 +6238,22 @@ export default function GroupDetailPage() {
         {showCobrosPanels ? (
           <section id="panel-cobros" className="">
             <div className="mt-4 space-y-4">
+              {financePermissions?.receiptsRead ? (
+                <GroupReceiptRecovery
+                  key={groupId}
+                  groupId={groupId}
+                  attempts={collectReceiptAttempts}
+                  canSubmit={financePermissions.receipts}
+                  onConfirmed={() => {
+                    if (!editingCollectReceipt) setCollectReceiptFormVisible(false);
+                    void refreshCollectData();
+                  }}
+                  onResume={() => {
+                    setEditingCollectReceipt(null);
+                    setCollectReceiptFormVisible(true);
+                  }}
+                />
+              ) : null}
               {passengers.length === 0 ? (
                 <p className={FLAT_NOTE_CLASS}>
                   Todavía no hay pasajeros vinculados para gestionar cobros.
@@ -6022,223 +6304,237 @@ export default function GroupDetailPage() {
                     <p className={FLAT_WARN_CLASS}>{collectLoadingError}</p>
                   ) : null}
 
-                  <section className="order-2 space-y-4">
-                    <div className="mx-1">
-                      <p className="text-xs font-semibold uppercase tracking-[0.08em] text-slate-700 dark:text-slate-300">
-                        Plan de pagos
-                      </p>
-                    </div>
-                    {!token ? (
-                      <p className={FLAT_WARN_CLASS}>
-                        Necesitás sesión activa para crear cuotas del pasajero.
-                      </p>
-                    ) : (
-                      <GroupClientPaymentForm
-                        token={token}
+                  {financePermissions?.paymentPlans ? (
+                    <section className="order-2 space-y-4">
+                      <div className="mx-1">
+                        <p className="text-xs font-semibold uppercase tracking-[0.08em] text-slate-700 dark:text-slate-300">
+                          Plan de pagos
+                        </p>
+                      </div>
+                      {!token ? (
+                        <p className={FLAT_WARN_CLASS}>
+                          Necesitás sesión activa para crear cuotas del
+                          pasajero.
+                        </p>
+                      ) : (
+                        <GroupClientPaymentForm
+                          token={token}
+                          context={collectContext}
+                          groupId={groupId}
+                          groupPassengerId={
+                            selectedCollectPassenger.id_travel_group_passenger
+                          }
+                          groupDepartureId={
+                            selectedCollectPassenger.travelGroupDeparture
+                              ?.id_travel_group_departure ?? null
+                          }
+                          defaultClientId={selectedCollectClientId}
+                          lockClient={true}
+                          onCreated={() => {
+                            void refreshCollectData();
+                          }}
+                        />
+                      )}
+                      <GroupClientPaymentList
+                        payments={collectClientPayments}
                         context={collectContext}
                         groupId={groupId}
-                        groupPassengerId={
-                          selectedCollectPassenger.id_travel_group_passenger
-                        }
-                        groupDepartureId={
-                          selectedCollectPassenger.travelGroupDeparture
-                            ?.id_travel_group_departure ?? null
-                        }
-                        defaultClientId={selectedCollectClientId}
-                        lockClient={true}
-                        onCreated={() => {
+                        role={financeRole}
+                        loading={collectLoading}
+                        onPaymentDeleted={() => {
                           void refreshCollectData();
                         }}
                       />
-                    )}
-                    <GroupClientPaymentList
-                      payments={collectClientPayments}
-                      context={collectContext}
-                      groupId={groupId}
-                      role={financeRole}
-                      loading={collectLoading}
-                      onPaymentDeleted={() => {
-                        void refreshCollectData();
-                      }}
-                    />
-                  </section>
+                    </section>
+                  ) : null}
 
-                  <section className="order-1 space-y-4">
-                    <div className="mx-1">
-                      <p className="text-xs font-semibold uppercase tracking-[0.08em] text-slate-700 dark:text-slate-300">
-                        Agregar recibo
-                      </p>
-                    </div>
-                    {!token ? (
-                      <p className={FLAT_WARN_CLASS}>
-                        Necesitás sesión activa para crear/editar recibos.
-                      </p>
-                    ) : (
-                      <GroupReceiptForm
-                        key={`collect-receipt-${selectedCollectPassenger.id_travel_group_passenger}-${editingCollectReceipt?.id_receipt ?? "new"}`}
-                        token={token}
-                        groupId={groupId}
-                        groupPassengerId={
-                          selectedCollectPassenger.id_travel_group_passenger
-                        }
-                        requireServiceSelection={false}
-                        editingReceiptId={
-                          editingCollectReceipt?.id_receipt ?? null
-                        }
-                        isFormVisible={collectReceiptFormVisible}
-                        setIsFormVisible={setCollectReceiptFormVisible}
-                        contextId={
-                          Number(
-                            collectContext?.id_context ??
-                              collectContext?.id_booking ??
-                              0,
-                          ) || undefined
-                        }
-                        allowAgency={false}
-                        initialServiceIds={
-                          editingCollectReceipt?.serviceIds || []
-                        }
-                        initialConcept={editingCollectReceipt?.concept || ""}
-                        initialAmount={
-                          editingCollectReceipt
-                            ? toAmountNumber(editingCollectReceipt.amount)
-                            : undefined
-                        }
-                        initialCurrency={
-                          editingCollectReceipt?.amount_currency
-                            ? normalizeCurrencyCode(
-                                editingCollectReceipt.amount_currency,
-                              )
-                            : undefined
-                        }
-                        initialAmountWords={
-                          editingCollectReceipt?.amount_string || ""
-                        }
-                        initialAmountWordsCurrency={
-                          editingCollectReceipt?.base_currency
-                            ? normalizeCurrencyCode(
-                                editingCollectReceipt.base_currency,
-                              )
-                            : undefined
-                        }
-                        initialPaymentDescription={
-                          editingCollectReceipt?.currency || ""
-                        }
-                        initialPdfItems={
-                          editingCollectReceipt?.pdf_items ?? null
-                        }
-                        initialFeeAmount={
-                          editingCollectReceipt?.payment_fee_amount != null
-                            ? toAmountNumber(
-                                editingCollectReceipt.payment_fee_amount,
-                              )
-                            : undefined
-                        }
-                        initialIssueDate={toDateInputValue(
-                          editingCollectReceipt?.issue_date,
-                        )}
-                        initialBaseAmount={
-                          editingCollectReceipt?.base_amount ?? null
-                        }
-                        initialBaseCurrency={
-                          editingCollectReceipt?.base_currency ?? null
-                        }
-                        initialCounterAmount={
-                          editingCollectReceipt?.counter_amount ?? null
-                        }
-                        initialCounterCurrency={
-                          editingCollectReceipt?.counter_currency ?? null
-                        }
-                        initialClientIds={
-                          selectedCollectClientId
-                            ? [Number(selectedCollectClientId)]
-                            : []
-                        }
-                        lockClientSelection={true}
-                        lockedClientLabel={
-                          selectedCollectPassenger.client
-                            ? `${selectedCollectPassenger.client.first_name} ${selectedCollectPassenger.client.last_name}`.trim()
-                            : selectedCollectClientId
-                              ? `Cliente ${selectedCollectClientId}`
-                              : "Pasajero activo"
-                        }
-                        loadServicesForContext={loadCollectServicesForContext}
-                        servicesCacheScope={`${groupId}:${selectedCollectPassenger.id_travel_group_passenger}`}
-                        onSubmit={async (payload) => {
-                          const normalizedPayload = {
-                            ...payload,
-                            passengerId:
-                              selectedCollectPassenger.id_travel_group_passenger,
-                            clientIds: selectedCollectClientId
+                  {financePermissions?.receiptsRead ? (
+                    <section className="order-1 space-y-4">
+                      <div className="mx-1">
+                        <p className="text-xs font-semibold uppercase tracking-[0.08em] text-slate-700 dark:text-slate-300">
+                          Agregar recibo
+                        </p>
+                      </div>
+                      {!token || !financePermissions.receipts ? (
+                        <p className={FLAT_WARN_CLASS}>
+                          No tenés permisos para crear o editar recibos.
+                        </p>
+                      ) : (
+                        <GroupReceiptForm
+                          key={`collect-receipt-${selectedCollectPassenger.id_travel_group_passenger}-${editingCollectReceipt?.id_receipt ?? "new"}`}
+                          token={token}
+                          groupId={groupId}
+                          groupPassengerId={
+                            selectedCollectPassenger.id_travel_group_passenger
+                          }
+                          requireServiceSelection={false}
+                          editingReceiptId={
+                            editingCollectReceipt?.id_receipt ?? null
+                          }
+                          isFormVisible={collectReceiptFormVisible}
+                          setIsFormVisible={setCollectReceiptFormVisible}
+                          contextId={
+                            Number(
+                              collectContext?.id_context ??
+                                collectContext?.id_booking ??
+                                0,
+                            ) || undefined
+                          }
+                          allowAgency={false}
+                          initialServiceIds={
+                            editingCollectReceipt?.serviceIds || []
+                          }
+                          initialConcept={editingCollectReceipt?.concept || ""}
+                          initialAmount={
+                            editingCollectReceipt
+                              ? toAmountNumber(editingCollectReceipt.amount)
+                              : undefined
+                          }
+                          initialCurrency={
+                            editingCollectReceipt?.amount_currency
+                              ? normalizeCurrencyCode(
+                                  editingCollectReceipt.amount_currency,
+                                )
+                              : undefined
+                          }
+                          initialAmountWords={
+                            editingCollectReceipt?.amount_string || ""
+                          }
+                          initialAmountWordsCurrency={
+                            editingCollectReceipt?.base_currency
+                              ? normalizeCurrencyCode(
+                                  editingCollectReceipt.base_currency,
+                                )
+                              : undefined
+                          }
+                          initialPaymentDescription={
+                            editingCollectReceipt?.currency || ""
+                          }
+                          serviceAllocationsEnabled={editingCollectReceipt?.service_allocations_enabled ?? false}
+                          initialServiceAllocations={editingCollectReceipt?.service_allocations?.map(line => ({
+                            ...line, amount_service: Number(line.amount_service),
+                            amount_payment: line.amount_payment == null ? undefined : Number(line.amount_payment),
+                            fx_rate: line.fx_rate == null ? undefined : Number(line.fx_rate),
+                          })) ?? []}
+                          initialPdfItems={
+                            editingCollectReceipt?.pdf_items ?? null
+                          }
+                          initialPayments={editingCollectReceipt?.payments ?? []}
+                          operatorCreditEnabled={!editingCollectReceipt || editingCollectReceipt.operator_credit_enabled === true}
+                          initialFeeAmount={
+                            editingCollectReceipt?.payment_fee_amount != null
+                              ? toAmountNumber(
+                                  editingCollectReceipt.payment_fee_amount,
+                                )
+                              : undefined
+                          }
+                          initialIssueDate={toDateInputValue(
+                            editingCollectReceipt?.issue_date,
+                          )}
+                          initialBaseAmount={
+                            editingCollectReceipt?.base_amount ?? null
+                          }
+                          initialBaseCurrency={
+                            editingCollectReceipt?.base_currency ?? null
+                          }
+                          initialCounterAmount={
+                            editingCollectReceipt?.counter_amount ?? null
+                          }
+                          initialCounterCurrency={
+                            editingCollectReceipt?.counter_currency ?? null
+                          }
+                          initialClientIds={
+                            selectedCollectClientId
                               ? [Number(selectedCollectClientId)]
-                              : payload.clientIds,
-                          };
+                              : []
+                          }
+                          lockClientSelection={true}
+                          lockedClientLabel={
+                            selectedCollectPassenger.client
+                              ? `${selectedCollectPassenger.client.first_name} ${selectedCollectPassenger.client.last_name}`.trim()
+                              : selectedCollectClientId
+                                ? `Cliente ${selectedCollectClientId}`
+                                : "Pasajero activo"
+                          }
+                          loadServicesForContext={loadCollectServicesForContext}
+                          servicesCacheScope={`${groupId}:${selectedCollectPassenger.id_travel_group_passenger}`}
+                          onSubmit={async (payload) => {
+                            const normalizedPayload = {
+                              ...payload,
+                              passengerId:
+                                selectedCollectPassenger.id_travel_group_passenger,
+                              clientIds: selectedCollectClientId
+                                ? [Number(selectedCollectClientId)]
+                                : payload.clientIds,
+                            };
 
-                          if (editingCollectReceipt?.id_receipt) {
-                            const response =
-                              await requestGroupApi<SubmitResult>(
-                                `/api/groups/${encodeURIComponent(groupId)}/finance/receipts/${editingCollectReceipt.id_receipt}`,
-                                {
-                                  method: "PATCH",
-                                  headers: {
-                                    "Content-Type": "application/json",
+                            if (editingCollectReceipt?.id_receipt) {
+                              const response =
+                                await requestGroupApi<SubmitResult>(
+                                  `/api/groups/${encodeURIComponent(groupId)}/finance/receipts/${editingCollectReceipt.id_receipt}`,
+                                  {
+                                    method: "PATCH",
+                                    headers: {
+                                      "Content-Type": "application/json",
+                                    },
+                                    credentials: "include",
+                                    body: JSON.stringify(normalizedPayload),
                                   },
-                                  credentials: "include",
-                                  body: JSON.stringify(normalizedPayload),
-                                },
-                                "No pudimos actualizar el recibo.",
-                              );
-                            setEditingCollectReceipt(null);
+                                  "No pudimos actualizar el recibo.",
+                                );
+                              setEditingCollectReceipt(null);
+                              setCollectReceiptFormVisible(false);
+                              await refreshCollectData();
+                              return response;
+                            }
+
+                            const snapshot = collectPaymentSnapshotRef.current;
+                            const pendingPaymentIds = snapshot?.passengerId === normalizedPayload.passengerId
+                              ? snapshot.payments
+                                  .filter((payment) =>
+                                    payment.status === "PENDIENTE" &&
+                                    normalizedPayload.clientIds?.includes(payment.client_id),
+                                  )
+                                  .map((payment) => payment.id_payment)
+                              : undefined;
+                            const response = await collectReceiptAttempts.submit({
+                              ...normalizedPayload,
+                              pendingPaymentIds,
+                            });
                             setCollectReceiptFormVisible(false);
                             await refreshCollectData();
                             return response;
-                          }
+                          }}
+                          onCancel={() => {
+                            setEditingCollectReceipt(null);
+                            setCollectReceiptFormVisible(false);
+                          }}
+                        />
+                      )}
 
-                          const response = await requestGroupApi<SubmitResult>(
-                            `/api/groups/${encodeURIComponent(groupId)}/finance/receipts`,
-                            {
-                              method: "POST",
-                              headers: {
-                                "Content-Type": "application/json",
-                              },
-                              credentials: "include",
-                              body: JSON.stringify(normalizedPayload),
-                            },
-                            "No pudimos crear el recibo.",
-                          );
-                          setCollectReceiptFormVisible(false);
-                          await refreshCollectData();
-                          return response;
-                        }}
-                        onCancel={() => {
-                          setEditingCollectReceipt(null);
-                          setCollectReceiptFormVisible(false);
-                        }}
-                      />
-                    )}
-
-                    {collectReceipts.length > 0 ? (
-                      <GroupReceiptList
-                        token={token}
-                        receipts={collectReceipts}
-                        context={collectContext}
-                        groupId={groupId}
-                        services={collectContextServices}
-                        role={financeRole}
-                        onReceiptDeleted={() => {
-                          void refreshCollectData();
-                        }}
-                        onReceiptEdit={(receipt) => {
-                          setEditingCollectReceipt(receipt);
-                          setCollectReceiptFormVisible(true);
-                        }}
-                      />
-                    ) : (
-                      <p className={FLAT_NOTE_CLASS}>
-                        No hay recibos cargados para este pasajero.
-                      </p>
-                    )}
-                  </section>
+                      {collectReceipts.length > 0 ? (
+                        <GroupReceiptList
+                          token={token}
+                          receipts={collectReceipts}
+                          context={collectContext}
+                          groupId={groupId}
+                          services={collectContextServices}
+                          role={financeRole}
+                          onReceiptDeleted={() => {
+                            void refreshCollectData();
+                          }}
+                          onReceiptEdit={(receipt) => {
+                            setEditingCollectReceipt(receipt);
+                            setCollectReceiptFormVisible(true);
+                          }}
+                        />
+                      ) : (
+                        <p className={FLAT_NOTE_CLASS}>
+                          No hay recibos cargados para este pasajero.
+                        </p>
+                      )}
+                    </section>
+                  ) : null}
                 </div>
               )}
             </div>
@@ -6246,8 +6542,27 @@ export default function GroupDetailPage() {
         ) : null}
 
         {showPagosPanels ? (
-          <section id="panel-finanzas" className="">
+          <section id="panel-finanzas" aria-labelledby="group-payments-heading">
+            <h2 id="group-payments-heading" className="sr-only">Pagos</h2>
             <div className="mt-4 space-y-4">
+              <GroupOperatorDetailPanel
+                key={`${group.id_travel_group}:${linkedOperatorId}:${linkedDueId}:${linkedDues}`}
+                groupId={group.id_travel_group}
+                token={token}
+                initialOperatorId={linkedOperatorId}
+                dueId={linkedDueId}
+                view={linkedDues ? "dues" : undefined}
+                defaultScope={linkedDues || linkedOperatorId ? "" : selectedPaymentsScope?.departureId ? selectedPaymentsScope.key : ""}
+                scopeOptions={selectedPaymentsScope?.departureId ? [
+                  { value: "", label: "Toda la grupal" },
+                  { value: selectedPaymentsScope.key, label: selectedPaymentsScope.label },
+                  { value: "group", label: "Grupal general (sin salida)" },
+                ] : undefined}
+                reloadKey={operatorDetailReloadKey}
+              />
+              <h3 className="font-semibold text-slate-900 dark:text-slate-100">
+                Gestión de pagos y vencimientos
+              </h3>
               {!selectedPaymentsScope ? (
                 <p className={FLAT_NOTE_CLASS}>
                   Seleccioná una salida para continuar.
@@ -6374,6 +6689,93 @@ export default function GroupDetailPage() {
         {showFacturacionPanel ? (
           <section id="panel-facturacion" className="">
             <div className="mt-4 space-y-4">
+              {group && (
+                <a
+                  href={`/invoices?${new URLSearchParams({
+                    buscar: "grupal",
+                    group: String(group.id_travel_group),
+                    number: String(
+                      group.agency_travel_group_id ?? group.id_travel_group,
+                    ),
+                  })}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-sm font-medium underline underline-offset-2"
+                >
+                  Ver facturas de esta grupal en Facturación
+                </a>
+              )}
+              {invoiceAttempt.pending && (
+                <div className="space-y-2 rounded-2xl border border-amber-500/35 bg-amber-500/10 p-4">
+                  <p role="status" className="font-medium">
+                    {invoiceAttempt.submitting
+                      ? "Confirmando emisión con ARCA…"
+                      : "Emisión pendiente de confirmación"}
+                  </p>
+                  {!invoiceAttempt.submitting && (
+                    <p className="text-sm">
+                      {selectedFinancePassenger?.client
+                        ? `${selectedFinancePassenger.client.first_name} ${selectedFinancePassenger.client.last_name}. `
+                        : ""}
+                      {invoiceAttempt.pending.canResubmit
+                        ? "Ofistur todavía no encontró esta solicitud. Si la reenviás, usá los mismos datos. Se conservará la clave de emisión."
+                        : "Recuperá esta solicitud para consultar su resultado con la misma clave."}
+                    </p>
+                  )}
+                  <button
+                    type="button"
+                    disabled={invoiceAttempt.submitting || !token}
+                    className="rounded-full border border-sky-500/50 px-4 py-2 text-sm font-medium disabled:opacity-50"
+                    onClick={() => void submitGroupInvoice()}
+                  >
+                    Recuperar factura
+                  </button>
+                </div>
+              )}
+              {currentInvoiceOutcome && (
+                <div className="space-y-2">
+                  <p
+                    role={currentInvoiceOutcome.complete ? "status" : "alert"}
+                    className={
+                      currentInvoiceOutcome.complete ? FLAT_NOTE_CLASS : FLAT_WARN_CLASS
+                    }
+                  >
+                    {currentInvoiceOutcome.message}
+                  </p>
+                  {currentInvoiceOutcome.invoices.length > 0 &&
+                    (!financeDataMatchesPassenger || !financeContext) && (
+                      <InvoiceList invoices={currentInvoiceOutcome.invoices} />
+                    )}
+                </div>
+              )}
+              <div aria-live="polite">
+                {creditNoteAttempt.pending ? (
+                  <div className="space-y-2">
+                    <p className={FLAT_WARN_CLASS}>
+                      Hay una solicitud de nota de crédito pendiente de confirmación.
+                    </p>
+                    <button
+                      type="button"
+                      className="rounded-full border border-sky-500/50 px-4 py-2 text-sm font-medium disabled:opacity-50"
+                      disabled={creditNoteAttempt.submitting || !token}
+                      onClick={() => void submitGroupCreditNote()}
+                    >
+                      {creditNoteAttempt.submitting
+                        ? "Confirmando nota…"
+                        : "Recuperar nota de crédito"}
+                    </button>
+                  </div>
+                ) : confirmedCreditNote?.groupId === groupId ? (
+                  <a
+                    className="text-sm font-medium underline"
+                    href={`/api/credit-notes/${encodeURIComponent(confirmedCreditNote.publicId)}/pdf`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    Ver PDF de la nota de crédito confirmada
+                  </a>
+                ) : null}
+              </div>
               {passengers.length === 0 ? (
                 <p className={FLAT_NOTE_CLASS}>
                   Todavía no hay pasajeros disponibles para facturar.
@@ -6387,9 +6789,9 @@ export default function GroupDetailPage() {
                 <p className={FLAT_NOTE_CLASS}>
                   No encontramos el contexto financiero del pasajero activo.
                 </p>
-              ) : !financeContext ? (
+              ) : !financeDataMatchesPassenger || !financeContext ? (
                 <p className={FLAT_NOTE_CLASS}>
-                  {financeLoading
+                  {financeLoading || !financeDataMatchesPassenger
                     ? "Cargando facturación..."
                     : "Contexto operativo no disponible."}
                 </p>
@@ -6408,41 +6810,10 @@ export default function GroupDetailPage() {
                     <p className={FLAT_WARN_CLASS}>{financeLoadingError}</p>
                   ) : null}
 
-                  <section className="space-y-4">
-                    <div className="mx-1">
-                      <p className="text-xs font-semibold uppercase tracking-[0.08em] text-slate-700 dark:text-slate-300">
-                        Emitir factura al pasajero
-                      </p>
-                    </div>
-
-                    {!selectedFinanceInvoicePassenger ? (
-                      <p className={FLAT_NOTE_CLASS}>
-                        No hay pasajero activo para facturar.
-                      </p>
-                    ) : (
-                      <>
-                        <div className="text-xs text-slate-700 dark:text-slate-300">
-                          <p>
-                            <span className="font-semibold">Pasajero:</span>{" "}
-                            <span className="font-semibold">
-                              {selectedFinanceInvoicePassenger.client
-                                ? `${selectedFinanceInvoicePassenger.client.first_name} ${selectedFinanceInvoicePassenger.client.last_name}`
-                                : selectedFinanceInvoiceClientId
-                                  ? `Cliente ${selectedFinanceInvoiceClientId}`
-                                  : "Sin seleccionar"}
-                            </span>
-                          </p>
-                        </div>
-
-                        {!token ? (
-                          <p className={FLAT_WARN_CLASS}>
-                            Necesitás sesión activa para facturar.
-                          </p>
-                        ) : !selectedFinanceInvoiceClientId ? (
-                          <p className={FLAT_NOTE_CLASS}>
-                            Seleccioná un pasajero válido para facturar.
-                          </p>
-                        ) : (
+                  {invoiceAttempt.ready &&
+                    (!invoiceAttempt.pending || invoiceAttempt.pending.canResubmit) && (
+                      <section className="space-y-4">
+                        {token && selectedFinanceInvoiceClientId ? (
                           <GroupInvoiceForm
                             formData={financeInvoiceFormData}
                             availableServices={financeContextServices}
@@ -6451,29 +6822,41 @@ export default function GroupDetailPage() {
                             isFormVisible={financeInvoiceFormVisible}
                             setIsFormVisible={setFinanceInvoiceFormVisible}
                             updateFormData={updateFinanceInvoiceFormData}
-                            isSubmitting={financeInvoiceSubmitting}
+                            isSubmitting={invoiceAttempt.submitting}
                             token={token}
                             collapsible
+                            fiscalAction
                             lockClientSelection={true}
+                            requireManualTotals={financeInvoiceFormData.services.some(
+                              (id) =>
+                                decodeInventoryServiceId(Number(id)) != null,
+                            )}
                             lockedClientLabel={
-                              selectedFinanceInvoicePassenger.client
-                                ? `${selectedFinanceInvoicePassenger.client.first_name} ${selectedFinanceInvoicePassenger.client.last_name}`.trim()
-                                : selectedFinanceInvoiceClientId
-                                  ? `Cliente ${selectedFinanceInvoiceClientId}`
-                                  : "Pasajero activo"
+                              selectedFinancePassenger.client
+                                ? `${selectedFinancePassenger.client.first_name} ${selectedFinancePassenger.client.last_name}`.trim()
+                                : `Cliente ${selectedFinanceInvoiceClientId}`
                             }
                           />
+                        ) : (
+                          <p className={FLAT_NOTE_CLASS}>
+                            {token
+                              ? "Seleccioná un pasajero válido para facturar."
+                              : "Necesitás sesión activa para facturar."}
+                          </p>
                         )}
-                      </>
+                      </section>
                     )}
-                  </section>
 
                   <section className="space-y-4">
                     <p className="text-xs font-semibold uppercase tracking-[0.08em] text-slate-700 dark:text-slate-300">
-                      Facturas
+                      Facturas del pasajero
                     </p>
                     <GroupInvoiceList
                       invoices={financeInvoices}
+                      groupId={groupId}
+                      passengerId={
+                        selectedFinancePassenger.id_travel_group_passenger
+                      }
                       loading={financeLoading && financeInvoices.length === 0}
                     />
                   </section>
@@ -6482,6 +6865,57 @@ export default function GroupDetailPage() {
                     <p className="text-xs font-semibold uppercase tracking-[0.08em] text-slate-700 dark:text-slate-300">
                       Notas de crédito
                     </p>
+                    {!creditNoteAttempt.pending && (
+                      <CreditNoteForm
+                        formData={creditNoteFormData}
+                        invoices={financeInvoices.filter(
+                          (invoice) =>
+                            !invoice.is_internal && getInvoiceCae(invoice.payloadAfip),
+                        )}
+                        token={token}
+                        isFormVisible={creditNoteFormVisible}
+                        setIsFormVisible={setCreditNoteFormVisible}
+                        isSubmitting={creditNoteAttempt.submitting}
+                        handleChange={(event) =>
+                          setCreditNoteFormData((previous) => ({
+                            ...previous,
+                            [event.target.name]: event.target.value,
+                          }))
+                        }
+                        updateFormData={(key, value) =>
+                          setCreditNoteFormData((previous) => ({
+                            ...previous,
+                            [key]: value,
+                          }))
+                        }
+                        handleSubmit={async (event) => {
+                          event.preventDefault();
+                          if (
+                            creditNoteAttempt.submitting ||
+                            !creditNoteFormData.invoiceId ||
+                            (creditNoteFormData.tipoNota !== "3" &&
+                              creditNoteFormData.tipoNota !== "8")
+                          )
+                            return;
+                          const manualBuild =
+                            buildManualTotals(creditNoteFormData);
+                          if (manualBuild.error) {
+                            toast.error(manualBuild.error);
+                            return;
+                          }
+                          await submitGroupCreditNote({
+                            invoiceId: Number(creditNoteFormData.invoiceId),
+                            tipoNota: creditNoteFormData.tipoNota === "3" ? 3 : 8,
+                            exchangeRate: creditNoteFormData.exchangeRate
+                              ? Number(creditNoteFormData.exchangeRate)
+                              : undefined,
+                            invoiceDate:
+                              creditNoteFormData.invoiceDate || undefined,
+                            manualTotals: manualBuild.manualTotals,
+                          });
+                        }}
+                      />
+                    )}
                     <CreditNoteList creditNotes={financeCreditNotes} />
                   </section>
                 </div>

@@ -1,4 +1,5 @@
 import type { CommissionOverrides } from "./commission";
+import type { ReceiptPaymentLine } from "./receipts";
 
 // ===================== Tipos base compartidos =====================
 
@@ -324,8 +325,11 @@ export interface Invoice {
   total_amount: number;
   status: string;
   context_id?: number;
-  bookingId_booking: number;
-  booking: Booking;
+  bookingId_booking: number | null;
+  booking: Booking | null;
+  travel_group_id?: number | null;
+  travel_group_passenger_id?: number | null;
+  is_internal?: boolean;
   currency: Currency;
   recipient: string;
   client_id: number;
@@ -363,6 +367,7 @@ export interface Receipt {
   base_currency?: Currency | string | null;
   counter_amount?: number | string | null;
   counter_currency?: Currency | string | null;
+  payments?: ReceiptPaymentLine[];
   pdf_items?: {
     enabled?: boolean;
     items?: Array<{
@@ -384,6 +389,8 @@ export interface Receipt {
   bookingId_booking: number;
   booking?: Booking;
   serviceIds?: number[];
+  service_allocations_enabled?: boolean;
+  operator_credit_enabled?: boolean;
   service_allocations?: Array<{
     id_receipt_service_allocation?: number;
     service_id: number;

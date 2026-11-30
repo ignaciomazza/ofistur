@@ -117,7 +117,7 @@ export default async function handler(
     return res.status(405).end();
   }
 
-  const ctx = await requireGroupFinanceContext(req, res);
+  const ctx = await requireGroupFinanceContext(req, res, { operation: "operator_payments" });
   if (!ctx) return;
 
   const paymentId = parseOptionalPositiveInt(

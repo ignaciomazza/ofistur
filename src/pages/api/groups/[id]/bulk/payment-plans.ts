@@ -1,5 +1,6 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import { Prisma } from "@prisma/client";
+import { createHash } from "node:crypto";
 import prisma from "@/lib/prisma";
 import { getNextAgencyCounter } from "@/lib/agencyCounters";
 import {
@@ -12,6 +13,12 @@ import {
   toDistinctPositiveInts,
 } from "@/lib/groups/apiShared";
 import { parseTemplateInstallments } from "@/lib/groups/paymentTemplatesShared";
+import { buildGroupTemplateSchedule } from "@/lib/groups/paymentTemplateSchedule";
+import {
+  parseDateInputInBuenosAires,
+  toDateKeyInBuenosAiresLegacySafe,
+  todayDateKeyInBuenosAires,
+} from "@/lib/buenosAiresDate";
 import { groupApiError } from "@/lib/groups/apiErrors";
 import {
   GROUP_CLIENT_PAYMENT_RECORD_TYPE,
@@ -39,6 +46,7 @@ type Body = {
   replacePending?: unknown;
   templateId?: unknown;
   template_base_date?: unknown;
+  requestKey?: unknown;
 };
 
 function pickParam(value: string | string[] | undefined): string | null {
@@ -48,20 +56,7 @@ function pickParam(value: string | string[] | undefined): string | null {
 
 function parseDueDate(value: unknown): Date | null {
   if (typeof value !== "string" || !value.trim()) return null;
-  const ymd = value.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (ymd) {
-    return new Date(
-      Number(ymd[1]),
-      Number(ymd[2]) - 1,
-      Number(ymd[3]),
-      0,
-      0,
-      0,
-      0,
-    );
-  }
-  const d = new Date(value);
-  return Number.isFinite(d.getTime()) ? d : null;
+  return parseDateInputInBuenosAires(value);
 }
 
 function parseInstallments(raw: unknown): Array<{
@@ -110,12 +105,6 @@ function parseInstallments(raw: unknown): Array<{
   }
 
   return output;
-}
-
-function addDays(base: Date, days: number): Date {
-  const next = new Date(base);
-  next.setDate(next.getDate() + days);
-  return next;
 }
 
 export default async function handler(
@@ -290,10 +279,16 @@ export default async function handler(
         },
       );
     }
-    const effectiveBaseDate = baseDate ?? group.start_date ?? new Date();
-
-    installments = templateRows.map((row) => ({
-      due_date: addDays(effectiveBaseDate, row.due_in_days),
+    const baseDateKey =
+      toDateKeyInBuenosAiresLegacySafe(baseDate ?? group.start_date) ??
+      todayDateKeyInBuenosAires();
+    const schedule = buildGroupTemplateSchedule(templateRows, baseDateKey);
+    if (!schedule)
+      return groupApiError(res, 400, "La fecha base es inválida.", {
+        code: "GROUP_TEMPLATE_BASE_DATE_INVALID",
+      });
+    installments = schedule.map((row) => ({
+      due_date: parseDateInputInBuenosAires(row.due_date)!,
       amount: new Prisma.Decimal(row.amount).toDecimalPlaces(2),
       currency: row.currency,
     }));
@@ -313,6 +308,19 @@ export default async function handler(
   }
 
   const replacePending = body.replacePending === true;
+  const requestKey =
+    typeof body.requestKey === "string" ? body.requestKey.trim() : null;
+  if (
+    body.requestKey !== undefined &&
+    (!requestKey || requestKey.length > 120)
+  ) {
+    return groupApiError(
+      res,
+      400,
+      "El identificador de la operación es inválido.",
+      { code: "GROUP_PAYMENT_PLAN_REQUEST_KEY_INVALID" },
+    );
+  }
 
   const passengers = await prisma.travelGroupPassenger.findMany({
     where: {
@@ -431,12 +439,58 @@ export default async function handler(
 
   let createdCount = 0;
   let cancelledCount = 0;
+  let replayed = false;
   const orderedTargets = [...validTargets].sort(
     (a, b) => a.id_travel_group_passenger - b.id_travel_group_passenger,
   );
 
   try {
     await prisma.$transaction(async (tx) => {
+      const requestHash = createHash("sha256")
+        .update(
+          JSON.stringify({
+            passengerIds: orderedTargets.map(
+              (p) => p.id_travel_group_passenger,
+            ),
+            installments,
+            templateId,
+            replacePending,
+          }),
+        )
+        .digest("hex");
+      if (requestKey) {
+        const lockKey = `group-plan:${auth.id_agency}:${group.id_travel_group}:${requestKey}`;
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(77447::integer, hashtext(${lockKey}))`;
+        const existing = await tx.travelGroupClientPayment.findMany({
+          where: {
+            id_agency: auth.id_agency,
+            travel_group_id: group.id_travel_group,
+            metadata: { path: ["plan_request_key"], equals: requestKey },
+          },
+          select: { metadata: true },
+        });
+        if (existing.length) {
+          if (
+            existing.some(
+              (row) =>
+                !row.metadata ||
+                typeof row.metadata !== "object" ||
+                Array.isArray(row.metadata) ||
+                row.metadata.plan_request_hash !== requestHash,
+            )
+          ) {
+            throw new GroupFinanceRequestError({
+              status: 409,
+              code: "GROUP_PAYMENT_PLAN_REQUEST_CHANGED",
+              message:
+                "La operación ya existe con otros datos. Revisá el plan antes de reintentar.",
+            });
+          }
+          replayed = true;
+          createdCount = existing.length;
+          return;
+        }
+      }
       for (const passenger of orderedTargets) {
         await lockGroupPassenger(tx, {
           agencyId: auth.id_agency,
@@ -514,9 +568,18 @@ export default async function handler(
               currency: installment.currency,
               due_date: installment.due_date,
               status: "PENDIENTE",
-              metadata: groupClientPaymentRecordMetadata(
-                GROUP_CLIENT_PAYMENT_RECORD_TYPE.PAYMENT_INSTALLMENT,
-              ),
+              metadata: {
+                ...groupClientPaymentRecordMetadata(
+                  GROUP_CLIENT_PAYMENT_RECORD_TYPE.PAYMENT_INSTALLMENT,
+                ),
+                ...(requestKey
+                  ? {
+                      plan_request_key: requestKey,
+                      plan_request_hash: requestHash,
+                    }
+                  : {}),
+                ...(templateId ? { payment_template_id: templateId } : {}),
+              },
             },
           });
           createdCount += 1;
@@ -526,6 +589,7 @@ export default async function handler(
 
     return res.status(201).json({
       ok: true,
+      replayed,
       created_count: createdCount,
       cancelled_pending_count: cancelledCount,
       passengers_count: validTargets.length,

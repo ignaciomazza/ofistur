@@ -4,6 +4,7 @@
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { canAccessRouteByPlan } from "@/lib/planAccess";
+import { useAuth } from "@/context/AuthContext";
 import type { PlanKey } from "@/lib/billing/pricing";
 import {
   FINANCE_SECTIONS,
@@ -92,6 +93,7 @@ export default function SideBar({
   collapsed,
   toggleCollapsed,
 }: SidebarProps) {
+  const { canUseWebsites } = useAuth();
   const [mounted, setMounted] = useState(false);
   const [role, setRole] = useState<Role | "">("");
   const [financeSections, setFinanceSections] = useState<FinanceSectionKey[]>(
@@ -251,6 +253,8 @@ export default function SideBar({
 
     return {
       "/groups": groupWriterRoles,
+      "/websites": adm,
+      "/websites/domain": devMgr,
       "/operators": ["desarrollador", "administrativo", "gerente"],
       "/operators/payments": ["desarrollador", "administrativo", "gerente"],
       "/operators/panel": ["desarrollador", "administrativo", "gerente"],
@@ -334,7 +338,7 @@ export default function SideBar({
   const isActive = useCallback(
     (route: string) =>
       currentPath === route ||
-      (route !== "/" && currentPath.startsWith(route + "/")),
+      (route !== "/" && route !== "/websites" && currentPath.startsWith(route + "/")),
     [currentPath],
   );
 
@@ -407,6 +411,19 @@ export default function SideBar({
             ? { href: "/quotes/config", label: "Configuración" }
             : null,
         ].filter(Boolean) as { href: string; label: string }[],
+      },
+      {
+        id: "web",
+        title: "Mi web",
+        items: canUseWebsites && hasAccess("/websites")
+          ? [
+              { href: "/websites", label: "Diseñar mi web" },
+              { href: "/websites/packages", label: "Paquetes web" },
+              ...(hasAccess("/websites/domain")
+                ? [{ href: "/websites/domain", label: "Dominio propio" }]
+                : []),
+            ]
+          : [],
       },
       {
         id: "finanzas",
@@ -525,7 +542,7 @@ export default function SideBar({
     ];
 
     return chunks.filter((sec) => sec.items.length > 0);
-  }, [hasAccess, role]);
+  }, [canUseWebsites, hasAccess, role]);
 
   // =========================================
   // Estado de colapso por sección (persistido)
@@ -618,11 +635,13 @@ export default function SideBar({
   return (
     <aside
       className={`fixed left-0 top-0 z-50 h-dvh w-[78vw] max-w-72 overflow-y-auto border-r border-white/10 bg-white/10 p-4 shadow-md shadow-sky-950/10 backdrop-blur-lg transition-[transform,opacity] duration-300 ease-out md:block md:w-52 md:border-none md:bg-transparent md:shadow-none ${
-        menuOpen ? "translate-x-0 opacity-100" : "-translate-x-full opacity-0"
+        menuOpen
+          ? "visible translate-x-0 opacity-100"
+          : "pointer-events-none invisible -translate-x-full opacity-0"
       } ${
         collapsed
-          ? "md:pointer-events-none md:-translate-x-full md:opacity-0"
-          : "md:translate-x-0 md:opacity-100"
+          ? "md:pointer-events-none md:invisible md:-translate-x-full md:opacity-0"
+          : "md:pointer-events-auto md:visible md:translate-x-0 md:opacity-100"
       }`}
       aria-label="Barra lateral de navegación"
       aria-hidden={collapsed && !menuOpen}

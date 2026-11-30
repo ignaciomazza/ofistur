@@ -1,5 +1,6 @@
 import type { NextApiRequest, NextApiResponse } from "next";
-import { PrismaClient } from "@prisma/client";
+import React from "react";
+import prisma from "@/lib/prisma";
 import fs from "fs";
 import path from "path";
 import { renderToStream } from "@react-pdf/renderer";
@@ -8,23 +9,13 @@ import CreditNoteDocument, {
 } from "@/services/credit-notes/CreditNoteDocument";
 import { decodePublicId } from "@/lib/publicIds";
 import { isDateKey } from "@/lib/buenosAiresDate";
-import { jwtVerify, type JWTPayload } from "jose";
+import { resolveAuth } from "@/lib/auth";
 import {
   canAccessBookingByRole,
   getBookingComponentGrants,
 } from "@/lib/accessControl";
 import { canAccessBookingComponent } from "@/utils/permissions";
-
-type TokenPayload = JWTPayload & {
-  id_user?: number;
-  userId?: number;
-  uid?: number;
-  role?: string;
-  id_agency?: number;
-  agencyId?: number;
-  aid?: number;
-  email?: string;
-};
+import { buildInvoiceNumberLegacy } from "@/utils/invoiceNumbers";
 
 type DecodedUser = {
   id_user?: number;
@@ -33,75 +24,10 @@ type DecodedUser = {
   email?: string;
 };
 
-const JWT_SECRET = process.env.JWT_SECRET;
-if (!JWT_SECRET) throw new Error("JWT_SECRET no configurado");
-
-function getTokenFromRequest(req: NextApiRequest): string | null {
-  if (req.cookies?.token) return req.cookies.token;
-  const auth = req.headers.authorization || "";
-  if (auth.startsWith("Bearer ")) return auth.slice(7);
-  const c = req.cookies || {};
-  for (const k of [
-    "session",
-    "auth_token",
-    "access_token",
-    "next-auth.session-token",
-  ]) {
-    if (c[k]) return c[k]!;
-  }
-  return null;
-}
-
 async function getUserFromAuth(
   req: NextApiRequest,
 ): Promise<DecodedUser | null> {
-  try {
-    const token = getTokenFromRequest(req);
-    if (!token) return null;
-
-    const { payload } = await jwtVerify(
-      token,
-      new TextEncoder().encode(JWT_SECRET),
-    );
-    const p = payload as TokenPayload;
-
-    const id_user = Number(p.id_user ?? p.userId ?? p.uid) || undefined;
-    const id_agency = Number(p.id_agency ?? p.agencyId ?? p.aid) || undefined;
-    const role = p.role;
-    const email = p.email;
-
-    if (!id_user && email) {
-      const u = await prisma.user.findUnique({
-        where: { email },
-        select: { id_user: true, id_agency: true, role: true, email: true },
-      });
-      if (u)
-        return {
-          id_user: u.id_user,
-          id_agency: u.id_agency,
-          role: u.role,
-          email: u.email,
-        };
-    }
-
-    if (id_user && !id_agency) {
-      const u = await prisma.user.findUnique({
-        where: { id_user },
-        select: { id_agency: true, role: true, email: true },
-      });
-      if (u)
-        return {
-          id_user,
-          id_agency: u.id_agency,
-          role: role ?? u.role,
-          email: email ?? u.email ?? undefined,
-        };
-    }
-
-    return { id_user, id_agency, role, email };
-  } catch {
-    return null;
-  }
+  return resolveAuth(req);
 }
 
 /** ===== Helper: traer logo por URL pública (Spaces/S3) a base64 + MIME ===== */
@@ -128,8 +54,6 @@ async function fetchLogoFromUrl(
     return null;
   }
 }
-
-const prisma = new PrismaClient();
 
 /** Campos “de marca” que pueden o no existir en tu Agency */
 type AgencyBranding = {
@@ -172,9 +96,7 @@ export default async function handler(
   const rawIdStr = String(rawId);
   const parsedId = Number(rawIdStr);
   const decoded =
-    Number.isFinite(parsedId) && parsedId > 0
-      ? null
-      : decodePublicId(rawIdStr);
+    Number.isFinite(parsedId) && parsedId > 0 ? null : decodePublicId(rawIdStr);
   if (decoded && decoded.t !== "credit_note") {
     res.status(400).end("ID inválido");
     return;
@@ -198,12 +120,14 @@ export default async function handler(
       include: {
         invoice: {
           include: {
+            agency: true,
+            client: true,
             booking: {
               include: { titular: true, agency: true },
             },
           },
         },
-        items: true,
+        items: { orderBy: { id: "asc" } },
       },
     });
   } catch (dbErr) {
@@ -233,9 +157,8 @@ export default async function handler(
   let logoBase64: string | undefined;
   let logoMime: string | undefined;
   try {
-    const agency = creditNote.invoice?.booking?.agency as unknown as
-      | AgencyBranding
-      | undefined;
+    const agency = (creditNote.invoice?.booking?.agency ??
+      creditNote.invoice?.agency) as unknown as AgencyBranding | undefined;
 
     // a) intentar S3/Spaces
     const fetched = await fetchLogoFromUrl(agency?.logo_url ?? null);
@@ -284,6 +207,7 @@ export default async function handler(
   type Wrapped = {
     voucherData: VoucherData;
     qrBase64?: string;
+    issuerCuit?: string;
     serviceDates?: Array<{ id_service: number; from: string; to: string }>;
   };
   const raw = creditNote.payloadAfip as unknown as VoucherData | Wrapped;
@@ -330,16 +254,30 @@ export default async function handler(
   try {
     const { invoice } = creditNote;
     const { booking } = invoice;
-    voucherData.emitterName = booking.agency.name;
-    voucherData.emitterLegalName = booking.agency.legal_name;
-    voucherData.emitterTaxId = booking.agency.tax_id ?? "";
-    voucherData.emitterAddress = booking.agency.address ?? "";
+    const agency = booking?.agency ?? invoice.agency;
+    const client = booking?.titular ?? invoice.client;
+    voucherData.emitterName = agency.name;
+    voucherData.emitterLegalName = agency.legal_name;
+    voucherData.emitterTaxId =
+      "issuerCuit" in raw ? raw.issuerCuit : (agency.tax_id ?? "");
+    voucherData.emitterAddress = agency.address ?? "";
     voucherData.recipient =
-      invoice.recipient ||
-      `${booking.titular.first_name} ${booking.titular.last_name}`;
+      invoice.recipient || `${client.first_name} ${client.last_name}`;
   } catch (injectErr) {
     console.error("⚠️ Error inyectando emisor/receptor:", injectErr);
   }
+
+  const associated = Array.isArray(voucherData.CbtesAsoc)
+    ? voucherData.CbtesAsoc[0]
+    : undefined;
+  const associatedNumber =
+    associated && buildInvoiceNumberLegacy(associated.PtoVta, associated.Nro);
+  const associatedType =
+    associated?.Tipo === 1
+      ? "A"
+      : associated?.Tipo === 6
+        ? "B"
+        : associated?.Tipo;
 
   // 6) Render
   const data = {
@@ -349,6 +287,10 @@ export default async function handler(
     qrBase64,
     logoBase64,
     logoMime,
+    associatedInvoice:
+      creditNote.invoice.travel_group_id != null && associatedNumber
+        ? `${associatedType} ${associatedNumber}`
+        : undefined,
     voucherData,
     items: creditNote.items,
   };

@@ -1,5 +1,8 @@
 // src/app/operators/insights/page.tsx
 "use client";
+import OperationOriginSelect from "@/components/finance/OperationOriginSelect";
+import GroupFinancialReport from "@/components/groups/finance/GroupFinancialReport";
+import type { OperationOrigin } from "@/lib/operationOrigin";
 
 import {
   useCallback,
@@ -384,7 +387,9 @@ function dueStatusTone(status?: string): StatTone {
 export default function OperatorInsightsPage() {
   const { token } = useAuth();
   const { operators } = useAgencyOperators(token);
-  const [selectedOperatorId, setSelectedOperatorId] = useState<number | null>(null);
+  const [selectedOperatorId, setSelectedOperatorId] = useState<number | null>(
+    null,
+  );
   const [didAutoSelectOperator, setDidAutoSelectOperator] = useState(false);
   const [periodType, setPeriodType] = useState<PeriodType>("month");
   const [dateMode, setDateMode] = useState<DateMode>("creation");
@@ -405,7 +410,9 @@ export default function OperatorInsightsPage() {
   const [semester, setSemester] = useState<number>(now.getMonth() < 6 ? 1 : 2);
   const [yearValue, setYearValue] = useState<number>(now.getFullYear());
 
-  const [data, setData] = useState<OperatorInsightsResponse | null>(null);
+  const [standardData, setData] = useState<OperatorInsightsResponse | null>(null);
+  const [origin, setOrigin] = useState<OperationOrigin>("standard");
+  const [refreshKey, setRefreshKey] = useState(0);
   const [loading, setLoading] = useState(false);
   const [downloadingReceiptId, setDownloadingReceiptId] = useState<
     number | null
@@ -415,20 +422,24 @@ export default function OperatorInsightsPage() {
   >(null);
 
   const operatorName = useMemo(() => {
-    if (data?.operator?.name) return data.operator.name;
+    if (standardData?.operator.id_operator === selectedOperatorId)
+      return standardData.operator.name;
     if (typeof selectedOperatorId !== "number") return "";
     const found = operators.find((op) => op.id_operator === selectedOperatorId);
     return found?.name || "";
-  }, [data?.operator?.name, operators, selectedOperatorId]);
+  }, [standardData?.operator, operators, selectedOperatorId]);
 
   const operatorNumber = useMemo(() => {
-    if (data?.operator?.agency_operator_id != null) {
-      return data.operator.agency_operator_id;
+    if (
+      standardData?.operator.id_operator === selectedOperatorId &&
+      standardData.operator.agency_operator_id != null
+    ) {
+      return standardData.operator.agency_operator_id;
     }
     if (typeof selectedOperatorId !== "number") return null;
     const found = operators.find((op) => op.id_operator === selectedOperatorId);
     return found?.agency_operator_id ?? selectedOperatorId;
-  }, [data?.operator?.agency_operator_id, operators, selectedOperatorId]);
+  }, [standardData?.operator, operators, selectedOperatorId]);
 
   useEffect(() => {
     if (didAutoSelectOperator) return;
@@ -522,9 +533,24 @@ export default function OperatorInsightsPage() {
   ]);
 
   const dateModeLabel = useMemo(
-    () => (dateMode === "travel" ? "Viaje" : "Creacion reserva"),
-    [dateMode],
+    () => dateMode === "travel" ? "Viaje" : origin === "groups" ? "Creación de la grupal" : "Creación de la reserva",
+    [dateMode, origin],
   );
+  const groupReportQuery = new URLSearchParams({
+    operatorId: String(selectedOperatorId ?? ""),
+    from: range.from,
+    to: range.to,
+    dateMode,
+  }).toString();
+
+  const data =
+    standardData &&
+    standardData.operator.id_operator === selectedOperatorId &&
+    standardData.range.from === range.from &&
+    standardData.range.to === range.to &&
+    standardData.range.mode === dateMode
+      ? standardData
+      : null;
 
   const operatorTitle = operatorName || "Panel de operadores";
   const operatorMeta =
@@ -632,22 +658,23 @@ export default function OperatorInsightsPage() {
   }, [data]);
 
   const incomeMovements = useMemo(() => {
-    if (!data) return [] as Array<{
-      key: string;
-      kind: "receipt" | "other_income";
-      id_receipt?: number;
-      agency_receipt_id?: number | null;
-      id_other_income?: number;
-      agency_other_income_id?: number | null;
-      idLabel: string;
-      issue_date: string;
-      concept: string;
-      amount: number;
-      currency: string;
-      booking_id: number | null;
-      booking_agency_id?: number | null;
-      category_name?: string | null;
-    }>;
+    if (!data)
+      return [] as Array<{
+        key: string;
+        kind: "receipt" | "other_income";
+        id_receipt?: number;
+        agency_receipt_id?: number | null;
+        id_other_income?: number;
+        agency_other_income_id?: number | null;
+        idLabel: string;
+        issue_date: string;
+        concept: string;
+        amount: number;
+        currency: string;
+        booking_id: number | null;
+        booking_agency_id?: number | null;
+        category_name?: string | null;
+      }>;
 
     const receipts = data.lists.receipts.map((item) => ({
       key: `receipt:${item.id_receipt}`,
@@ -723,20 +750,18 @@ export default function OperatorInsightsPage() {
       ? "md:grid-cols-2"
       : "md:grid-cols-1";
 
-  const loadInsights = useCallback(async () => {
-    if (!token) {
-      toast.error("Sesion no iniciada");
+  const includeStandard = origin !== "groups";
+  useEffect(() => {
+    if (!includeStandard || !token || selectedOperatorId == null) {
+      setLoading(false);
       return;
     }
-    if (selectedOperatorId == null) {
-      toast.error("Selecciona un operador");
-      return;
-    }
+    const abort = new AbortController();
     setLoading(true);
-    try {
+    void (async () => {
       const res = await authFetch(
         `/api/operators/insights?operatorId=${selectedOperatorId}&from=${range.from}&to=${range.to}&dateMode=${dateMode}`,
-        { cache: "no-store" },
+        { cache: "no-store", signal: abort.signal },
         token,
       );
       if (!res.ok) {
@@ -744,20 +769,43 @@ export default function OperatorInsightsPage() {
         throw new Error(err?.error || "No se pudo cargar el panel");
       }
       const json = (await res.json()) as OperatorInsightsResponse;
-      setData(json);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : "Error inesperado";
-      toast.error(msg);
-      setData(null);
-    } finally {
-      setLoading(false);
-    }
-  }, [token, selectedOperatorId, range, dateMode]);
+      if (!abort.signal.aborted) setData(json);
+    })()
+      .catch((error: unknown) => {
+        if (abort.signal.aborted) return;
+        toast.error(error instanceof Error ? error.message : "Error inesperado");
+        setData(null);
+      })
+      .finally(() => {
+        if (!abort.signal.aborted) setLoading(false);
+      });
+    return () => abort.abort();
+  }, [includeStandard, token, selectedOperatorId, range, dateMode, refreshKey]);
 
-  useEffect(() => {
-    if (selectedOperatorId == null) return;
-    loadInsights();
-  }, [selectedOperatorId, range, dateMode, loadInsights]);
+  const standardOperatorMoney = useMemo(() => {
+    if (!data) return {};
+    const currencies = new Set([
+      ...Object.keys(data.totals.expenses),
+      ...data.lists.operatorDues.map((due) => due.currency),
+    ]);
+    return Object.fromEntries(
+      [...currencies].map((currency) => [
+        currency,
+        {
+          operatorPaid: data.totals.expenses[currency] ?? 0,
+          operatorDue: data.lists.operatorDues
+            .filter(
+              (due) =>
+                due.currency === currency &&
+                !["PAGO", "PAGADA", "CANCELADA", "CANCELADO"].includes(
+                  due.status,
+                ),
+            )
+            .reduce((sum, due) => sum + due.amount, 0),
+        },
+      ]),
+    );
+  }, [data]);
 
   return (
     <ProtectedRoute>
@@ -765,6 +813,7 @@ export default function OperatorInsightsPage() {
         <div className="pointer-events-none absolute -right-24 -top-24 size-72 rounded-full bg-sky-300/20 blur-3xl dark:bg-sky-500/10" />
         <div className="pointer-events-none absolute left-0 top-28 size-72 rounded-full bg-sky-200/20 blur-3xl dark:bg-sky-500/10" />
         <div className="relative space-y-6 text-sky-950 dark:text-white">
+          <OperationOriginSelect value={origin} onChange={setOrigin} />
           <section className="grid gap-4 lg:grid-cols-[minmax(0,1.35fr)_minmax(0,0.65fr)]">
             <div className="rounded-3xl border border-white/10 bg-white/10 p-6 shadow-md shadow-sky-950/10 backdrop-blur">
               <div className="flex flex-wrap items-start justify-between gap-4">
@@ -810,9 +859,12 @@ export default function OperatorInsightsPage() {
               </div>
             </div>
 
-            <div className="rounded-3xl border border-white/10 bg-white/10 p-5 shadow-md shadow-sky-950/10 backdrop-blur">
+            <div
+              style={origin === "groups" ? { display: "none" } : undefined}
+              className="rounded-3xl border border-white/10 bg-white/10 p-5 shadow-md shadow-sky-950/10 backdrop-blur"
+            >
               <div className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-                Resumen rapido
+                {origin === "all" ? "Resumen de habituales" : "Resumen rapido"}
               </div>
               <div className="mt-4 grid grid-cols-2 gap-3">
                 <KpiCard
@@ -854,7 +906,7 @@ export default function OperatorInsightsPage() {
           <form
             onSubmit={(event) => {
               event.preventDefault();
-              loadInsights();
+              setRefreshKey((value) => value + 1);
             }}
             className="rounded-3xl border border-white/10 bg-white/10 p-5 shadow-md shadow-sky-950/10 backdrop-blur"
           >
@@ -899,6 +951,7 @@ export default function OperatorInsightsPage() {
                             key={option.value}
                             type="button"
                             onClick={() => setPeriodType(option.value)}
+                            aria-pressed={active}
                             className={`rounded-full px-3 py-1 transition ${
                               active
                                 ? "bg-sky-950 text-white shadow-sm dark:bg-white/10"
@@ -925,18 +978,19 @@ export default function OperatorInsightsPage() {
                           key={option.value}
                           type="button"
                           onClick={() => setDateMode(option.value)}
+                          aria-pressed={active}
                           className={`rounded-full px-3 py-1 transition ${
                             active
                               ? "bg-sky-950 text-white shadow-sm dark:bg-white/10"
                               : "text-slate-500 hover:bg-white/70 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-white/5"
                           }`}
                         >
-                          {option.label}
+                          {origin === "groups" && option.value === "creation" ? "Creación de la grupal" : option.label}
                         </button>
                       );
                     })}
                   </div>
-                  {dateMode === "travel" ? (
+                  {dateMode === "travel" && includeStandard ? (
                     <p className="text-[11px] text-slate-500 dark:text-slate-400">
                       Los pagos sin reserva se muestran aparte.
                     </p>
@@ -1114,13 +1168,29 @@ export default function OperatorInsightsPage() {
             </div>
           </form>
 
-          {loading && (
+          {includeStandard && loading && (
             <div className="flex min-h-[20vh] items-center justify-center">
               <Spinner />
             </div>
           )}
 
-          {!loading && data && (
+          {selectedOperatorId != null && (origin === "groups" || (origin === "all" && data)) ? (
+            <GroupFinancialReport
+              key={`${origin}:${groupReportQuery}:${refreshKey}`}
+              token={token}
+              origin={origin}
+              context="operators_insights"
+              query={groupReportQuery}
+              standardReady={data != null && !loading}
+              standard={standardOperatorMoney}
+            />
+          ) : null}
+          {origin === "all" ? (
+            <p className="text-sm font-semibold">
+              Detalle de reservas habituales
+            </p>
+          ) : null}
+          {!loading && data && origin !== "groups" && (
             <>
               <section className="rounded-3xl border border-white/10 bg-white/10 p-4 shadow-md shadow-sky-950/10 backdrop-blur">
                 <div className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
@@ -1297,7 +1367,8 @@ export default function OperatorInsightsPage() {
                               </div>
                               {booking.unreceipted_services.length === 0 ? (
                                 <div className="text-sm text-slate-500 dark:text-slate-400">
-                                  Todos los servicios del operador tienen recibo.
+                                  Todos los servicios del operador tienen
+                                  recibo.
                                 </div>
                               ) : (
                                 <div className="grid gap-3 md:grid-cols-2">
@@ -1308,7 +1379,7 @@ export default function OperatorInsightsPage() {
                                     >
                                       <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
                                         <span>
-                                          Servicio N° 
+                                          Servicio N°
                                           {svc.agency_service_id ??
                                             svc.id_service}
                                         </span>
@@ -1450,7 +1521,9 @@ export default function OperatorInsightsPage() {
                                   Pagos al operador
                                 </div>
                                 <div className="mt-2">
-                                  <MoneyLines data={booking.operator_payments} />
+                                  <MoneyLines
+                                    data={booking.operator_payments}
+                                  />
                                 </div>
                               </div>
                             </div>
@@ -1502,8 +1575,9 @@ export default function OperatorInsightsPage() {
                           </div>
                           <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs">
                             <span>
-                              Reserva {due.booking_agency_id ?? due.booking_id} ·{" "}
-                              Servicio {due.service_agency_id ?? due.service_id}
+                              Reserva {due.booking_agency_id ?? due.booking_id}{" "}
+                              · Servicio{" "}
+                              {due.service_agency_id ?? due.service_id}
                             </span>
                             <span className="flex items-center gap-2">
                               <StatusPill label={due.currency} tone="sky" />
@@ -1603,7 +1677,9 @@ export default function OperatorInsightsPage() {
                           Ingreso promedio por recibo
                         </div>
                         <div className="mt-2">
-                          <MoneyLines data={data.averages.avgIncomePerReceipt} />
+                          <MoneyLines
+                            data={data.averages.avgIncomePerReceipt}
+                          />
                         </div>
                       </div>
                     </div>
@@ -1636,7 +1712,8 @@ export default function OperatorInsightsPage() {
                               <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
                                 <span>{item.idLabel}</span>
                                 <div className="flex items-center gap-2">
-                                  {item.kind === "receipt" && item.id_receipt ? (
+                                  {item.kind === "receipt" &&
+                                  item.id_receipt ? (
                                     <button
                                       type="button"
                                       onClick={() =>
@@ -1654,9 +1731,12 @@ export default function OperatorInsightsPage() {
                                       title="Descargar comprobante"
                                       aria-label="Descargar comprobante"
                                     >
-                                      {downloadingReceiptId === item.id_receipt
-                                        ? "..."
-                                        : <DownloadIcon />}
+                                      {downloadingReceiptId ===
+                                      item.id_receipt ? (
+                                        "..."
+                                      ) : (
+                                        <DownloadIcon />
+                                      )}
                                     </button>
                                   ) : null}
                                   <span>{formatDate(item.issue_date)}</span>
@@ -1722,7 +1802,7 @@ export default function OperatorInsightsPage() {
                             >
                               <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
                                 <span>
-                                  Pago N° 
+                                  Pago N°
                                   {item.agency_investment_id ??
                                     item.id_investment}
                                 </span>
@@ -1739,9 +1819,11 @@ export default function OperatorInsightsPage() {
                                     aria-label="Descargar comprobante"
                                   >
                                     {downloadingInvestmentId ===
-                                    item.id_investment
-                                      ? "..."
-                                      : <DownloadIcon />}
+                                    item.id_investment ? (
+                                      "..."
+                                    ) : (
+                                      <DownloadIcon />
+                                    )}
                                   </button>
                                   <span>{formatDate(item.created_at)}</span>
                                 </div>
@@ -1789,7 +1871,7 @@ export default function OperatorInsightsPage() {
                               >
                                 <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
                                   <span>
-                                    Pago N° 
+                                    Pago N°
                                     {item.agency_investment_id ??
                                       item.id_investment}
                                   </span>
@@ -1808,9 +1890,11 @@ export default function OperatorInsightsPage() {
                                       aria-label="Descargar comprobante"
                                     >
                                       {downloadingInvestmentId ===
-                                      item.id_investment
-                                        ? "..."
-                                        : <DownloadIcon />}
+                                      item.id_investment ? (
+                                        "..."
+                                      ) : (
+                                        <DownloadIcon />
+                                      )}
                                     </button>
                                     <span>{formatDate(item.created_at)}</span>
                                   </div>
@@ -1844,13 +1928,12 @@ export default function OperatorInsightsPage() {
                   )}
                 </section>
               )}
-
             </>
           )}
 
-          {!loading && !data && (
-            <div className="rounded-3xl border border-white/10 bg-white/10 p-6 text-center text-sm text-slate-500 shadow-md shadow-sky-950/10 backdrop-blur dark:text-slate-400">
-              Selecciona un operador para ver sus metricas.
+          {selectedOperatorId == null && (
+            <div role="status" className="rounded-3xl border border-white/10 bg-white/10 p-6 text-center text-sm text-slate-500 shadow-md shadow-sky-950/10 backdrop-blur dark:text-slate-400">
+              Seleccioná un operador para ver su actividad.
             </div>
           )}
         </div>

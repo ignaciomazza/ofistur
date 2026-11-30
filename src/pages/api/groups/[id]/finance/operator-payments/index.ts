@@ -1,4 +1,5 @@
 import type { NextApiRequest, NextApiResponse } from "next";
+import { createHash } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import prisma from "@/lib/prisma";
 import { getNextAgencyCounter } from "@/lib/agencyCounters";
@@ -26,6 +27,14 @@ import {
   sumAssignedAmount,
 } from "@/lib/groups/operatorPaymentsValidation";
 import { getOperatorPaymentAllocatableAmount } from "@/utils/investments/allocations";
+import {
+  GroupFinanceRequestError,
+  isGroupFinanceRequestError,
+} from "@/lib/groups/groupFinanceMutationGuards";
+import {
+  describeGroupOperatorPaymentExcess,
+  syncGroupOperatorPaymentExcess,
+} from "@/services/groups/operatorPaymentExcess";
 
 type OperatorPaymentRow = {
   id_travel_group_operator_payment: number;
@@ -47,6 +56,8 @@ type OperatorPaymentRow = {
   counter_currency: string | null;
   service_refs: number[] | null;
   payload: Prisma.JsonValue | null;
+  excess_managed: boolean;
+  credited_amount: Prisma.Decimal | null;
   booking_id: number | null;
   operator_name: string | null;
 };
@@ -85,7 +96,21 @@ function buildOperatorPaymentItem(row: OperatorPaymentRow) {
       : null,
     serviceIds: Array.isArray(row.service_refs) ? row.service_refs : [],
     allocations,
-    payment_fee_amount: Number.isFinite(paymentFeeAmount) ? paymentFeeAmount : 0,
+    payments: normalizeGroupOperatorPaymentLines(
+      payload.payments,
+      row.currency,
+    ),
+    payment_fee_amount: Number.isFinite(paymentFeeAmount)
+      ? paymentFeeAmount
+      : 0,
+    excess_managed: row.excess_managed,
+    excess_action:
+      normalizeGroupOperatorExcessAction(payload.excess_action) ?? "carry",
+    excess_missing_account_action:
+      normalizeGroupOperatorMissingAction(
+        payload.excess_missing_account_action,
+      ) ?? "carry",
+    excess: describeGroupOperatorPaymentExcess(row, row.credited_amount),
     payment_method: row.payment_method,
     account: row.account,
     base_amount:
@@ -107,7 +132,9 @@ const round2 = (value: number): number =>
   Math.round((value + Number.EPSILON) * 100) / 100;
 
 async function handleGet(req: NextApiRequest, res: NextApiResponse) {
-  const ctx = await requireGroupFinanceContext(req, res);
+  const ctx = await requireGroupFinanceContext(req, res, {
+    operation: "operator_payments",
+  });
   if (!ctx) return;
 
   const scope = parseScopeFilter(
@@ -120,7 +147,9 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
   }
 
   const passengerId = parseOptionalPositiveInt(
-    Array.isArray(req.query.passengerId) ? req.query.passengerId[0] : req.query.passengerId,
+    Array.isArray(req.query.passengerId)
+      ? req.query.passengerId[0]
+      : req.query.passengerId,
   );
 
   const filters: Prisma.Sql[] = [
@@ -133,7 +162,9 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
   if (scope.departureId === null) {
     filters.push(Prisma.sql`p."travel_group_departure_id" IS NULL`);
   } else if (typeof scope.departureId === "number") {
-    filters.push(Prisma.sql`p."travel_group_departure_id" = ${scope.departureId}`);
+    filters.push(
+      Prisma.sql`p."travel_group_departure_id" = ${scope.departureId}`,
+    );
   }
   const whereSql = Prisma.join(filters, " AND ");
 
@@ -159,6 +190,8 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
         p."counter_currency",
         p."service_refs",
         p."payload",
+        p."excess_managed",
+        excess."amount" AS "credited_amount",
         tp."booking_id",
         op."name" AS "operator_name"
       FROM "TravelGroupOperatorPayment" p
@@ -166,6 +199,10 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
         ON tp."id_travel_group_passenger" = p."travel_group_passenger_id"
       LEFT JOIN "Operator" op
         ON op."id_operator" = p."operator_id"
+        AND op."id_agency" = p."id_agency"
+      LEFT JOIN "CreditEntry" excess
+        ON excess."travel_group_operator_payment_id" = p."id_travel_group_operator_payment"
+        AND excess."id_agency" = p."id_agency"
       WHERE ${whereSql}
       ORDER BY p."created_at" DESC, p."id_travel_group_operator_payment" DESC
       LIMIT 200
@@ -199,9 +236,12 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
 }
 
 async function handlePost(req: NextApiRequest, res: NextApiResponse) {
-  const ctx = await requireGroupFinanceContext(req, res, { write: true });
+  const ctx = await requireGroupFinanceContext(req, res, {
+    write: true,
+    operation: "operator_payments",
+  });
   if (!ctx) return;
-  if (!req.body || typeof req.body !== "object") {
+  if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
     return groupApiError(res, 400, "Body inválido o vacío.", {
       code: "GROUP_FINANCE_BODY_INVALID",
     });
@@ -224,9 +264,43 @@ async function handlePost(req: NextApiRequest, res: NextApiResponse) {
     counter_currency?: unknown;
     allocations?: unknown;
     payments?: unknown;
+    payment_fee_amount?: unknown;
     excess_action?: unknown;
     excess_missing_account_action?: unknown;
+    request_key?: unknown;
   };
+
+  const requestKey =
+    typeof body.request_key === "string" &&
+    /^[A-Za-z0-9_-]{16,128}$/.test(body.request_key)
+      ? body.request_key
+      : null;
+  if (body.request_key != null && !requestKey) {
+    return groupApiError(
+      res,
+      400,
+      "La clave de operación del pago es inválida.",
+      {
+        code: "GROUP_OPERATOR_PAYMENT_REQUEST_KEY_INVALID",
+      },
+    );
+  }
+  const requestHash = requestKey
+    ? createHash("sha256")
+        .update(
+          JSON.stringify(
+            { ...body, request_key: undefined },
+            (_, value: unknown) => {
+              if (!value || typeof value !== "object" || Array.isArray(value))
+                return value;
+              return Object.fromEntries(
+                Object.entries(value).sort(([a], [b]) => a.localeCompare(b)),
+              );
+            },
+          ),
+        )
+        .digest("hex")
+    : null;
 
   const category =
     typeof body.category === "string" && body.category.trim()
@@ -237,7 +311,10 @@ async function handlePost(req: NextApiRequest, res: NextApiResponse) {
       ? body.description.trim().slice(0, 500)
       : "Pago a operador";
   const currencyFallback = normalizeCurrencyCode(body.currency);
-  const hasPaymentsPayload = Object.prototype.hasOwnProperty.call(body, "payments");
+  const hasPaymentsPayload = Object.prototype.hasOwnProperty.call(
+    body,
+    "payments",
+  );
   if (hasPaymentsPayload && !Array.isArray(body.payments)) {
     return groupApiError(res, 400, "payments inválidos.", {
       code: "GROUP_FINANCE_OPERATOR_PAYMENT_PAYMENTS_INVALID",
@@ -264,7 +341,9 @@ async function handlePost(req: NextApiRequest, res: NextApiResponse) {
   }
 
   const paymentCurrencies = Array.from(
-    new Set(normalizedPayments.map((line) => line.payment_currency).filter(Boolean)),
+    new Set(
+      normalizedPayments.map((line) => line.payment_currency).filter(Boolean),
+    ),
   );
   if (paymentCurrencies.length > 1) {
     return groupApiError(
@@ -280,22 +359,34 @@ async function handlePost(req: NextApiRequest, res: NextApiResponse) {
   const paymentsAmount = normalizedPayments.length
     ? round2(normalizedPayments.reduce((sum, line) => sum + line.amount, 0))
     : null;
+  const scalarFeeAmount = Number(body.payment_fee_amount ?? 0);
+  if (
+    !normalizedPayments.length &&
+    (!Number.isFinite(scalarFeeAmount) || scalarFeeAmount < 0)
+  ) {
+    return groupApiError(res, 400, "El cargo del pago es inválido.", {
+      code: "GROUP_FINANCE_OPERATOR_PAYMENT_FEE_INVALID",
+    });
+  }
   const paymentFeeAmount = normalizedPayments.length
     ? round2(
-        normalizedPayments.reduce((sum, line) => sum + (line.fee_amount || 0), 0),
+        normalizedPayments.reduce(
+          (sum, line) => sum + (line.fee_amount || 0),
+          0,
+        ),
       )
-    : 0;
+    : round2(scalarFeeAmount);
   const amountNumber = paymentsAmount ?? Number(body.amount);
-  const allocatableAmount = getOperatorPaymentAllocatableAmount(
-    amountNumber,
-    paymentFeeAmount,
-  );
   if (!Number.isFinite(amountNumber) || amountNumber <= 0) {
     return groupApiError(res, 400, "El monto del pago debe ser mayor a cero.", {
       code: "GROUP_FINANCE_AMOUNT_INVALID",
     });
   }
   const amount = toDecimal(amountNumber).toDecimalPlaces(2);
+  const allocatableAmount = getOperatorPaymentAllocatableAmount(
+    amount.toNumber(),
+    paymentFeeAmount,
+  );
   const currency = paymentCurrencies[0] ?? currencyFallback;
 
   const paidAt = parseDateInput(body.paid_at) ?? new Date();
@@ -314,7 +405,9 @@ async function handlePost(req: NextApiRequest, res: NextApiResponse) {
       : null;
 
   const baseAmount =
-    body.base_amount === null || body.base_amount === undefined || body.base_amount === ""
+    body.base_amount === null ||
+    body.base_amount === undefined ||
+    body.base_amount === ""
       ? null
       : toDecimal(Number(body.base_amount)).toDecimalPlaces(2);
   const counterAmount =
@@ -331,7 +424,10 @@ async function handlePost(req: NextApiRequest, res: NextApiResponse) {
     typeof body.counter_currency === "string" && body.counter_currency.trim()
       ? normalizeCurrencyCode(body.counter_currency)
       : null;
-  const hasAllocations = Object.prototype.hasOwnProperty.call(body, "allocations");
+  const hasAllocations = Object.prototype.hasOwnProperty.call(
+    body,
+    "allocations",
+  );
   if (hasAllocations && !Array.isArray(body.allocations)) {
     return groupApiError(res, 400, "allocations inválidas.", {
       code: "GROUP_FINANCE_ALLOCATIONS_INVALID",
@@ -349,12 +445,18 @@ async function handlePost(req: NextApiRequest, res: NextApiResponse) {
     );
   }
   for (const allocation of allocations) {
-    if (!Number.isFinite(allocation.amount_payment) || allocation.amount_payment < 0) {
+    if (
+      !Number.isFinite(allocation.amount_payment) ||
+      allocation.amount_payment < 0
+    ) {
       return groupApiError(res, 400, "Monto asignado inválido.", {
         code: "GROUP_FINANCE_ALLOCATION_AMOUNT_INVALID",
       });
     }
-    if (!Number.isFinite(allocation.amount_service) || allocation.amount_service < 0) {
+    if (
+      !Number.isFinite(allocation.amount_service) ||
+      allocation.amount_service < 0
+    ) {
       return groupApiError(res, 400, "Monto por servicio inválido.", {
         code: "GROUP_FINANCE_ALLOCATION_SERVICE_AMOUNT_INVALID",
       });
@@ -392,7 +494,10 @@ async function handlePost(req: NextApiRequest, res: NextApiResponse) {
       },
     );
   }
-  const excessAction = Object.prototype.hasOwnProperty.call(body, "excess_action")
+  const excessAction = Object.prototype.hasOwnProperty.call(
+    body,
+    "excess_action",
+  )
     ? normalizeGroupOperatorExcessAction(body.excess_action)
     : "carry";
   if (excessAction === undefined) {
@@ -412,189 +517,262 @@ async function handlePost(req: NextApiRequest, res: NextApiResponse) {
     });
   }
 
-  let departureId: number | null = departureIdRaw ?? null;
-  if (passengerId) {
-    const passenger = await prisma.travelGroupPassenger.findFirst({
-      where: {
-        id_agency: ctx.auth.id_agency,
-        travel_group_id: ctx.group.id_travel_group,
-        id_travel_group_passenger: passengerId,
-      },
-      select: {
-        id_travel_group_passenger: true,
-        travel_group_departure_id: true,
-      },
-    });
-    if (!passenger) {
-      return groupApiError(res, 404, "Pasajero no encontrado en esta grupal.", {
-        code: "GROUP_FINANCE_PASSENGER_NOT_FOUND",
-      });
-    }
-    departureId = passenger.travel_group_departure_id ?? null;
-  }
-
-  const serviceRefs = getServiceRefsFromAllocations(allocations);
-  if (serviceRefs.length > 0) {
-    const realServiceIds = serviceRefs.filter((id) => !decodeInventoryServiceId(id));
-    const inventoryIds = Array.from(
-      new Set(
-        serviceRefs
-          .map((id) => decodeInventoryServiceId(id))
-          .filter(
-            (id): id is number =>
-              typeof id === "number" && Number.isFinite(id) && id > 0,
-          ),
-      ),
-    );
-
-    if (realServiceIds.length > 0) {
-      const serviceRows = await prisma.service.findMany({
-        where: {
-          id_agency: ctx.auth.id_agency,
-          id_service: { in: realServiceIds },
-        },
-        select: {
-          id_service: true,
-          id_operator: true,
-        },
-      });
-      const foundIds = new Set(serviceRows.map((row) => row.id_service));
-      const missingServices = realServiceIds.filter((id) => !foundIds.has(id));
-      if (missingServices.length > 0) {
-        return groupApiError(
-          res,
-          400,
-          "Algunos servicios asignados no existen o no pertenecen a la agencia.",
-          {
-            code: "GROUP_FINANCE_ALLOCATION_SERVICE_NOT_FOUND",
-          },
-        );
-      }
-      if (operatorId) {
-        const operatorMismatch = serviceRows.some(
-          (row) =>
-            Number.isFinite(row.id_operator) &&
-            row.id_operator > 0 &&
-            row.id_operator !== operatorId,
-        );
-        if (operatorMismatch) {
-          return groupApiError(
-            res,
-            400,
-            "El operador del pago no coincide con los servicios seleccionados.",
-            {
-              code: "GROUP_FINANCE_ALLOCATION_OPERATOR_MISMATCH",
+  const agencyId = ctx.auth.id_agency;
+  const groupId = ctx.group.id_travel_group;
+  try {
+    const result = await prisma.$transaction(async (tx) => {
+      if (requestKey && requestHash) {
+        const lockKey = `group-operator-payment:${agencyId}:${requestKey}`;
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(77447::integer, hashtext(${lockKey}))`;
+        const previous = await tx.travelGroupOperatorPaymentRequest.findUnique({
+          where: {
+            id_agency_request_key: {
+              id_agency: agencyId,
+              request_key: requestKey,
             },
-          );
+          },
+        });
+        if (previous) {
+          if (
+            previous.request_hash !== requestHash ||
+            previous.travel_group_id !== groupId
+          ) {
+            throw new GroupFinanceRequestError({
+              status: 409,
+              code: "GROUP_OPERATOR_PAYMENT_REQUEST_KEY_REUSED",
+              message: "Esa clave ya identifica otro pago.",
+            });
+          }
+          const payment =
+            previous.payment_id == null
+              ? null
+              : await tx.travelGroupOperatorPayment.findFirst({
+                  where: {
+                    id_travel_group_operator_payment: previous.payment_id,
+                    id_agency: agencyId,
+                    travel_group_id: groupId,
+                  },
+                  include: { excessCreditEntry: { select: { amount: true } } },
+                });
+          if (!payment) {
+            throw new GroupFinanceRequestError({
+              status: 409,
+              code: "GROUP_OPERATOR_PAYMENT_REQUEST_REVERSED",
+              message: "El pago de esta operación ya fue eliminado.",
+            });
+          }
+          return {
+            replayed: true,
+            payment,
+            creditedAmount: payment.excessCreditEntry?.amount ?? null,
+          };
         }
       }
-    }
 
-    if (inventoryIds.length > 0) {
-      const inventoryWhere: Prisma.TravelGroupInventoryWhereInput = {
-        id_agency: ctx.auth.id_agency,
-        travel_group_id: ctx.group.id_travel_group,
-        id_travel_group_inventory: { in: inventoryIds },
-        ...(departureId === null
-          ? { travel_group_departure_id: null }
-          : typeof departureId === "number"
-            ? {
-                OR: [
-                  { travel_group_departure_id: null },
-                  { travel_group_departure_id: departureId },
-                ],
-              }
-            : {}),
-      };
-      const inventoryRows = await prisma.travelGroupInventory.findMany({
-        where: inventoryWhere,
-        select: { id_travel_group_inventory: true },
-      });
-      if (inventoryRows.length !== inventoryIds.length) {
-        return groupApiError(
-          res,
-          400,
-          "Hay servicios de inventario fuera del contexto de la grupal/salida.",
-          {
-            code: "GROUP_FINANCE_ALLOCATION_INVENTORY_SCOPE_MISMATCH",
+      let departureId: number | null = departureIdRaw ?? null;
+      if (passengerId) {
+        const passenger = await tx.travelGroupPassenger.findFirst({
+          where: {
+            id_agency: ctx.auth.id_agency,
+            travel_group_id: ctx.group.id_travel_group,
+            id_travel_group_passenger: passengerId,
           },
-        );
+          select: {
+            id_travel_group_passenger: true,
+            travel_group_departure_id: true,
+          },
+        });
+        if (!passenger) {
+          throw new GroupFinanceRequestError({
+            status: 404,
+            message: "Pasajero no encontrado en esta grupal.",
+            code: "GROUP_FINANCE_PASSENGER_NOT_FOUND",
+          });
+        }
+        departureId = passenger.travel_group_departure_id ?? null;
       }
+
+      const serviceRefs = getServiceRefsFromAllocations(allocations);
+      if (serviceRefs.length > 0) {
+        const realServiceIds = serviceRefs.filter(
+          (id) => !decodeInventoryServiceId(id),
+        );
+        const inventoryIds = Array.from(
+          new Set(
+            serviceRefs
+              .map((id) => decodeInventoryServiceId(id))
+              .filter(
+                (id): id is number =>
+                  typeof id === "number" && Number.isFinite(id) && id > 0,
+              ),
+          ),
+        );
+
+        if (realServiceIds.length > 0) {
+          const serviceRows = await tx.service.findMany({
+            where: {
+              id_agency: ctx.auth.id_agency,
+              id_service: { in: realServiceIds },
+            },
+            select: {
+              id_service: true,
+              id_operator: true,
+            },
+          });
+          const foundIds = new Set(serviceRows.map((row) => row.id_service));
+          const missingServices = realServiceIds.filter(
+            (id) => !foundIds.has(id),
+          );
+          if (missingServices.length > 0) {
+            throw new GroupFinanceRequestError({
+              status: 400,
+              message:
+                "Algunos servicios asignados no existen o no pertenecen a la agencia.",
+              code: "GROUP_FINANCE_ALLOCATION_SERVICE_NOT_FOUND",
+            });
+          }
+          if (operatorId) {
+            const operatorMismatch = serviceRows.some(
+              (row) =>
+                Number.isFinite(row.id_operator) &&
+                row.id_operator > 0 &&
+                row.id_operator !== operatorId,
+            );
+            if (operatorMismatch) {
+              throw new GroupFinanceRequestError({
+                status: 400,
+                message:
+                  "El operador del pago no coincide con los servicios seleccionados.",
+                code: "GROUP_FINANCE_ALLOCATION_OPERATOR_MISMATCH",
+              });
+            }
+          }
+        }
+
+        if (inventoryIds.length > 0) {
+          const inventoryWhere: Prisma.TravelGroupInventoryWhereInput = {
+            id_agency: ctx.auth.id_agency,
+            travel_group_id: ctx.group.id_travel_group,
+            id_travel_group_inventory: { in: inventoryIds },
+            ...(departureId === null
+              ? { travel_group_departure_id: null }
+              : typeof departureId === "number"
+                ? {
+                    OR: [
+                      { travel_group_departure_id: null },
+                      { travel_group_departure_id: departureId },
+                    ],
+                  }
+                : {}),
+          };
+          const inventoryRows = await tx.travelGroupInventory.findMany({
+            where: inventoryWhere,
+            select: { id_travel_group_inventory: true },
+          });
+          if (inventoryRows.length !== inventoryIds.length) {
+            throw new GroupFinanceRequestError({
+              status: 400,
+              message:
+                "Hay servicios de inventario fuera del contexto de la grupal/salida.",
+              code: "GROUP_FINANCE_ALLOCATION_INVENTORY_SCOPE_MISMATCH",
+            });
+          }
+        }
+      }
+
+      const payload = {
+        allocations,
+        payments: normalizedPayments,
+        payment_fee_amount: paymentFeeAmount,
+        excess_action: excessAction ?? null,
+        excess_missing_account_action: missingAction ?? null,
+        base_amount: baseAmount == null ? null : toAmountNumber(baseAmount),
+        base_currency: baseCurrency,
+        counter_amount:
+          counterAmount == null ? null : toAmountNumber(counterAmount),
+        counter_currency: counterCurrency,
+        source: "groups-finance",
+      };
+
+      const agencyPaymentId = await getNextAgencyCounter(
+        tx,
+        agencyId,
+        "travel_group_operator_payment",
+      );
+      const payment = await tx.travelGroupOperatorPayment.create({
+        data: {
+          agency_travel_group_operator_payment_id: agencyPaymentId,
+          id_agency: agencyId,
+          travel_group_id: groupId,
+          travel_group_departure_id: departureId,
+          travel_group_passenger_id: passengerId,
+          operator_id: operatorId,
+          category,
+          description,
+          amount,
+          currency,
+          paid_at: paidAt,
+          payment_method: paymentMethod,
+          account,
+          base_amount: baseAmount,
+          base_currency: baseCurrency,
+          counter_amount: counterAmount,
+          counter_currency: counterCurrency,
+          service_refs: serviceRefs,
+          payload,
+          created_by: ctx.auth.id_user,
+          excess_managed: true,
+        },
+      });
+      const creditedAmount = await syncGroupOperatorPaymentExcess(tx, {
+        auth: ctx.auth,
+        payment,
+      });
+      if (requestKey && requestHash) {
+        await tx.travelGroupOperatorPaymentRequest.create({
+          data: {
+            id_agency: agencyId,
+            request_key: requestKey,
+            request_hash: requestHash,
+            travel_group_id: groupId,
+            payment_id: payment.id_travel_group_operator_payment,
+          },
+        });
+      }
+      return { replayed: false, payment, creditedAmount };
+    });
+    return res.status(result.replayed ? 200 : 201).json({
+      success: true,
+      id_investment: result.payment.id_travel_group_operator_payment,
+      excess: describeGroupOperatorPaymentExcess(
+        result.payment,
+        result.creditedAmount,
+      ),
+    });
+  } catch (error) {
+    if (isGroupFinanceRequestError(error)) {
+      return groupApiError(res, error.status, error.message, {
+        code: error.code,
+        solution: error.solution,
+      });
     }
-  }
-
-  const payload = {
-    allocations,
-    payments: normalizedPayments,
-    payment_fee_amount: paymentFeeAmount,
-    excess_action: excessAction ?? null,
-    excess_missing_account_action: missingAction ?? null,
-    base_amount: baseAmount == null ? null : toAmountNumber(baseAmount),
-    base_currency: baseCurrency,
-    counter_amount: counterAmount == null ? null : toAmountNumber(counterAmount),
-    counter_currency: counterCurrency,
-    source: "groups-finance",
-  };
-
-  await prisma.$transaction(async (tx) => {
-    const agencyPaymentId = await getNextAgencyCounter(
-      tx,
-      ctx.auth.id_agency,
-      "travel_group_operator_payment",
+    console.error("[groups][finance][operator-payments][POST]", error);
+    return groupApiError(
+      res,
+      500,
+      "No pudimos guardar el pago al operador de la grupal.",
+      {
+        code: "GROUP_FINANCE_OPERATOR_PAYMENT_CREATE_ERROR",
+        solution: "Reintentá en unos segundos.",
+      },
     );
-    await tx.$executeRaw(Prisma.sql`
-      INSERT INTO "TravelGroupOperatorPayment" (
-        "agency_travel_group_operator_payment_id",
-        "id_agency",
-        "travel_group_id",
-        "travel_group_departure_id",
-        "travel_group_passenger_id",
-        "operator_id",
-        "category",
-        "description",
-        "amount",
-        "currency",
-        "paid_at",
-        "payment_method",
-        "account",
-        "base_amount",
-        "base_currency",
-        "counter_amount",
-        "counter_currency",
-        "service_refs",
-        "payload",
-        "created_by",
-        "updated_at"
-      ) VALUES (
-        ${agencyPaymentId},
-        ${ctx.auth.id_agency},
-        ${ctx.group.id_travel_group},
-        ${departureId},
-        ${passengerId},
-        ${operatorId},
-        ${category},
-        ${description},
-        ${amount},
-        ${currency},
-        ${paidAt},
-        ${paymentMethod},
-        ${account},
-        ${baseAmount},
-        ${baseCurrency},
-        ${counterAmount},
-        ${counterCurrency},
-        ${serviceRefs},
-        ${payload}::jsonb,
-        ${ctx.auth.id_user},
-        NOW()
-      )
-    `);
-  });
-
-  return res.status(201).json({ success: true });
+  }
 }
 
-export default async function handler(req: NextApiRequest, res: NextApiResponse) {
+export default async function handler(
+  req: NextApiRequest,
+  res: NextApiResponse,
+) {
   if (req.method === "GET") return handleGet(req, res);
   if (req.method === "POST") return handlePost(req, res);
   res.setHeader("Allow", ["GET", "POST"]);

@@ -1,10 +1,14 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import ProtectedRoute from "@/components/ProtectedRoute";
 import Spinner from "@/components/Spinner";
 import { useAuth } from "@/context/AuthContext";
+import {
+  loadReceiptSourcePage,
+  type ReceiptSourceCursors,
+} from "@/utils/receipts/sourcePagination";
 import { authFetch } from "@/utils/authFetch";
 import { loadFinancePicks } from "@/utils/loadFinancePicks";
 import {
@@ -127,15 +131,6 @@ type VerificationItem = {
   }[];
 };
 
-type ReceiptsResponse = { items: ReceiptIncome[]; nextCursor: number | null };
-
-type GroupReceiptsResponse = { items: ReceiptIncome[]; nextCursor: number | null };
-
-type OtherIncomesResponse = {
-  items: OtherIncomeItem[];
-  nextCursor: number | null;
-};
-
 type FinancePickBundle = {
   accounts: { id_account: number; name: string; enabled: boolean }[];
   paymentMethods: { id_method: number; name: string; enabled: boolean }[];
@@ -179,7 +174,8 @@ const fmtDate = (iso?: string | null) => {
 const getReceiptDisplayNumber = (receipt: ReceiptIncome) => {
   const isGroup =
     receipt.source_type === "GROUP" ||
-    (typeof receipt.travel_group_id === "number" && receipt.travel_group_id > 0) ||
+    (typeof receipt.travel_group_id === "number" &&
+      receipt.travel_group_id > 0) ||
     String(receipt.receipt_number || "")
       .trim()
       .toUpperCase()
@@ -205,11 +201,21 @@ const getReceiptDisplayNumber = (receipt: ReceiptIncome) => {
 export default function IncomeVerificationPage({
   defaultType = "receipts",
 }: IncomeVerificationPageProps) {
-  const { token, role } = useAuth() as { token?: string | null; role?: string | null };
+  const { token, role } = useAuth() as {
+    token?: string | null;
+    role?: string | null;
+  };
 
   const [activeType, setActiveType] = useState<VerificationKind>(defaultType);
   const [items, setItems] = useState<VerificationItem[]>([]);
   const [cursor, setCursor] = useState<number | null>(null);
+  const [groupCursor, setGroupCursor] = useState<number | null>(null);
+  const [listError, setListError] = useState("");
+  const sourceCursors = useRef<ReceiptSourceCursors>({
+    standard: null,
+    groups: null,
+  });
+  const listRequestId = useRef(0);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [qInput, setQInput] = useState("");
@@ -310,7 +316,11 @@ export default function IncomeVerificationPage({
     if (defaultType === "receipts" && !canVerifyReceipts && canVerifyOther) {
       setActiveType("other_incomes");
     }
-    if (defaultType === "other_incomes" && !canVerifyOther && canVerifyReceipts) {
+    if (
+      defaultType === "other_incomes" &&
+      !canVerifyOther &&
+      canVerifyReceipts
+    ) {
       setActiveType("receipts");
     }
   }, [defaultType, canVerifyReceipts, canVerifyOther]);
@@ -370,82 +380,88 @@ export default function IncomeVerificationPage({
     }
   }, [accountFilter, accountOptions]);
 
-  const mapReceipts = useCallback((data: ReceiptIncome[]): VerificationItem[] => {
-    return data.map((receipt) => {
-      const isGroup =
-        receipt.source_type === "GROUP" ||
-        (typeof receipt.travel_group_id === "number" &&
-          receipt.travel_group_id > 0) ||
-        String(receipt.receipt_number || "")
-          .trim()
-          .toUpperCase()
-          .startsWith("GR-");
+  const mapReceipts = useCallback(
+    (data: ReceiptIncome[]): VerificationItem[] => {
+      return data.map((receipt) => {
+        const isGroup =
+          receipt.source_type === "GROUP" ||
+          (typeof receipt.travel_group_id === "number" &&
+            receipt.travel_group_id > 0) ||
+          String(receipt.receipt_number || "")
+            .trim()
+            .toUpperCase()
+            .startsWith("GR-");
 
-      const clientNameFromBooking = receipt.booking?.titular
-        ? `${receipt.booking.titular.first_name || ""} ${receipt.booking.titular.last_name || ""}`.trim()
-        : "";
-      const clientNameFromLabels = Array.isArray(receipt.clientLabels)
-        ? receipt.clientLabels
-            .map((label) => String(label || "").trim())
-            .filter(Boolean)
-            .join(", ")
-        : "";
-      const clientName = clientNameFromBooking || clientNameFromLabels;
-
-      const bookingLabel = isGroup
-        ? `Grupal N° ${receipt.agency_travel_group_id ?? receipt.travel_group_id ?? "-"}`
-        : receipt.booking?.id_booking
-          ? `Reserva N° ${receipt.booking.agency_booking_id ?? receipt.booking.id_booking}`
+        const clientNameFromBooking = receipt.booking?.titular
+          ? `${receipt.booking.titular.first_name || ""} ${receipt.booking.titular.last_name || ""}`.trim()
           : "";
-      const meta = [bookingLabel, receipt.travel_group_name || "", clientName]
-        .filter(Boolean)
-        .join(" · ");
+        const clientNameFromLabels = Array.isArray(receipt.clientLabels)
+          ? receipt.clientLabels
+              .map((label) => String(label || "").trim())
+              .filter(Boolean)
+              .join(", ")
+          : "";
+        const clientName = clientNameFromBooking || clientNameFromLabels;
 
-      const verifiedBy =
-        receipt.verifiedBy?.first_name || receipt.verifiedBy?.last_name
-          ? `${receipt.verifiedBy?.first_name || ""} ${receipt.verifiedBy?.last_name || ""}`.trim()
-          : receipt.verified_by
-            ? `Usuario N° ${receipt.verified_by}`
-            : null;
+        const bookingLabel = isGroup
+          ? `Grupal N° ${receipt.agency_travel_group_id ?? receipt.travel_group_id ?? "-"}`
+          : receipt.booking?.id_booking
+            ? `Reserva N° ${receipt.booking.agency_booking_id ?? receipt.booking.id_booking}`
+            : "";
+        const meta = [bookingLabel, receipt.travel_group_name || "", clientName]
+          .filter(Boolean)
+          .join(" · ");
 
-      const paymentLines =
-        (receipt.payments || []).map((p) => ({
-          amount: p.amount,
-          payment_method_id: p.payment_method_id ?? null,
-          account_id: p.account_id ?? null,
-          payment_method_text: p.payment_method_text,
-          account_text: p.account_text,
-        })) || [];
+        const verifiedBy =
+          receipt.verifiedBy?.first_name || receipt.verifiedBy?.last_name
+            ? `${receipt.verifiedBy?.first_name || ""} ${receipt.verifiedBy?.last_name || ""}`.trim()
+            : receipt.verified_by
+              ? `Usuario N° ${receipt.verified_by}`
+              : null;
 
-      if (paymentLines.length === 0 && (receipt.payment_method || receipt.account)) {
-        paymentLines.push({
+        const paymentLines =
+          (receipt.payments || []).map((p) => ({
+            amount: p.amount,
+            payment_method_id: p.payment_method_id ?? null,
+            account_id: p.account_id ?? null,
+            payment_method_text: p.payment_method_text,
+            account_text: p.account_text,
+          })) || [];
+
+        if (
+          paymentLines.length === 0 &&
+          (receipt.payment_method || receipt.account)
+        ) {
+          paymentLines.push({
+            amount: receipt.amount,
+            payment_method_id: null,
+            account_id: null,
+            payment_method_text: receipt.payment_method || undefined,
+            account_text: receipt.account || undefined,
+          });
+        }
+
+        return {
+          kind: isGroup ? "group_receipts" : "receipts",
+          id: receipt.id_receipt,
+          displayNumber: getReceiptDisplayNumber(receipt),
+          title: receipt.concept || "Recibo",
+          subtitle: receipt.receipt_number,
+          meta,
+          issue_date: receipt.issue_date,
           amount: receipt.amount,
-          payment_method_id: null,
-          account_id: null,
-          payment_method_text: receipt.payment_method || undefined,
-          account_text: receipt.account || undefined,
-        });
-      }
-
-      return {
-        kind: isGroup ? "group_receipts" : "receipts",
-        id: receipt.id_receipt,
-        displayNumber: getReceiptDisplayNumber(receipt),
-        title: receipt.concept || "Recibo",
-        subtitle: receipt.receipt_number,
-        meta,
-        issue_date: receipt.issue_date,
-        amount: receipt.amount,
-        currency: receipt.amount_currency,
-        payment_fee_amount: receipt.payment_fee_amount,
-        verification_status: receipt.verification_status ?? "PENDING",
-        verified_at: receipt.verified_at,
-        verified_by: receipt.verified_by,
-        verifiedByName: verifiedBy,
-        payments: paymentLines,
-      };
-    });
-  }, []);
+          currency: receipt.amount_currency,
+          payment_fee_amount: receipt.payment_fee_amount,
+          verification_status: receipt.verification_status ?? "PENDING",
+          verified_at: receipt.verified_at,
+          verified_by: receipt.verified_by,
+          verifiedByName: verifiedBy,
+          payments: paymentLines,
+        };
+      });
+    },
+    [],
+  );
 
   const mapOtherIncomes = useCallback(
     (data: OtherIncomeItem[]): VerificationItem[] => {
@@ -469,20 +485,24 @@ export default function IncomeVerificationPage({
         }
 
         return {
-        kind: "other_incomes",
-        id: item.id_other_income,
-        displayNumber: String(item.agency_other_income_id ?? item.id_other_income),
-        title: item.description || "Ingreso",
-        issue_date: item.issue_date,
-        amount: item.amount,
-        currency: item.currency,
-        payment_fee_amount: item.payment_fee_amount,
-        verification_status: item.verification_status ?? "PENDING",
-        verified_at: item.verified_at,
-        verified_by: item.verified_by,
-        verifiedByName: item.verified_by ? `Usuario N° ${item.verified_by}` : null,
-        payments: paymentLines,
-      };
+          kind: "other_incomes",
+          id: item.id_other_income,
+          displayNumber: String(
+            item.agency_other_income_id ?? item.id_other_income,
+          ),
+          title: item.description || "Ingreso",
+          issue_date: item.issue_date,
+          amount: item.amount,
+          currency: item.currency,
+          payment_fee_amount: item.payment_fee_amount,
+          verification_status: item.verification_status ?? "PENDING",
+          verified_at: item.verified_at,
+          verified_by: item.verified_by,
+          verifiedByName: item.verified_by
+            ? `Usuario N° ${item.verified_by}`
+            : null,
+          payments: paymentLines,
+        };
       });
     },
     [],
@@ -491,85 +511,102 @@ export default function IncomeVerificationPage({
   const fetchItems = useCallback(
     async ({ reset = false }: { reset?: boolean } = {}) => {
       if (!token) return;
+      const requestId = ++listRequestId.current;
       if (reset) setLoading(true);
       else setLoadingMore(true);
-
+      setListError("");
       try {
-        const qs = new URLSearchParams();
-        qs.set("take", "30");
-        if (!reset && cursor) qs.set("cursor", String(cursor));
+        const qs = new URLSearchParams({ take: "30" });
         if (q.trim()) qs.set("q", q.trim());
-        if (statusFilter !== "ALL") {
-          if (activeType === "receipts") qs.set("verification_status", statusFilter);
-          else qs.set("status", statusFilter);
-        }
+        if (statusFilter !== "ALL")
+          qs.set(
+            activeType === "receipts" ? "verification_status" : "status",
+            statusFilter,
+          );
         if (activeType === "receipts") qs.set("verification_scope", "1");
         if (methodFilter !== "ALL") qs.set("payment_method_id", methodFilter);
         if (accountFilter !== "ALL") qs.set("account_id", accountFilter);
-
-        const endpoint =
-          activeType === "receipts" ? "/api/receipts" : "/api/other-incomes";
-
-        const res = await authFetch(
-          `${endpoint}?${qs.toString()}`,
-          { cache: "no-store" },
-          token,
-        );
-        if (!res.ok) {
-          const err = (await res.json().catch(() => ({}))) as { error?: string };
-          throw new Error(err?.error || "No se pudo cargar la lista.");
-        }
-
+        const load = async <T,>(endpoint: string, cursor: number | null) => {
+          const query = new URLSearchParams(qs);
+          if (cursor !== null) query.set("cursor", String(cursor));
+          const res = await authFetch(
+            `${endpoint}?${query}`,
+            { cache: "no-store" },
+            token,
+          );
+          const body = (await res.json()) as {
+            items: T[];
+            nextCursor: number | null;
+            error?: string;
+          };
+          if (!res.ok)
+            throw new Error(
+              body.error || "No se pudo completar la lista de ingresos.",
+            );
+          return {
+            items: body.items || [],
+            nextCursor: body.nextCursor ?? null,
+          };
+        };
+        let normalized: VerificationItem[];
+        let next: ReceiptSourceCursors;
         if (activeType === "receipts") {
-          const payload = (await res.json()) as ReceiptsResponse;
-          const normalized = mapReceipts(payload.items || []);
-
-          let merged = normalized;
-          if (reset) {
-            try {
-              const groupQs = new URLSearchParams(qs.toString());
-              groupQs.delete("cursor");
-              groupQs.set("take", "300");
-              const groupRes = await authFetch(
-                `/api/groups/finance/receipts?${groupQs.toString()}`,
-                { cache: "no-store" },
-                token,
-              );
-              if (groupRes.ok) {
-                const groupPayload =
-                  (await groupRes.json()) as GroupReceiptsResponse;
-                const mappedGroups = mapReceipts(groupPayload.items || []);
-                merged = [...normalized, ...mappedGroups].sort((a, b) => {
-                  const aTime = a.issue_date ? new Date(a.issue_date).getTime() : 0;
-                  const bTime = b.issue_date ? new Date(b.issue_date).getTime() : 0;
-                  if (aTime !== bTime) return bTime - aTime;
-                  return b.id - a.id;
-                });
-              }
-            } catch (groupError) {
-              console.error("[income-verification][groups][list]", groupError);
-            }
-          }
-
-          setItems((prev) => (reset ? merged : [...prev, ...normalized]));
-          setCursor(payload.nextCursor ?? null);
+          const page = await loadReceiptSourcePage<ReceiptIncome>({
+            reset,
+            cursors: sourceCursors.current,
+            load: (source, cursor) =>
+              load<ReceiptIncome>(
+                source === "groups"
+                  ? "/api/groups/finance/receipts"
+                  : "/api/receipts",
+                cursor,
+              ),
+          });
+          normalized = [
+            ...mapReceipts(page.standard.items),
+            ...mapReceipts(page.groups.items),
+          ];
+          next = {
+            standard: page.standard.nextCursor,
+            groups: page.groups.nextCursor,
+          };
         } else {
-          const payload = (await res.json()) as OtherIncomesResponse;
-          const normalized = mapOtherIncomes(payload.items || []);
-          setItems((prev) => (reset ? normalized : [...prev, ...normalized]));
-          setCursor(payload.nextCursor ?? null);
+          const page = await load<OtherIncomeItem>(
+            "/api/other-incomes",
+            reset ? null : sourceCursors.current.standard,
+          );
+          normalized = mapOtherIncomes(page.items);
+          next = { standard: page.nextCursor, groups: null };
         }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : "No se pudo cargar la lista.";
-        toast.error(msg);
+        if (requestId !== listRequestId.current) return;
+        setItems((previous) =>
+          (reset ? normalized : [...previous, ...normalized]).sort((a, b) => {
+            const difference =
+              new Date(b.issue_date || 0).getTime() -
+              new Date(a.issue_date || 0).getTime();
+            return difference || b.id - a.id;
+          }),
+        );
+        sourceCursors.current = next;
+        setCursor(next.standard);
+        setGroupCursor(next.groups);
+      } catch (error) {
+        if (requestId !== listRequestId.current) return;
+        const message =
+          error instanceof Error
+            ? error.message
+            : "No se pudo completar la lista de ingresos.";
+        setListError(message);
+        toast.error(message);
       } finally {
-        setLoading(false);
-        setLoadingMore(false);
+        if (requestId === listRequestId.current) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
       }
     },
     [
       token,
-      cursor,
       q,
       statusFilter,
       methodFilter,
@@ -584,10 +621,20 @@ export default function IncomeVerificationPage({
     if (!token) return;
     setItems([]);
     setCursor(null);
-    fetchItems({ reset: true });
-  }, [token, activeType, q, statusFilter, methodFilter, accountFilter, fetchItems]);
+    setGroupCursor(null);
+    sourceCursors.current = { standard: null, groups: null };
+    void fetchItems({ reset: true });
+    const pendingRequests = listRequestId;
+    return () => {
+      ++pendingRequests.current;
+    };
+  }, [token, fetchItems]);
 
-  const applySearch = () => setQ(qInput.trim());
+  const applySearch = () => {
+    const nextQuery = qInput.trim();
+    if (nextQuery === q) void fetchItems({ reset: true });
+    else setQ(nextQuery);
+  };
   const clearFilters = () => {
     setQInput("");
     setQ("");
@@ -653,7 +700,8 @@ export default function IncomeVerificationPage({
           : "Ingreso marcado como pendiente.",
       );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "No se pudo actualizar el estado.";
+      const msg =
+        err instanceof Error ? err.message : "No se pudo actualizar el estado.";
       toast.error(msg);
     } finally {
       setUpdatingId(null);
@@ -787,7 +835,10 @@ export default function IncomeVerificationPage({
             >
               <option value="ALL">Cuentas (todas)</option>
               {accountOptions.map((account) => (
-                <option key={account.id_account} value={String(account.id_account)}>
+                <option
+                  key={account.id_account}
+                  value={String(account.id_account)}
+                >
                   {account.name}
                 </option>
               ))}
@@ -808,11 +859,16 @@ export default function IncomeVerificationPage({
         </section>
 
         <section className="flex flex-col gap-3">
+          {listError ? (
+            <p role="alert" className={`${GLASS} p-4 text-sm`}>
+              {listError}
+            </p>
+          ) : null}
           {loading ? (
             <div className={`${GLASS} flex items-center justify-center p-8`}>
               <Spinner />
             </div>
-          ) : items.length === 0 ? (
+          ) : items.length === 0 && !listError ? (
             <div className={`${GLASS} p-6 text-center text-sm`}>
               No hay ingresos para mostrar con los filtros actuales.
             </div>
@@ -897,7 +953,10 @@ export default function IncomeVerificationPage({
                         </p>
                       ) : null}
                       <p className="text-xs text-sky-950/70 dark:text-white/70">
-                        Metodos: {paymentsLabel.length > 0 ? paymentsLabel.join(" | ") : "-"}
+                        Metodos:{" "}
+                        {paymentsLabel.length > 0
+                          ? paymentsLabel.join(" | ")
+                          : "-"}
                       </p>
                     </div>
 
@@ -910,7 +969,9 @@ export default function IncomeVerificationPage({
                       </p>
                       {feeAmount > 0 ? (
                         <p className="text-xs text-sky-950/70 dark:text-white/70">
-                          Costo medio: {fmtMoney(item.payment_fee_amount, item.currency)} (Total: {fmtMoney(clientTotal, item.currency)})
+                          Costo medio:{" "}
+                          {fmtMoney(item.payment_fee_amount, item.currency)}{" "}
+                          (Total: {fmtMoney(clientTotal, item.currency)})
                         </p>
                       ) : null}
                     </div>
@@ -920,10 +981,14 @@ export default function IncomeVerificationPage({
                         Verificación
                       </p>
                       <p className="text-xs">
-                        {item.verifiedByName ? `Por: ${item.verifiedByName}` : "-"}
+                        {item.verifiedByName
+                          ? `Por: ${item.verifiedByName}`
+                          : "-"}
                       </p>
                       <p className="text-xs">
-                        {item.verified_at ? `Fecha: ${fmtDate(item.verified_at)}` : "-"}
+                        {item.verified_at
+                          ? `Fecha: ${fmtDate(item.verified_at)}`
+                          : "-"}
                       </p>
                     </div>
                   </div>
@@ -932,7 +997,7 @@ export default function IncomeVerificationPage({
             })
           )}
 
-          {cursor && !loading && (
+          {(cursor !== null || groupCursor !== null) && !loading && (
             <div className="flex justify-center">
               <button
                 onClick={() => fetchItems({ reset: false })}

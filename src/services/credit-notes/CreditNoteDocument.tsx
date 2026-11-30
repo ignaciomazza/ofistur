@@ -30,6 +30,7 @@ export interface VoucherData {
   recipient: string;
   departureDate?: string;
   returnDate?: string;
+  CbtesAsoc?: Array<{ Tipo: number; PtoVta: number; Nro: number }>;
 }
 
 Font.register({
@@ -48,10 +49,9 @@ Font.register({
 
 const fmtDate = (raw: string | number | Date): string => {
   const s = raw?.toString();
-  const normalized =
-    /^\d{8}$/.test(s || "")
-      ? `${s!.slice(0, 4)}-${s!.slice(4, 6)}-${s!.slice(6, 8)}`
-      : raw;
+  const normalized = /^\d{8}$/.test(s || "")
+    ? `${s!.slice(0, 4)}-${s!.slice(4, 6)}-${s!.slice(6, 8)}`
+    : raw;
   const formatted = formatDateOnlyInBuenosAires(normalized);
   return formatted === "-" ? String(s || "") : formatted;
 };
@@ -164,9 +164,18 @@ const CreditNoteDocument: React.FC<{
   qrBase64?: string;
   logoBase64?: string;
   logoMime?: string;
+  associatedInvoice?: string;
   voucherData: VoucherData;
   items: CreditNoteItem[];
-}> = ({ currency, qrBase64, logoBase64, logoMime, voucherData, items }) => {
+}> = ({
+  currency,
+  qrBase64,
+  logoBase64,
+  logoMime,
+  associatedInvoice,
+  voucherData,
+  items,
+}) => {
   const {
     CbteTipo,
     PtoVta,
@@ -233,6 +242,12 @@ const CreditNoteDocument: React.FC<{
             <Text style={styles.infoLabel}>Emisión:</Text>
             <Text style={styles.infoValue}>{fechaEm}</Text>
           </View>
+          {associatedInvoice && (
+            <View style={styles.infoRow}>
+              <Text style={styles.infoLabel}>Factura asociada:</Text>
+              <Text style={styles.infoValue}>{associatedInvoice}</Text>
+            </View>
+          )}
           {(departureDate || returnDate) && (
             <View style={styles.infoRow}>
               <Text style={styles.infoLabel}>Período:</Text>

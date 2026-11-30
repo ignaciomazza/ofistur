@@ -20,6 +20,10 @@ scripts/import-gales-clients.js
 
 # next.js
 /.next/
+/.next-websites-local/
+/.cache/
+/.local/
+/.next-groups-local/
 /out/
 
 # production

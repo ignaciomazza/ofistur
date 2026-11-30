@@ -40,9 +40,27 @@ export default async function handler(
         return res.status(404).json({ error: "Operador no encontrado." });
       }
 
-      await prisma.operator.delete({
-        where: { id_operator: operatorId },
+      const deleted = await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT 1 FROM "Operator" WHERE "id_operator" = ${operatorId} FOR UPDATE`;
+        if (await tx.creditEntry.count({
+          where: {
+            id_agency: auth.id_agency,
+            travel_group_operator_payment_id: { not: null },
+            account: { operator_id: operatorId },
+          },
+        })) return "operator_payment";
+        if (await tx.creditEntry.count({
+          where: { id_agency: auth.id_agency, travel_group_receipt_id: { not: null }, account: { operator_id: operatorId } },
+        })) return "receipt";
+        await tx.operator.delete({ where: { id_operator: operatorId } });
+        return "deleted";
       });
+      if (deleted === "operator_payment") {
+        return res.status(409).json({ error: "El operador tiene movimientos vinculados a pagos grupales." });
+      }
+      if (deleted === "receipt") {
+        return res.status(409).json({ error: "El operador tiene movimientos vinculados a recibos grupales." });
+      }
       return res.status(200).json({ message: "Operador eliminado con éxito." });
     } catch (error) {
       console.error(

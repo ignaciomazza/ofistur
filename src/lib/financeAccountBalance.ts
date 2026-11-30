@@ -1,5 +1,10 @@
 import prisma, { Prisma } from "@/lib/prisma";
 import {
+  cashLineMatchesAccount,
+  groupOperatorCashLines,
+  groupReceiptCashLines,
+} from "@/lib/groups/cashLines";
+import {
   endOfDayUtcFromDateKeyInBuenosAires,
   parseDateInputInBuenosAires,
   startOfDayUtcFromDateKeyInBuenosAires,
@@ -14,14 +19,19 @@ function toNum(value: DecimalLike): number {
 }
 
 function toUpperCurrency(value?: string | null): string {
-  return String(value || "").trim().toUpperCase();
+  return String(value || "")
+    .trim()
+    .toUpperCase();
 }
 
 function round2(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
 }
 
-export function monthRange(year: number, month: number): { from: Date; to: Date } {
+export function monthRange(
+  year: number,
+  month: number,
+): { from: Date; to: Date } {
   const monthKey = String(month).padStart(2, "0");
   const fromKey = `${year}-${monthKey}-01`;
   const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
@@ -127,7 +137,9 @@ export async function computeExpectedAccountBalanceAtDate(
     const hasCounter =
       receipt.counter_amount != null && !!receipt.counter_currency;
     const receiptCurrency = toUpperCurrency(
-      hasCounter ? receipt.counter_currency : receipt.amount_currency || receipt.currency,
+      hasCounter
+        ? receipt.counter_currency
+        : receipt.amount_currency || receipt.currency,
     );
 
     const payments = Array.isArray(receipt.payments) ? receipt.payments : [];
@@ -136,7 +148,10 @@ export async function computeExpectedAccountBalanceAtDate(
         const paymentCurrency = toUpperCurrency(
           payment.payment_currency || receiptCurrency,
         );
-        if (payment.account_id === accountId && paymentCurrency === targetCurrency) {
+        if (
+          payment.account_id === accountId &&
+          paymentCurrency === targetCurrency
+        ) {
           expected += toNum(payment.amount);
         }
       }
@@ -151,12 +166,58 @@ export async function computeExpectedAccountBalanceAtDate(
     }
   }
 
+  const groupReceipts = await prisma.travelGroupReceipt.findMany({
+    where: { id_agency: agencyId, issue_date: dateWhere },
+    select: {
+      amount: true,
+      currency: true,
+      amount_currency: true,
+      counter_amount: true,
+      counter_currency: true,
+      account: true,
+      payment_method: true,
+      metadata: true,
+    },
+  });
+  for (const receipt of groupReceipts) {
+    for (const line of groupReceiptCashLines(receipt)) {
+      if (cashLineMatchesAccount(line, account, targetCurrency))
+        expected += line.amount;
+    }
+  }
+
+  const groupPayments = await prisma.travelGroupOperatorPayment.findMany({
+    where: {
+      id_agency: agencyId,
+      OR: [
+        { paid_at: dateWhere },
+        { AND: [{ paid_at: null }, { created_at: dateWhere }] },
+      ],
+    },
+    select: {
+      amount: true,
+      currency: true,
+      account: true,
+      payment_method: true,
+      payload: true,
+    },
+  });
+  for (const payment of groupPayments) {
+    for (const line of groupOperatorCashLines(payment)) {
+      if (cashLineMatchesAccount(line, account, targetCurrency))
+        expected -= line.amount;
+    }
+  }
+
   const otherIncomes = await prisma.otherIncome.findMany({
     where: {
       id_agency: agencyId,
       issue_date: dateWhere,
       currency: targetCurrency,
-      OR: [{ account_id: accountId }, { payments: { some: { account_id: accountId } } }],
+      OR: [
+        { account_id: accountId },
+        { payments: { some: { account_id: accountId } } },
+      ],
     },
     select: {
       amount: true,
@@ -281,10 +342,5 @@ export async function computeExpectedAccountBalanceAtMonthEnd(
   month: number,
 ): Promise<ExpectedAccountBalance> {
   const { to } = monthRange(year, month);
-  return computeExpectedAccountBalanceAtDate(
-    agencyId,
-    accountId,
-    currency,
-    to,
-  );
+  return computeExpectedAccountBalanceAtDate(agencyId, accountId, currency, to);
 }

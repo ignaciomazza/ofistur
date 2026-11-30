@@ -32,6 +32,7 @@ import {
   toCsvHeaderRow,
   toCsvRow,
 } from "@/utils/csv";
+import { loadReceiptSourcePage } from "@/utils/receipts/sourcePagination";
 import { decodeReceiptPdfItemsPayload } from "@/utils/receipts/pdfItemsPayload";
 import ExportSheetButton from "@/components/ui/ExportSheetButton";
 import type {
@@ -320,6 +321,9 @@ export default function ReceiptsPage() {
   const TAKE = 24;
   const [data, setData] = useState<ReceiptRow[]>([]);
   const [cursor, setCursor] = useState<number | null>(null);
+  const [groupCursor, setGroupCursor] = useState<number | null>(null);
+  const [listError, setListError] = useState("");
+  const listRequestId = useRef(0);
   const [loading, setLoading] = useState(false);
   const [exportingCsv, setExportingCsv] = useState(false);
   const [appliedListQuery, setAppliedListQuery] = useState("");
@@ -498,10 +502,7 @@ export default function ReceiptsPage() {
 
   const isGroupReceipt = useCallback(
     (
-      r: Pick<
-        ReceiptRow,
-        "source_type" | "travel_group_id" | "receipt_number"
-      >,
+      r: Pick<ReceiptRow, "source_type" | "travel_group_id" | "receipt_number">,
     ) => {
       if (r.source_type === "GROUP") return true;
       if (typeof r.travel_group_id === "number" && r.travel_group_id > 0) {
@@ -662,11 +663,7 @@ export default function ReceiptsPage() {
     if (fromConfig.length) return uniqSorted(fromConfig);
 
     const fromData = Array.from(
-      new Set(
-        data
-          .map((r) => getReceiptPaymentLabel(r))
-          .filter(Boolean),
-      ),
+      new Set(data.map((r) => getReceiptPaymentLabel(r)).filter(Boolean)),
     );
     return uniqSorted(fromData);
   }, [finance?.paymentMethods, data, getReceiptPaymentLabel]);
@@ -820,11 +817,9 @@ export default function ReceiptsPage() {
           svc?.type ||
           (Number.isFinite(id) ? `Servicio ${id}` : "Servicio");
         const dateLabel = svc ? formatServiceRange(svc) : "";
-        const parts = [
-          `N° ${labelId}`,
-          description,
-          dateLabel || null,
-        ].filter(Boolean);
+        const parts = [`N° ${labelId}`, description, dateLabel || null].filter(
+          Boolean,
+        );
         return parts.join(" · ");
       });
     },
@@ -890,74 +885,79 @@ export default function ReceiptsPage() {
   /* ---------- Fetch y Refresh list ---------- */
   const fetchPage = useCallback(
     async (resetList: boolean) => {
+      const requestId = ++listRequestId.current;
       setLoading(true);
+      setListError("");
       try {
-        const qs = buildQS(resetList ? undefined : cursor);
-        if (resetList) {
-          const appliedQS = new URLSearchParams(qs.toString());
-          appliedQS.delete("cursor");
-          appliedQS.delete("take");
-          setAppliedListQuery(appliedQS.toString());
-        }
-
-        const res = await authFetch(
-          `/api/receipts?${qs.toString()}`,
-          { cache: "no-store" },
-          token || undefined,
-        );
-        const json: ReceiptsAPI = await res.json();
-        if (!res.ok) throw new Error(json?.error || "Error al cargar recibos");
-
-        const regularItems = (json.items || []).map((item) => ({
-          ...item,
-          source_type: item.source_type || "STANDARD",
-        }));
-
-        let groupItems: ReceiptRow[] = [];
-        if (resetList) {
-          try {
-            const groupQs = new URLSearchParams(qs.toString());
-            groupQs.delete("cursor");
-            groupQs.set("take", "500");
-            const groupRes = await authFetch(
-              `/api/groups/finance/receipts?${groupQs.toString()}`,
+        const qs = resetList
+          ? buildQS(undefined)
+          : new URLSearchParams(appliedListQuery);
+        qs.delete("cursor");
+        qs.delete("take");
+        const page = await loadReceiptSourcePage<ReceiptRow>({
+          reset: resetList,
+          cursors: { standard: cursor, groups: groupCursor },
+          load: async (source, nextCursor) => {
+            const query = new URLSearchParams(qs);
+            query.set("take", String(TAKE));
+            if (nextCursor !== null) query.set("cursor", String(nextCursor));
+            const endpoint =
+              source === "groups"
+                ? "/api/groups/finance/receipts"
+                : "/api/receipts";
+            const res = await authFetch(
+              `${endpoint}?${query}`,
               { cache: "no-store" },
               token || undefined,
             );
-            const groupJson: GroupReceiptsAPI = await groupRes.json();
-            if (!groupRes.ok) {
+            const body: ReceiptsAPI = await res.json();
+            if (!res.ok)
               throw new Error(
-                groupJson?.error || "No se pudieron cargar recibos grupales.",
+                body?.error ||
+                  `No se pudieron cargar los recibos ${source === "groups" ? "grupales" : "habituales"}.`,
               );
-            }
-            groupItems = (groupJson.items || []).map((item) => ({
-              ...item,
-              source_type: "GROUP",
-            }));
-          } catch (groupError) {
-            console.error("[receipts][groups][list]", groupError);
-          }
-        }
-
-        setData((prev) =>
-          resetList
-            ? [...regularItems, ...groupItems]
-            : [...prev, ...regularItems],
-        );
-        setCursor(json.nextCursor ?? null);
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : "Error al cargar recibos";
-        toast.error(msg);
+            return {
+              items: body.items || [],
+              nextCursor: body.nextCursor ?? null,
+            };
+          },
+        });
+        if (requestId !== listRequestId.current) return;
+        const items = [
+          ...page.standard.items.map((item) => ({
+            ...item,
+            source_type: "STANDARD" as const,
+          })),
+          ...page.groups.items.map((item) => ({
+            ...item,
+            source_type: "GROUP" as const,
+          })),
+        ];
+        setData((previous) => (resetList ? items : [...previous, ...items]));
+        setCursor(page.standard.nextCursor);
+        setGroupCursor(page.groups.nextCursor);
+        if (resetList) setAppliedListQuery(qs.toString());
+      } catch (error) {
+        if (requestId !== listRequestId.current) return;
+        const message =
+          error instanceof Error
+            ? error.message
+            : "No se pudo completar la lista de recibos.";
+        setListError(message);
+        toast.error(message);
       } finally {
-        setLoading(false);
-        setPageInit(true);
+        if (requestId === listRequestId.current) {
+          setLoading(false);
+          setPageInit(true);
+        }
       }
     },
-    [buildQS, cursor, token],
+    [buildQS, cursor, groupCursor, appliedListQuery, token],
   );
 
   const refreshList = useCallback(() => {
     setCursor(null);
+    setGroupCursor(null);
     setData([]);
     fetchPage(true);
   }, [fetchPage]);
@@ -980,7 +980,7 @@ export default function ReceiptsPage() {
 
   /* ---------- CSV (scan multipágina) ---------- */
   const downloadCSV = async () => {
-    if (exportingCsv) return;
+    if (exportingCsv || loading || listError) return;
     setExportingCsv(true);
     try {
       const headers = [
@@ -1081,6 +1081,10 @@ export default function ReceiptsPage() {
         if (next === null) break;
       }
 
+      if (next !== null)
+        throw new Error(
+          "La exportación habitual superó el límite de páginas. Ajustá los filtros para exportarla completa.",
+        );
       let groupNext: number | null = null;
       for (let i = 0; i < 100; i++) {
         const qs = new URLSearchParams(baseFilters.toString());
@@ -1100,7 +1104,7 @@ export default function ReceiptsPage() {
         }
 
         const pageNorm: NormalizedReceipt[] = (json.items || []).map((r) =>
-          normalizeReceipt({ ...r, source_type: "GROUP" }),
+          normalizeReceipt({ ...r, source_type: "GROUP" as const }),
         );
 
         for (const r of pageNorm) {
@@ -1156,6 +1160,10 @@ export default function ReceiptsPage() {
         if (groupNext === null) break;
       }
 
+      if (groupNext !== null)
+        throw new Error(
+          "La exportación grupal superó el límite de páginas. Ajustá los filtros para exportarla completa.",
+        );
       const csv = [toCsvHeaderRow(headers), ...rows].join("\r\n");
       downloadCsvFile(csv, `receipts_${todayDateKeyInBuenosAires()}.csv`);
     } catch (e) {
@@ -1293,106 +1301,107 @@ export default function ReceiptsPage() {
 
   const loadServicesForBooking = useCallback(
     async (bId: number): Promise<ServiceLite[]> => {
-    const toAmountLoose = (value: unknown): number => {
-      if (typeof value === "number") return Number.isFinite(value) ? value : 0;
-      if (typeof value === "string") {
-        const parsed = parseAmountInput(value);
-        if (parsed != null && Number.isFinite(parsed)) return parsed;
-        const numeric = Number(value.replace(",", "."));
+      const toAmountLoose = (value: unknown): number => {
+        if (typeof value === "number")
+          return Number.isFinite(value) ? value : 0;
+        if (typeof value === "string") {
+          const parsed = parseAmountInput(value);
+          if (parsed != null && Number.isFinite(parsed)) return parsed;
+          const numeric = Number(value.replace(",", "."));
+          return Number.isFinite(numeric) ? numeric : 0;
+        }
+        const numeric = Number(value);
         return Number.isFinite(numeric) ? numeric : 0;
-      }
-      const numeric = Number(value);
-      return Number.isFinite(numeric) ? numeric : 0;
-    };
+      };
 
-    const mapArr = (arr: ReadonlyArray<BookingServiceItem>): ServiceLite[] =>
-      (arr || []).map((s) => {
-        const rawId = s?.id_service ?? s?.id ?? 0;
-        const id = typeof rawId === "number" ? rawId : Number(rawId);
-        const rawAgencyId = s?.agency_service_id;
-        const agencyId =
-          rawAgencyId == null
-            ? Number.NaN
-            : typeof rawAgencyId === "number"
-              ? rawAgencyId
-              : Number(rawAgencyId);
-        const currency = String(
-          s?.currency ?? s?.sale_currency ?? "ARS",
-        ).toUpperCase();
-        const sale = toAmountLoose(s?.sale_price);
-        const cost = toAmountLoose(s?.cost_price);
-        const cardInt = toAmountLoose(s?.card_interest);
-        const cardBase = toAmountLoose(s?.taxableCardInterest);
-        const cardVat = toAmountLoose(s?.vatOnCardInterest);
-        const pendingAmount = toAmountLoose(s?.pending_amount);
-        return {
-          id_service: Number.isFinite(id) ? id : 0,
-          agency_service_id: Number.isFinite(agencyId) ? agencyId : undefined,
-          description:
-            s?.description ??
-            s?.type ??
-            (Number.isFinite(id) && id > 0 ? `Servicio ${id}` : "Servicio"),
-          currency,
-          sale_price: sale > 0 ? sale : undefined,
-          cost_price: Number.isFinite(cost) && cost > 0 ? cost : undefined,
-          card_interest:
-            Number.isFinite(cardInt) && cardInt > 0 ? cardInt : undefined,
-          taxableCardInterest:
-            Number.isFinite(cardBase) && cardBase > 0 ? cardBase : undefined,
-          vatOnCardInterest:
-            Number.isFinite(cardVat) && cardVat > 0 ? cardVat : undefined,
-          pending_amount:
-            Number.isFinite(pendingAmount) && pendingAmount >= 0
-              ? Math.max(0, pendingAmount)
-              : undefined,
-          type: s?.type ?? undefined,
-          destination: s?.destination ?? s?.destino ?? undefined,
-          departure_date: s?.departure_date ?? null,
-          return_date: s?.return_date ?? null,
-        };
-      });
+      const mapArr = (arr: ReadonlyArray<BookingServiceItem>): ServiceLite[] =>
+        (arr || []).map((s) => {
+          const rawId = s?.id_service ?? s?.id ?? 0;
+          const id = typeof rawId === "number" ? rawId : Number(rawId);
+          const rawAgencyId = s?.agency_service_id;
+          const agencyId =
+            rawAgencyId == null
+              ? Number.NaN
+              : typeof rawAgencyId === "number"
+                ? rawAgencyId
+                : Number(rawAgencyId);
+          const currency = String(
+            s?.currency ?? s?.sale_currency ?? "ARS",
+          ).toUpperCase();
+          const sale = toAmountLoose(s?.sale_price);
+          const cost = toAmountLoose(s?.cost_price);
+          const cardInt = toAmountLoose(s?.card_interest);
+          const cardBase = toAmountLoose(s?.taxableCardInterest);
+          const cardVat = toAmountLoose(s?.vatOnCardInterest);
+          const pendingAmount = toAmountLoose(s?.pending_amount);
+          return {
+            id_service: Number.isFinite(id) ? id : 0,
+            agency_service_id: Number.isFinite(agencyId) ? agencyId : undefined,
+            description:
+              s?.description ??
+              s?.type ??
+              (Number.isFinite(id) && id > 0 ? `Servicio ${id}` : "Servicio"),
+            currency,
+            sale_price: sale > 0 ? sale : undefined,
+            cost_price: Number.isFinite(cost) && cost > 0 ? cost : undefined,
+            card_interest:
+              Number.isFinite(cardInt) && cardInt > 0 ? cardInt : undefined,
+            taxableCardInterest:
+              Number.isFinite(cardBase) && cardBase > 0 ? cardBase : undefined,
+            vatOnCardInterest:
+              Number.isFinite(cardVat) && cardVat > 0 ? cardVat : undefined,
+            pending_amount:
+              Number.isFinite(pendingAmount) && pendingAmount >= 0
+                ? Math.max(0, pendingAmount)
+                : undefined,
+            type: s?.type ?? undefined,
+            destination: s?.destination ?? s?.destino ?? undefined,
+            departure_date: s?.departure_date ?? null,
+            return_date: s?.return_date ?? null,
+          };
+        });
 
-    const parseJsonToArray = (json: unknown): BookingServiceItem[] | null => {
-      const root = json as Record<string, unknown> | null;
-      const candidates: unknown[] = [
-        json,
-        root?.items,
-        root?.results,
-        root?.data,
-        root?.services,
-        (root?.booking as Record<string, unknown> | undefined)?.services,
-      ].filter(Boolean) as unknown[];
-      for (const c of candidates) {
-        if (Array.isArray(c)) return c as BookingServiceItem[];
-      }
-      return null;
-    };
+      const parseJsonToArray = (json: unknown): BookingServiceItem[] | null => {
+        const root = json as Record<string, unknown> | null;
+        const candidates: unknown[] = [
+          json,
+          root?.items,
+          root?.results,
+          root?.data,
+          root?.services,
+          (root?.booking as Record<string, unknown> | undefined)?.services,
+        ].filter(Boolean) as unknown[];
+        for (const c of candidates) {
+          if (Array.isArray(c)) return c as BookingServiceItem[];
+        }
+        return null;
+      };
 
-    const tryFetch = async (
-      url: string,
-    ): Promise<BookingServiceItem[] | null> => {
-      const res = await authFetch(
-        url,
-        { cache: "no-store" },
-        token || undefined,
-      );
-      if (!res.ok) return null;
-      const json = (await res.json()) as unknown;
-      const arr = parseJsonToArray(json);
-      return Array.isArray(arr) ? arr : null;
-    };
+      const tryFetch = async (
+        url: string,
+      ): Promise<BookingServiceItem[] | null> => {
+        const res = await authFetch(
+          url,
+          { cache: "no-store" },
+          token || undefined,
+        );
+        if (!res.ok) return null;
+        const json = (await res.json()) as unknown;
+        const arr = parseJsonToArray(json);
+        return Array.isArray(arr) ? arr : null;
+      };
 
-    let arr =
-      (await tryFetch(`/api/services?bookingId=${bId}`)) ||
-      (await tryFetch(`/api/bookings/${bId}/services`)) ||
-      (await tryFetch(`/api/bookings/${bId}?include=services`)) ||
-      (await tryFetch(`/api/bookings/${bId}`)) ||
-      (await tryFetch(`/api/services/by-booking/${bId}`));
+      let arr =
+        (await tryFetch(`/api/services?bookingId=${bId}`)) ||
+        (await tryFetch(`/api/bookings/${bId}/services`)) ||
+        (await tryFetch(`/api/bookings/${bId}?include=services`)) ||
+        (await tryFetch(`/api/bookings/${bId}`)) ||
+        (await tryFetch(`/api/services/by-booking/${bId}`));
 
-    if (!arr) arr = [];
-    return mapArr(arr);
-  },
-  [token],
+      if (!arr) arr = [];
+      return mapArr(arr);
+    },
+    [token],
   );
 
   useEffect(() => {
@@ -1420,12 +1429,7 @@ export default function ReceiptsPage() {
           loadingServicesByBooking.current.delete(id);
         });
     }
-  }, [
-    viewMode,
-    displayRows,
-    loadServicesForBooking,
-    servicesByBooking,
-  ]);
+  }, [viewMode, displayRows, loadServicesForBooking, servicesByBooking]);
 
   /* ---------- Diálogo de Integración (attach) ---------- */
   const [attachOpen, setAttachOpen] = useState(false);
@@ -1575,8 +1579,7 @@ export default function ReceiptsPage() {
                   p.payment_method_text || row.payment_method,
                 ),
           account_id:
-            p.account_id ??
-            resolveAccountId(p.account_text || row.account),
+            p.account_id ?? resolveAccountId(p.account_text || row.account),
           payment_currency:
             String(p.payment_currency || row.amount_currency || "ARS")
               .trim()
@@ -1616,8 +1619,9 @@ export default function ReceiptsPage() {
             payment_method_id: resolvedPmId,
             account_id: resolvedAccId,
             payment_currency:
-              String(row.amount_currency || "ARS").trim().toUpperCase() ||
-              "ARS",
+              String(row.amount_currency || "ARS")
+                .trim()
+                .toUpperCase() || "ARS",
             payment_method_text: paymentMethodText || null,
             account_text: accountText || null,
             operator_id: null,
@@ -1718,8 +1722,7 @@ export default function ReceiptsPage() {
           (r) =>
             !(
               r.id_receipt === row.id_receipt &&
-              (r.source_type || "STANDARD") ===
-                (row.source_type || "STANDARD")
+              (r.source_type || "STANDARD") === (row.source_type || "STANDARD")
             ),
         ),
       );
@@ -1757,9 +1760,9 @@ export default function ReceiptsPage() {
         );
       }
 
-      const sourceJson = (await sourceRes.json().catch(() => null)) as
-        | ReceiptDetailAPI
-        | null;
+      const sourceJson = (await sourceRes
+        .json()
+        .catch(() => null)) as ReceiptDetailAPI | null;
       const source = sourceJson?.receipt;
       if (!source?.id_receipt) {
         throw new Error("No se pudo leer el recibo a duplicar.");
@@ -1774,7 +1777,8 @@ export default function ReceiptsPage() {
       ).toUpperCase();
       const amount = toNum(source.amount ?? row.amount);
 
-      if (!concept) throw new Error("El recibo no tiene concepto para duplicar.");
+      if (!concept)
+        throw new Error("El recibo no tiene concepto para duplicar.");
       if (!amountString)
         throw new Error("El recibo no tiene monto en letras para duplicar.");
       if (!Number.isFinite(amount))
@@ -1808,7 +1812,8 @@ export default function ReceiptsPage() {
         .map((payment): DuplicatePaymentPayload | null => {
           const paymentAmount = toNum(payment.amount);
           const paymentMethodId = Number(payment.payment_method_id ?? NaN);
-          if (!Number.isFinite(paymentAmount) || paymentAmount <= 0) return null;
+          if (!Number.isFinite(paymentAmount) || paymentAmount <= 0)
+            return null;
           if (!Number.isFinite(paymentMethodId) || paymentMethodId <= 0)
             return null;
 
@@ -1833,9 +1838,7 @@ export default function ReceiptsPage() {
           };
         })
         .filter(
-          (
-            payment,
-          ): payment is DuplicatePaymentPayload => payment !== null,
+          (payment): payment is DuplicatePaymentPayload => payment !== null,
         );
 
       const canReusePayments =
@@ -1886,8 +1889,12 @@ export default function ReceiptsPage() {
         ...(Number.isFinite(toNum(source.payment_fee_amount))
           ? { payment_fee_amount: toNum(source.payment_fee_amount) }
           : {}),
-        ...(source.base_amount != null ? { base_amount: source.base_amount } : {}),
-        ...(source.base_currency ? { base_currency: source.base_currency } : {}),
+        ...(source.base_amount != null
+          ? { base_amount: source.base_amount }
+          : {}),
+        ...(source.base_currency
+          ? { base_currency: source.base_currency }
+          : {}),
         ...(source.counter_amount != null
           ? { counter_amount: source.counter_amount }
           : {}),
@@ -1935,7 +1942,10 @@ export default function ReceiptsPage() {
 
       if (!createRes.ok) {
         throw new Error(
-          await responseErrorMessage(createRes, "No se pudo duplicar el recibo."),
+          await responseErrorMessage(
+            createRes,
+            "No se pudo duplicar el recibo.",
+          ),
         );
       }
 
@@ -1943,7 +1953,9 @@ export default function ReceiptsPage() {
       toast.success("Recibo duplicado.");
     } catch (error) {
       toast.error(
-        error instanceof Error ? error.message : "No se pudo duplicar el recibo.",
+        error instanceof Error
+          ? error.message
+          : "No se pudo duplicar el recibo.",
       );
     } finally {
       setLoadingDuplicateId(null);
@@ -2071,7 +2083,9 @@ export default function ReceiptsPage() {
           token={token || null}
           allowAgency={true}
           bookingId={editingReceipt?.booking?.id_booking ?? undefined}
-          bookingDisplayId={editingReceipt?.booking?.agency_booking_id ?? undefined}
+          bookingDisplayId={
+            editingReceipt?.booking?.agency_booking_id ?? undefined
+          }
           editingReceiptId={editingReceipt?.id_receipt ?? null}
           isFormVisible={formVisible}
           setIsFormVisible={setFormVisible}
@@ -2289,7 +2303,7 @@ export default function ReceiptsPage() {
           <ExportSheetButton
             onClick={downloadCSV}
             loading={exportingCsv}
-            disabled={exportingCsv}
+            disabled={exportingCsv || loading || !!listError}
           />
         </div>
 
@@ -2485,12 +2499,17 @@ export default function ReceiptsPage() {
           </div>
         </div>
 
+        {listError ? (
+          <p role="alert" className={`${GLASS} mb-4 p-4 text-sm`}>
+            {listError} Actualizá la consulta antes de exportar.
+          </p>
+        ) : null}
         {/* LISTA */}
         {loading && displayRows.length === 0 ? (
           <div className="flex min-h-[40vh] items-center justify-center">
             <Spinner />
           </div>
-        ) : displayRows.length === 0 && pageInit ? (
+        ) : displayRows.length === 0 && pageInit && !listError ? (
           <div className={`${GLASS} p-6 text-center`}>No hay resultados.</div>
         ) : (
           <div className="space-y-4">
@@ -2575,7 +2594,8 @@ export default function ReceiptsPage() {
                                 target="_blank"
                                 className="underline decoration-transparent hover:decoration-sky-600"
                               >
-                                Grupal {r.agency_travel_group_id ?? r.travel_group_id}
+                                Grupal{" "}
+                                {r.agency_travel_group_id ?? r.travel_group_id}
                               </Link>
                             ) : r.booking?.id_booking ? (
                               <Link
@@ -2603,7 +2623,8 @@ export default function ReceiptsPage() {
                                 {r._convLabel}
                               </div>
                             )}
-                            {(r._clientTotalLabel !== "—" || r._feeLabel !== "—") && (
+                            {(r._clientTotalLabel !== "—" ||
+                              r._feeLabel !== "—") && (
                               <div className="text-[11px] font-normal opacity-70">
                                 {r._clientTotalLabel !== "—" &&
                                   `Pax: ${r._clientTotalLabel}`}
@@ -2905,10 +2926,10 @@ export default function ReceiptsPage() {
             <div className="flex justify-center">
               <button
                 onClick={() => fetchPage(false)}
-                disabled={loading || cursor === null}
+                disabled={loading || (cursor === null && groupCursor === null)}
                 className={`${ICON_BTN} disabled:opacity-50`}
               >
-                {cursor === null ? (
+                {cursor === null && groupCursor === null ? (
                   "No hay más"
                 ) : loading ? (
                   <Spinner />

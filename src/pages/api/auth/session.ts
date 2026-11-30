@@ -1,20 +1,7 @@
 // src/pages/api/auth/session.ts
 import { NextApiRequest, NextApiResponse } from "next";
-import { jwtVerify, JWTPayload } from "jose";
-
-const JWT_SECRET = process.env.JWT_SECRET;
-if (!JWT_SECRET) throw new Error("JWT_SECRET no configurado");
-
-type TokenPayload = JWTPayload & {
-  id_user?: number;
-  userId?: number;
-  uid?: number;
-  id_agency?: number;
-  agencyId?: number;
-  aid?: number;
-  role?: string;
-  email?: string;
-};
+import { resolveAuth } from "@/lib/auth";
+import { canUseWebsite } from "@/services/websites/auth";
 
 function getTokenFromRequest(req: NextApiRequest): string | null {
   // 1) Cookie primaria
@@ -42,6 +29,7 @@ export default async function handler(
   req: NextApiRequest,
   res: NextApiResponse,
 ) {
+  res.setHeader("Cache-Control", "no-store");
   if (req.method !== "GET") {
     res.setHeader("Allow", ["GET"]);
     return res.status(405).end(`Método ${req.method} no permitido`);
@@ -53,21 +41,22 @@ export default async function handler(
   }
 
   try {
-    const { payload } = await jwtVerify(
-      token,
-      new TextEncoder().encode(JWT_SECRET),
-    );
-    const p = payload as TokenPayload;
+    const auth = await resolveAuth(req);
+    if (!auth)
+      return res
+        .status(401)
+        .json({ error: "Sesión inválida o usuario eliminado" });
 
     // Mantenemos { token } para compatibilidad con AuthContext.
     // Sumamos "claims" (opcional) por si te resulta útil en el front.
     return res.status(200).json({
       token,
       claims: {
-        id_user: Number(p.id_user ?? p.userId ?? p.uid) || undefined,
-        id_agency: Number(p.id_agency ?? p.agencyId ?? p.aid) || undefined,
-        role: p.role,
-        email: p.email,
+        id_user: auth.id_user,
+        id_agency: auth.id_agency,
+        role: auth.role,
+        email: auth.email,
+        can_use_websites: canUseWebsite(auth),
       },
     });
   } catch {

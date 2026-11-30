@@ -517,7 +517,7 @@ export default async function handler(
       ON tg."id_travel_group" = r."travel_group_id"
       AND tg."id_agency" = r."id_agency"
     LEFT JOIN "Client" c
-      ON c."id_client" = r."client_id"
+      ON c."id_client" = r."client_id" AND c."id_agency" = r."id_agency"
     ${verificationJoinSql}
     WHERE ${whereSql}
     ORDER BY r."id_travel_group_receipt" DESC

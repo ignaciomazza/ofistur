@@ -1,9 +1,10 @@
 import type { NextApiRequest, NextApiResponse } from "next";
-import { Prisma } from "@prisma/client";
+import { Prisma, type TravelGroupOperatorPayment } from "@prisma/client";
 import prisma from "@/lib/prisma";
 import { groupApiError } from "@/lib/groups/apiErrors";
 import {
   normalizeCurrencyCode,
+  type GroupFinanceContext,
   parseDateInput,
   parseOptionalPositiveInt,
   requireGroupFinanceContext,
@@ -23,6 +24,14 @@ import {
   sumAssignedAmount,
 } from "@/lib/groups/operatorPaymentsValidation";
 import { getOperatorPaymentAllocatableAmount } from "@/utils/investments/allocations";
+import {
+  GroupFinanceRequestError,
+  isGroupFinanceRequestError,
+} from "@/lib/groups/groupFinanceMutationGuards";
+import {
+  describeGroupOperatorPaymentExcess,
+  syncGroupOperatorPaymentExcess,
+} from "@/services/groups/operatorPaymentExcess";
 
 const hasOwn = (obj: Record<string, unknown>, key: string) =>
   Object.prototype.hasOwnProperty.call(obj, key);
@@ -45,6 +54,8 @@ type ExistingOperatorPayment = {
   counter_currency: string | null;
   service_refs: number[] | null;
   payload: Prisma.JsonValue | null;
+  excess_managed: boolean;
+  credited_amount: Prisma.Decimal | null;
   booking_id: number | null;
   operator_name: string | null;
 };
@@ -53,12 +64,16 @@ function mapOperatorPaymentDetail(row: ExistingOperatorPayment) {
   const contextId = row.booking_id ?? null;
   const payload = asPayloadObject(row.payload);
   const allocations = parseGroupOperatorPaymentAllocations(payload.allocations);
-  const payments = normalizeGroupOperatorPaymentLines(payload.payments, row.currency);
+  const payments = normalizeGroupOperatorPaymentLines(
+    payload.payments,
+    row.currency,
+  );
   const excessAction =
     normalizeGroupOperatorExcessAction(payload.excess_action) ?? "carry";
   const missingAction =
-    normalizeGroupOperatorMissingAction(payload.excess_missing_account_action) ??
-    "carry";
+    normalizeGroupOperatorMissingAction(
+      payload.excess_missing_account_action,
+    ) ?? "carry";
   const paymentFeeAmount = Number(payload.payment_fee_amount ?? 0);
 
   return {
@@ -100,7 +115,11 @@ function mapOperatorPaymentDetail(row: ExistingOperatorPayment) {
     counter_currency: row.counter_currency,
     allocations,
     payments,
-    payment_fee_amount: Number.isFinite(paymentFeeAmount) ? paymentFeeAmount : 0,
+    payment_fee_amount: Number.isFinite(paymentFeeAmount)
+      ? paymentFeeAmount
+      : 0,
+    excess_managed: row.excess_managed,
+    excess: describeGroupOperatorPaymentExcess(row, row.credited_amount),
     excess_action: excessAction,
     excess_missing_account_action: missingAction,
   };
@@ -130,6 +149,8 @@ async function loadPayment(
       p."counter_currency",
       p."service_refs",
       p."payload",
+      p."excess_managed",
+      excess."amount" AS "credited_amount",
       tp."booking_id",
       op."name" AS "operator_name"
     FROM "TravelGroupOperatorPayment" p
@@ -137,6 +158,10 @@ async function loadPayment(
       ON tp."id_travel_group_passenger" = p."travel_group_passenger_id"
     LEFT JOIN "Operator" op
       ON op."id_operator" = p."operator_id"
+      AND op."id_agency" = p."id_agency"
+    LEFT JOIN "CreditEntry" excess
+      ON excess."travel_group_operator_payment_id" = p."id_travel_group_operator_payment"
+      AND excess."id_agency" = p."id_agency"
     WHERE p."id_travel_group_operator_payment" = ${paymentId}
       AND p."id_agency" = ${agencyId}
       AND p."travel_group_id" = ${groupId}
@@ -145,16 +170,21 @@ async function loadPayment(
   return rows[0] ?? null;
 }
 
-async function validateServicesConsistency(args: {
-  agencyId: number;
-  groupId: number;
-  departureId: number | null;
-  operatorId: number | null;
-  serviceRefs: number[];
-}): Promise<{ ok: true } | { ok: false; message: string; code: string }> {
+async function validateServicesConsistency(
+  tx: Prisma.TransactionClient,
+  args: {
+    agencyId: number;
+    groupId: number;
+    departureId: number | null;
+    operatorId: number | null;
+    serviceRefs: number[];
+  },
+): Promise<{ ok: true } | { ok: false; message: string; code: string }> {
   if (args.serviceRefs.length === 0) return { ok: true };
 
-  const realServiceIds = args.serviceRefs.filter((id) => !decodeInventoryServiceId(id));
+  const realServiceIds = args.serviceRefs.filter(
+    (id) => !decodeInventoryServiceId(id),
+  );
   const inventoryIds = Array.from(
     new Set(
       args.serviceRefs
@@ -167,7 +197,7 @@ async function validateServicesConsistency(args: {
   );
 
   if (realServiceIds.length > 0) {
-    const serviceRows = await prisma.service.findMany({
+    const serviceRows = await tx.service.findMany({
       where: {
         id_agency: args.agencyId,
         id_service: { in: realServiceIds },
@@ -182,7 +212,8 @@ async function validateServicesConsistency(args: {
     if (missingServices.length > 0) {
       return {
         ok: false,
-        message: "Algunos servicios asignados no existen o no pertenecen a la agencia.",
+        message:
+          "Algunos servicios asignados no existen o no pertenecen a la agencia.",
         code: "GROUP_FINANCE_ALLOCATION_SERVICE_NOT_FOUND",
       };
     }
@@ -196,7 +227,8 @@ async function validateServicesConsistency(args: {
       if (mismatch) {
         return {
           ok: false,
-          message: "El operador del pago no coincide con los servicios seleccionados.",
+          message:
+            "El operador del pago no coincide con los servicios seleccionados.",
           code: "GROUP_FINANCE_ALLOCATION_OPERATOR_MISMATCH",
         };
       }
@@ -204,7 +236,7 @@ async function validateServicesConsistency(args: {
   }
 
   if (inventoryIds.length > 0) {
-    const inventoryRows = await prisma.travelGroupInventory.findMany({
+    const inventoryRows = await tx.travelGroupInventory.findMany({
       where: {
         id_agency: args.agencyId,
         travel_group_id: args.groupId,
@@ -225,7 +257,8 @@ async function validateServicesConsistency(args: {
     if (inventoryRows.length !== inventoryIds.length) {
       return {
         ok: false,
-        message: "Hay servicios de inventario fuera del contexto de la grupal/salida.",
+        message:
+          "Hay servicios de inventario fuera del contexto de la grupal/salida.",
         code: "GROUP_FINANCE_ALLOCATION_INVENTORY_SCOPE_MISMATCH",
       };
     }
@@ -247,14 +280,20 @@ function validateAllocations(args: {
     };
   }
   for (const allocation of args.allocations) {
-    if (!Number.isFinite(allocation.amount_payment) || allocation.amount_payment < 0) {
+    if (
+      !Number.isFinite(allocation.amount_payment) ||
+      allocation.amount_payment < 0
+    ) {
       return {
         ok: false,
         message: "Monto asignado inválido.",
         code: "GROUP_FINANCE_ALLOCATION_AMOUNT_INVALID",
       };
     }
-    if (!Number.isFinite(allocation.amount_service) || allocation.amount_service < 0) {
+    if (
+      !Number.isFinite(allocation.amount_service) ||
+      allocation.amount_service < 0
+    ) {
       return {
         ok: false,
         message: "Monto por servicio inválido.",
@@ -273,11 +312,13 @@ function validateAllocations(args: {
     }
     if (
       allocation.payment_currency &&
-      normalizeCurrencyCode(allocation.payment_currency) !== args.paymentCurrency
+      normalizeCurrencyCode(allocation.payment_currency) !==
+        args.paymentCurrency
     ) {
       return {
         ok: false,
-        message: "La moneda de asignación debe coincidir con la moneda del pago.",
+        message:
+          "La moneda de asignación debe coincidir con la moneda del pago.",
         code: "GROUP_FINANCE_ALLOCATION_PAYMENT_CURRENCY_MISMATCH",
       };
     }
@@ -294,7 +335,9 @@ function validateAllocations(args: {
 }
 
 async function handleGet(req: NextApiRequest, res: NextApiResponse) {
-  const ctx = await requireGroupFinanceContext(req, res);
+  const ctx = await requireGroupFinanceContext(req, res, {
+    operation: "operator_payments",
+  });
   if (!ctx) return;
 
   const paymentId = parseOptionalPositiveInt(
@@ -303,14 +346,9 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
       : req.query.paymentId,
   );
   if (!paymentId) {
-    return groupApiError(
-      res,
-      400,
-      "El identificador del pago es inválido.",
-      {
-        code: "GROUP_FINANCE_OPERATOR_PAYMENT_ID_INVALID",
-      },
-    );
+    return groupApiError(res, 400, "El identificador del pago es inválido.", {
+      code: "GROUP_FINANCE_OPERATOR_PAYMENT_ID_INVALID",
+    });
   }
 
   const row = await loadPayment(
@@ -335,235 +373,35 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
   });
 }
 
-async function handlePut(req: NextApiRequest, res: NextApiResponse) {
-  const ctx = await requireGroupFinanceContext(req, res, { write: true });
-  if (!ctx) return;
-
-  const paymentId = parseOptionalPositiveInt(
-    Array.isArray(req.query.paymentId)
-      ? req.query.paymentId[0]
-      : req.query.paymentId,
-  );
-  if (!paymentId) {
-    return groupApiError(
-      res,
-      400,
-      "El identificador del pago es inválido.",
-      {
-        code: "GROUP_FINANCE_OPERATOR_PAYMENT_ID_INVALID",
-      },
-    );
-  }
-
-  if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
-    return groupApiError(res, 400, "Body inválido o vacío.", {
-      code: "GROUP_FINANCE_BODY_INVALID",
+async function lockPayment(
+  tx: Prisma.TransactionClient,
+  agencyId: number,
+  groupId: number,
+  paymentId: number,
+) {
+  const [payment] = await tx.$queryRaw<TravelGroupOperatorPayment[]>`
+    SELECT * FROM "TravelGroupOperatorPayment"
+    WHERE "id_travel_group_operator_payment" = ${paymentId}
+      AND "id_agency" = ${agencyId}
+      AND "travel_group_id" = ${groupId}
+    FOR UPDATE
+  `;
+  if (!payment) {
+    throw new GroupFinanceRequestError({
+      status: 404,
+      code: "GROUP_FINANCE_OPERATOR_PAYMENT_NOT_FOUND",
+      message: "No encontramos ese pago de operador en la grupal.",
     });
   }
-
-  const existing = await loadPayment(
-    ctx.auth.id_agency,
-    ctx.group.id_travel_group,
-    paymentId,
-  );
-  if (!existing) {
-    return groupApiError(
-      res,
-      404,
-      "No encontramos ese pago de operador en la grupal.",
-      {
-        code: "GROUP_FINANCE_OPERATOR_PAYMENT_NOT_FOUND",
-      },
-    );
-  }
-
-  const body = req.body as Record<string, unknown>;
-  const hasAllocations = hasOwn(body, "allocations");
-  const hasPayments = hasOwn(body, "payments");
-  const hasExcessAction = hasOwn(body, "excess_action");
-  const hasMissingAction = hasOwn(body, "excess_missing_account_action");
-  if (hasAllocations && !Array.isArray(body.allocations)) {
-    return groupApiError(res, 400, "allocations inválidas", {
-      code: "GROUP_FINANCE_ALLOCATIONS_INVALID",
-    });
-  }
-  if (hasPayments && !Array.isArray(body.payments)) {
-    return groupApiError(res, 400, "payments inválidos.", {
-      code: "GROUP_FINANCE_OPERATOR_PAYMENT_PAYMENTS_INVALID",
-    });
-  }
-
-  const existingPayload = asPayloadObject(existing.payload);
-  const allocations = hasAllocations
-    ? parseGroupOperatorPaymentAllocations(body.allocations)
-    : parseGroupOperatorPaymentAllocations(existingPayload.allocations);
-  const payments = hasPayments
-    ? normalizeGroupOperatorPaymentLines(body.payments, existing.currency)
-    : normalizeGroupOperatorPaymentLines(existingPayload.payments, existing.currency);
-
-  if (
-    hasPayments &&
-    Array.isArray(body.payments) &&
-    body.payments.length > 0 &&
-    payments.length === 0
-  ) {
-    return groupApiError(
-      res,
-      400,
-      "payments inválidos: cada línea debe incluir amount > 0 y payment_method.",
-      {
-        code: "GROUP_FINANCE_OPERATOR_PAYMENT_PAYMENTS_INVALID_LINES",
-      },
-    );
-  }
-
-  const paymentCurrencies = Array.from(
-    new Set(payments.map((line) => line.payment_currency).filter(Boolean)),
-  );
-  if (paymentCurrencies.length > 1) {
-    return groupApiError(
-      res,
-      400,
-      "Todas las líneas de pago deben tener la misma moneda.",
-      {
-        code: "GROUP_FINANCE_OPERATOR_PAYMENT_PAYMENTS_MIXED_CURRENCY",
-      },
-    );
-  }
-
-  const paymentCurrency = paymentCurrencies[0] ?? normalizeCurrencyCode(existing.currency);
-  const amountValue = toAmountNumber(existing.amount);
-  const paymentFeeAmount =
-    payments.length > 0
-      ? payments.reduce((sum, line) => sum + (line.fee_amount || 0), 0)
-      : Math.max(0, Number(existingPayload.payment_fee_amount ?? 0) || 0);
-  const allocatableAmountValue = getOperatorPaymentAllocatableAmount(
-    amountValue,
-    paymentFeeAmount,
-  );
-  const allocationsValidation = validateAllocations({
-    allocations,
-    amountValue: allocatableAmountValue,
-    paymentCurrency,
-  });
-  if (!allocationsValidation.ok) {
-    return groupApiError(res, 400, allocationsValidation.message, {
-      code: allocationsValidation.code,
-    });
-  }
-
-  const serviceRefs = getServiceRefsFromAllocations(allocations);
-  const serviceValidation = await validateServicesConsistency({
-    agencyId: ctx.auth.id_agency,
-    groupId: ctx.group.id_travel_group,
-    departureId: existing.travel_group_departure_id ?? null,
-    operatorId: existing.operator_id ?? null,
-    serviceRefs,
-  });
-  if (!serviceValidation.ok) {
-    return groupApiError(res, 400, serviceValidation.message, {
-      code: serviceValidation.code,
-    });
-  }
-
-  const excessAction = hasExcessAction
-    ? normalizeGroupOperatorExcessAction(body.excess_action)
-    : undefined;
-  if (hasExcessAction && excessAction === undefined) {
-    return groupApiError(res, 400, "excess_action inválido.", {
-      code: "GROUP_FINANCE_EXCESS_ACTION_INVALID",
-    });
-  }
-  const missingAction = hasMissingAction
-    ? normalizeGroupOperatorMissingAction(body.excess_missing_account_action)
-    : undefined;
-  if (hasMissingAction && missingAction === undefined) {
-    return groupApiError(
-      res,
-      400,
-      "excess_missing_account_action inválido.",
-      {
-        code: "GROUP_FINANCE_EXCESS_MISSING_ACTION_INVALID",
-      },
-    );
-  }
-
-  const nextPayload = asPayloadObject(existing.payload);
-  nextPayload.source = "groups-finance";
-  nextPayload.allocations = allocations;
-  nextPayload.payments = payments;
-  nextPayload.payment_fee_amount = payments.reduce(
-    (sum, line) => sum + (line.fee_amount || 0),
-    0,
-  );
-  nextPayload.excess_action =
-    excessAction ?? nextPayload.excess_action ?? "carry";
-  nextPayload.excess_missing_account_action =
-    missingAction ?? nextPayload.excess_missing_account_action ?? "carry";
-  nextPayload.base_amount =
-    existing.base_amount == null ? null : toAmountNumber(existing.base_amount);
-  nextPayload.base_currency = existing.base_currency;
-  nextPayload.counter_amount =
-    existing.counter_amount == null ? null : toAmountNumber(existing.counter_amount);
-  nextPayload.counter_currency = existing.counter_currency;
-
-  const data: Prisma.TravelGroupOperatorPaymentUncheckedUpdateInput = {
-    updated_at: new Date(),
-    service_refs: serviceRefs,
-    payload: nextPayload as Prisma.InputJsonValue,
-  };
-
-  await prisma.travelGroupOperatorPayment.update({
-    where: { id_travel_group_operator_payment: paymentId },
-    data,
-  });
-
-  return res.status(200).json({ success: true });
+  return payment;
 }
 
-async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
-  const ctx = await requireGroupFinanceContext(req, res, { write: true });
-  if (!ctx) return;
-
-  const paymentId = parseOptionalPositiveInt(
-    Array.isArray(req.query.paymentId)
-      ? req.query.paymentId[0]
-      : req.query.paymentId,
-  );
-  if (!paymentId) {
-    return groupApiError(
-      res,
-      400,
-      "El identificador del pago es inválido.",
-      {
-        code: "GROUP_FINANCE_OPERATOR_PAYMENT_ID_INVALID",
-      },
-    );
-  }
-
-  if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
-    return groupApiError(res, 400, "Body inválido o vacío.", {
-      code: "GROUP_FINANCE_BODY_INVALID",
-    });
-  }
-
-  const existing = await loadPayment(
-    ctx.auth.id_agency,
-    ctx.group.id_travel_group,
-    paymentId,
-  );
-  if (!existing) {
-    return groupApiError(
-      res,
-      404,
-      "No encontramos ese pago de operador en la grupal.",
-      {
-        code: "GROUP_FINANCE_OPERATOR_PAYMENT_NOT_FOUND",
-      },
-    );
-  }
-
-  const body = req.body as Record<string, unknown>;
+async function updatePayment(
+  tx: Prisma.TransactionClient,
+  ctx: GroupFinanceContext,
+  existing: TravelGroupOperatorPayment,
+  body: Record<string, unknown>,
+) {
   const payloadObject = asPayloadObject(existing.payload);
   const data: Prisma.TravelGroupOperatorPaymentUncheckedUpdateInput = {
     updated_at: new Date(),
@@ -574,7 +412,9 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
   if (hasOwn(body, "category")) {
     const raw = body.category;
     if (typeof raw !== "string" || !raw.trim()) {
-      return groupApiError(res, 400, "La categoría del pago es inválida.", {
+      throw new GroupFinanceRequestError({
+        status: 400,
+        message: "La categoría del pago es inválida.",
         code: "GROUP_FINANCE_OPERATOR_PAYMENT_CATEGORY_INVALID",
       });
     }
@@ -585,14 +425,11 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
   if (hasOwn(body, "description")) {
     const raw = body.description;
     if (typeof raw !== "string" || !raw.trim()) {
-      return groupApiError(
-        res,
-        400,
-        "La descripción del pago es inválida.",
-        {
-          code: "GROUP_FINANCE_OPERATOR_PAYMENT_DESCRIPTION_INVALID",
-        },
-      );
+      throw new GroupFinanceRequestError({
+        status: 400,
+        message: "La descripción del pago es inválida.",
+        code: "GROUP_FINANCE_OPERATOR_PAYMENT_DESCRIPTION_INVALID",
+      });
     }
     data.description = raw.trim().slice(0, 500);
     touched = true;
@@ -605,7 +442,9 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
     } else {
       const parsed = parseOptionalPositiveInt(raw);
       if (!parsed) {
-        return groupApiError(res, 400, "El operador del pago es inválido.", {
+        throw new GroupFinanceRequestError({
+          status: 400,
+          message: "El operador del pago es inválido.",
           code: "GROUP_FINANCE_OPERATOR_PAYMENT_OPERATOR_INVALID",
         });
       }
@@ -617,7 +456,9 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
   if (hasOwn(body, "amount")) {
     const parsed = Number(body.amount);
     if (!Number.isFinite(parsed) || parsed <= 0) {
-      return groupApiError(res, 400, "El monto del pago es inválido.", {
+      throw new GroupFinanceRequestError({
+        status: 400,
+        message: "El monto del pago es inválido.",
         code: "GROUP_FINANCE_OPERATOR_PAYMENT_AMOUNT_INVALID",
       });
     }
@@ -628,7 +469,9 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
   if (hasOwn(body, "currency")) {
     const raw = body.currency;
     if (typeof raw !== "string" || !raw.trim()) {
-      return groupApiError(res, 400, "La moneda del pago es inválida.", {
+      throw new GroupFinanceRequestError({
+        status: 400,
+        message: "La moneda del pago es inválida.",
         code: "GROUP_FINANCE_OPERATOR_PAYMENT_CURRENCY_INVALID",
       });
     }
@@ -643,7 +486,9 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
     } else {
       const parsed = parseDateInput(raw);
       if (!parsed) {
-        return groupApiError(res, 400, "La fecha de pago es inválida.", {
+        throw new GroupFinanceRequestError({
+          status: 400,
+          message: "La fecha de pago es inválida.",
           code: "GROUP_FINANCE_OPERATOR_PAYMENT_PAID_AT_INVALID",
         });
       }
@@ -659,7 +504,9 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
     } else if (typeof raw === "string" && raw.trim()) {
       data.payment_method = raw.trim().slice(0, 120);
     } else {
-      return groupApiError(res, 400, "El método de pago es inválido.", {
+      throw new GroupFinanceRequestError({
+        status: 400,
+        message: "El método de pago es inválido.",
         code: "GROUP_FINANCE_OPERATOR_PAYMENT_METHOD_INVALID",
       });
     }
@@ -673,7 +520,9 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
     } else if (typeof raw === "string" && raw.trim()) {
       data.account = raw.trim().slice(0, 180);
     } else {
-      return groupApiError(res, 400, "La cuenta del pago es inválida.", {
+      throw new GroupFinanceRequestError({
+        status: 400,
+        message: "La cuenta del pago es inválida.",
         code: "GROUP_FINANCE_OPERATOR_PAYMENT_ACCOUNT_INVALID",
       });
     }
@@ -687,14 +536,11 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
     } else {
       const parsed = Number(raw);
       if (!Number.isFinite(parsed) || parsed < 0) {
-        return groupApiError(
-          res,
-          400,
-          "El valor base del pago es inválido.",
-          {
-            code: "GROUP_FINANCE_OPERATOR_PAYMENT_BASE_AMOUNT_INVALID",
-          },
-        );
+        throw new GroupFinanceRequestError({
+          status: 400,
+          message: "El valor base del pago es inválido.",
+          code: "GROUP_FINANCE_OPERATOR_PAYMENT_BASE_AMOUNT_INVALID",
+        });
       }
       data.base_amount = toDecimal(parsed).toDecimalPlaces(2);
     }
@@ -708,14 +554,11 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
     } else {
       const parsed = Number(raw);
       if (!Number.isFinite(parsed) || parsed < 0) {
-        return groupApiError(
-          res,
-          400,
-          "El contravalor del pago es inválido.",
-          {
-            code: "GROUP_FINANCE_OPERATOR_PAYMENT_COUNTER_AMOUNT_INVALID",
-          },
-        );
+        throw new GroupFinanceRequestError({
+          status: 400,
+          message: "El contravalor del pago es inválido.",
+          code: "GROUP_FINANCE_OPERATOR_PAYMENT_COUNTER_AMOUNT_INVALID",
+        });
       }
       data.counter_amount = toDecimal(parsed).toDecimalPlaces(2);
     }
@@ -729,7 +572,9 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
     } else if (typeof raw === "string" && raw.trim()) {
       data.base_currency = normalizeCurrencyCode(raw);
     } else {
-      return groupApiError(res, 400, "La moneda base es inválida.", {
+      throw new GroupFinanceRequestError({
+        status: 400,
+        message: "La moneda base es inválida.",
         code: "GROUP_FINANCE_OPERATOR_PAYMENT_BASE_CURRENCY_INVALID",
       });
     }
@@ -743,7 +588,9 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
     } else if (typeof raw === "string" && raw.trim()) {
       data.counter_currency = normalizeCurrencyCode(raw);
     } else {
-      return groupApiError(res, 400, "La moneda de contravalor es inválida.", {
+      throw new GroupFinanceRequestError({
+        status: 400,
+        message: "La moneda de contravalor es inválida.",
         code: "GROUP_FINANCE_OPERATOR_PAYMENT_COUNTER_CURRENCY_INVALID",
       });
     }
@@ -752,13 +599,21 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
 
   const hasAllocations = hasOwn(body, "allocations");
   const hasPayments = hasOwn(body, "payments");
+  const hasFee = hasOwn(body, "payment_fee_amount");
+  const hasExcessAction = hasOwn(body, "excess_action");
+  const hasMissingAction = hasOwn(body, "excess_missing_account_action");
+  const reconcile = body.reconcile_excess === true;
   if (hasAllocations && !Array.isArray(body.allocations)) {
-    return groupApiError(res, 400, "allocations inválidas", {
+    throw new GroupFinanceRequestError({
+      status: 400,
+      message: "allocations inválidas",
       code: "GROUP_FINANCE_ALLOCATIONS_INVALID",
     });
   }
   if (hasPayments && !Array.isArray(body.payments)) {
-    return groupApiError(res, 400, "payments inválidos.", {
+    throw new GroupFinanceRequestError({
+      status: 400,
+      message: "payments inválidos.",
       code: "GROUP_FINANCE_OPERATOR_PAYMENT_PAYMENTS_INVALID",
     });
   }
@@ -767,7 +622,9 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
     ? Number(body.amount)
     : toAmountNumber(existing.amount);
   if (!Number.isFinite(requestedAmountValue) || requestedAmountValue <= 0) {
-    return groupApiError(res, 400, "El monto del pago es inválido.", {
+    throw new GroupFinanceRequestError({
+      status: 400,
+      message: "El monto del pago es inválido.",
       code: "GROUP_FINANCE_OPERATOR_PAYMENT_AMOUNT_INVALID",
     });
   }
@@ -781,96 +638,163 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
       : Number(data.operator_id)
     : existing.operator_id;
 
-  const payments = hasPayments
-    ? normalizeGroupOperatorPaymentLines(body.payments, requestedCurrency)
-    : normalizeGroupOperatorPaymentLines(payloadObject.payments, requestedCurrency);
+  const storedPayments = normalizeGroupOperatorPaymentLines(
+    payloadObject.payments,
+    existing.currency,
+  );
+  const amountChanged =
+    hasOwn(body, "amount") &&
+    requestedAmountValue !== toAmountNumber(existing.amount);
+  if (!hasPayments && amountChanged && storedPayments.length > 1) {
+    throw new GroupFinanceRequestError({
+      status: 400,
+      message:
+        "Para cambiar el importe, actualizá el detalle de las líneas de pago.",
+      code: "GROUP_FINANCE_OPERATOR_PAYMENT_LINES_REQUIRED",
+    });
+  }
+  const payments = normalizeGroupOperatorPaymentLines(
+    hasPayments
+      ? body.payments
+      : storedPayments.map((line, index) => ({
+          ...line,
+          ...(amountChanged && index === 0 && { amount: requestedAmountValue }),
+          ...(hasOwn(body, "currency") && {
+            payment_currency: requestedCurrency,
+          }),
+          ...(index === 0 &&
+            hasOwn(body, "payment_method") &&
+            data.payment_method != null && {
+              payment_method: data.payment_method,
+            }),
+          ...(index === 0 &&
+            hasOwn(body, "account") && { account: data.account }),
+        })),
+    requestedCurrency,
+  );
   if (
     hasPayments &&
     Array.isArray(body.payments) &&
     body.payments.length > 0 &&
     payments.length === 0
   ) {
-    return groupApiError(
-      res,
-      400,
-      "payments inválidos: cada línea debe incluir amount > 0 y payment_method.",
-      {
-        code: "GROUP_FINANCE_OPERATOR_PAYMENT_PAYMENTS_INVALID_LINES",
-      },
-    );
+    throw new GroupFinanceRequestError({
+      status: 400,
+      message:
+        "payments inválidos: cada línea debe incluir amount > 0 y payment_method.",
+      code: "GROUP_FINANCE_OPERATOR_PAYMENT_PAYMENTS_INVALID_LINES",
+    });
   }
   const paymentCurrencies = Array.from(
     new Set(payments.map((line) => line.payment_currency).filter(Boolean)),
   );
   if (paymentCurrencies.length > 1) {
-    return groupApiError(
-      res,
-      400,
-      "Todas las líneas de pago deben tener la misma moneda.",
-      {
-        code: "GROUP_FINANCE_OPERATOR_PAYMENT_PAYMENTS_MIXED_CURRENCY",
-      },
-    );
+    throw new GroupFinanceRequestError({
+      status: 400,
+      message: "Todas las líneas de pago deben tener la misma moneda.",
+      code: "GROUP_FINANCE_OPERATOR_PAYMENT_PAYMENTS_MIXED_CURRENCY",
+    });
   }
   const effectiveCurrency = paymentCurrencies[0] ?? requestedCurrency;
-  const effectiveAmountValue =
+  const effectiveAmount = toDecimal(
     payments.length > 0
       ? payments.reduce((sum, line) => sum + line.amount, 0)
-      : requestedAmountValue;
-  const effectivePaymentFeeAmount =
-    payments.length > 0
-      ? payments.reduce((sum, line) => sum + (line.fee_amount || 0), 0)
+      : requestedAmountValue,
+  ).toDecimalPlaces(2);
+  const scalarFeeAmount = Number(
+    hasFee
+      ? (body.payment_fee_amount ?? 0)
       : hasPayments
         ? 0
-        : Math.max(0, Number(payloadObject.payment_fee_amount ?? 0) || 0);
+        : (payloadObject.payment_fee_amount ?? 0),
+  );
+  if (
+    !payments.length &&
+    hasFee &&
+    (!Number.isFinite(scalarFeeAmount) || scalarFeeAmount < 0)
+  ) {
+    throw new GroupFinanceRequestError({
+      status: 400,
+      message: "El cargo del pago es inválido.",
+      code: "GROUP_FINANCE_OPERATOR_PAYMENT_FEE_INVALID",
+    });
+  }
+  const effectivePaymentFeeAmount = toDecimal(
+    payments.length
+      ? payments.reduce((sum, line) => sum + line.fee_amount, 0)
+      : Math.max(0, Number.isFinite(scalarFeeAmount) ? scalarFeeAmount : 0),
+  )
+    .toDecimalPlaces(2)
+    .toNumber();
   const effectiveAllocatableAmountValue = getOperatorPaymentAllocatableAmount(
-    effectiveAmountValue,
+    effectiveAmount.toNumber(),
     effectivePaymentFeeAmount,
   );
 
   const allocations = hasAllocations
     ? parseGroupOperatorPaymentAllocations(body.allocations)
     : parseGroupOperatorPaymentAllocations(payloadObject.allocations);
-  const allocationsValidation = validateAllocations({
-    allocations,
-    amountValue: effectiveAllocatableAmountValue,
-    paymentCurrency: effectiveCurrency,
-  });
-  if (!allocationsValidation.ok) {
-    return groupApiError(res, 400, allocationsValidation.message, {
-      code: allocationsValidation.code,
-    });
-  }
-
   const serviceRefs = getServiceRefsFromAllocations(allocations);
-  const servicesValidation = await validateServicesConsistency({
-    agencyId: ctx.auth.id_agency,
-    groupId: ctx.group.id_travel_group,
-    departureId: existing.travel_group_departure_id ?? null,
-    operatorId: nextOperatorId ?? null,
-    serviceRefs,
-  });
-  if (!servicesValidation.ok) {
-    return groupApiError(res, 400, servicesValidation.message, {
-      code: servicesValidation.code,
+  if (
+    hasAllocations ||
+    hasPayments ||
+    hasFee ||
+    hasExcessAction ||
+    hasMissingAction ||
+    reconcile ||
+    amountChanged ||
+    hasOwn(body, "currency") ||
+    hasOwn(body, "operator_id")
+  ) {
+    const allocationsValidation = validateAllocations({
+      allocations,
+      amountValue: effectiveAllocatableAmountValue,
+      paymentCurrency: effectiveCurrency,
     });
+    if (!allocationsValidation.ok) {
+      throw new GroupFinanceRequestError({
+        status: 400,
+        message: allocationsValidation.message,
+        code: allocationsValidation.code,
+      });
+    }
+    const servicesValidation = await validateServicesConsistency(tx, {
+      agencyId: ctx.auth.id_agency,
+      groupId: ctx.group.id_travel_group,
+      departureId: existing.travel_group_departure_id,
+      operatorId: nextOperatorId,
+      serviceRefs,
+    });
+    if (!servicesValidation.ok) {
+      throw new GroupFinanceRequestError({
+        status: 400,
+        message: servicesValidation.message,
+        code: servicesValidation.code,
+      });
+    }
   }
 
-  if (payments.length > 0) {
+  const rewritesPaymentLines =
+    hasPayments ||
+    (storedPayments.length > 0 &&
+      (amountChanged ||
+        hasOwn(body, "currency") ||
+        hasOwn(body, "payment_method") ||
+        hasOwn(body, "account")));
+  if (rewritesPaymentLines && payments.length > 0) {
     data.currency = effectiveCurrency;
-    data.amount = toDecimal(effectiveAmountValue).toDecimalPlaces(2);
+    data.amount = effectiveAmount;
     data.payment_method = payments[0].payment_method;
     data.account = payments[0].account ?? null;
-    touched = true;
   }
 
-  const hasExcessAction = hasOwn(body, "excess_action");
-  const hasMissingAction = hasOwn(body, "excess_missing_account_action");
   const excessAction = hasExcessAction
     ? normalizeGroupOperatorExcessAction(body.excess_action)
     : undefined;
   if (hasExcessAction && excessAction === undefined) {
-    return groupApiError(res, 400, "excess_action inválido.", {
+    throw new GroupFinanceRequestError({
+      status: 400,
+      message: "excess_action inválido.",
       code: "GROUP_FINANCE_EXCESS_ACTION_INVALID",
     });
   }
@@ -878,19 +802,17 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
     ? normalizeGroupOperatorMissingAction(body.excess_missing_account_action)
     : undefined;
   if (hasMissingAction && missingAction === undefined) {
-    return groupApiError(
-      res,
-      400,
-      "excess_missing_account_action inválido.",
-      {
-        code: "GROUP_FINANCE_EXCESS_MISSING_ACTION_INVALID",
-      },
-    );
+    throw new GroupFinanceRequestError({
+      status: 400,
+      message: "excess_missing_account_action inválido.",
+      code: "GROUP_FINANCE_EXCESS_MISSING_ACTION_INVALID",
+    });
   }
 
   if (
     hasAllocations ||
-    hasPayments ||
+    rewritesPaymentLines ||
+    hasFee ||
     hasExcessAction ||
     hasMissingAction ||
     hasOwn(body, "base_amount") ||
@@ -902,14 +824,12 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
     payloadObject.source = "groups-finance";
     payloadObject.allocations = allocations;
     payloadObject.payments = payments;
-    payloadObject.payment_fee_amount = payments.reduce(
-      (sum, line) => sum + (line.fee_amount || 0),
-      0,
-    );
-    payloadObject.excess_action =
-      excessAction ?? payloadObject.excess_action ?? "carry";
-    payloadObject.excess_missing_account_action =
-      missingAction ?? payloadObject.excess_missing_account_action ?? "carry";
+    if (rewritesPaymentLines || hasFee) {
+      payloadObject.payment_fee_amount = effectivePaymentFeeAmount;
+    }
+    if (hasExcessAction) payloadObject.excess_action = excessAction ?? "carry";
+    if (hasMissingAction)
+      payloadObject.excess_missing_account_action = missingAction ?? "carry";
     payloadObject.base_amount = hasOwn(body, "base_amount")
       ? data.base_amount == null
         ? null
@@ -918,7 +838,7 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
         ? null
         : toAmountNumber(existing.base_amount);
     payloadObject.base_currency = hasOwn(body, "base_currency")
-      ? data.base_currency ?? null
+      ? (data.base_currency ?? null)
       : existing.base_currency;
     payloadObject.counter_amount = hasOwn(body, "counter_amount")
       ? data.counter_amount == null
@@ -928,14 +848,19 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
         ? null
         : toAmountNumber(existing.counter_amount);
     payloadObject.counter_currency = hasOwn(body, "counter_currency")
-      ? data.counter_currency ?? null
+      ? (data.counter_currency ?? null)
       : existing.counter_currency;
-    data.service_refs = serviceRefs;
+    if (hasAllocations) data.service_refs = serviceRefs;
     touched = true;
   }
 
-  if (!touched) {
-    return groupApiError(res, 400, "No hay cambios para guardar.", {
+  if (reconcile) {
+    data.excess_managed = true;
+  }
+  if (!touched && !reconcile) {
+    throw new GroupFinanceRequestError({
+      status: 400,
+      message: "No hay cambios para guardar.",
       code: "GROUP_FINANCE_OPERATOR_PAYMENT_PATCH_EMPTY",
     });
   }
@@ -943,17 +868,20 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
   if (payloadTouched) {
     data.payload = payloadObject as Prisma.InputJsonValue;
   }
-
-  await prisma.travelGroupOperatorPayment.update({
-    where: { id_travel_group_operator_payment: paymentId },
+  return tx.travelGroupOperatorPayment.update({
+    where: {
+      id_travel_group_operator_payment:
+        existing.id_travel_group_operator_payment,
+    },
     data,
   });
-
-  return res.status(200).json({ success: true });
 }
 
-async function handleDelete(req: NextApiRequest, res: NextApiResponse) {
-  const ctx = await requireGroupFinanceContext(req, res, { write: true });
+async function handleMutation(req: NextApiRequest, res: NextApiResponse) {
+  const ctx = await requireGroupFinanceContext(req, res, {
+    write: true,
+    operation: "operator_payments",
+  });
   if (!ctx) return;
 
   const paymentId = parseOptionalPositiveInt(
@@ -962,42 +890,87 @@ async function handleDelete(req: NextApiRequest, res: NextApiResponse) {
       : req.query.paymentId,
   );
   if (!paymentId) {
+    return groupApiError(res, 400, "El identificador del pago es inválido.", {
+      code: "GROUP_FINANCE_OPERATOR_PAYMENT_ID_INVALID",
+    });
+  }
+
+  const deleting = req.method === "DELETE";
+  if (
+    !deleting &&
+    (!req.body || typeof req.body !== "object" || Array.isArray(req.body))
+  ) {
+    return groupApiError(res, 400, "Body inválido o vacío.", {
+      code: "GROUP_FINANCE_BODY_INVALID",
+    });
+  }
+
+  try {
+    const result = await prisma.$transaction(async (tx) => {
+      const existing = await lockPayment(
+        tx,
+        ctx.auth.id_agency,
+        ctx.group.id_travel_group,
+        paymentId,
+      );
+      if (deleting) {
+        await syncGroupOperatorPaymentExcess(tx, {
+          auth: ctx.auth,
+          payment: existing,
+          deleting,
+        });
+        await tx.travelGroupOperatorPayment.delete({
+          where: { id_travel_group_operator_payment: paymentId },
+        });
+        return null;
+      }
+      const body = req.body as Record<string, unknown>;
+      const payment = await updatePayment(tx, ctx, existing, body);
+      const creditedAmount = await syncGroupOperatorPaymentExcess(tx, {
+        auth: ctx.auth,
+        payment,
+        previousPayment: existing,
+        reconcile: body.reconcile_excess === true,
+      });
+      return {
+        success: true,
+        excess: describeGroupOperatorPaymentExcess(payment, creditedAmount),
+      };
+    });
+    if (deleting) return res.status(204).end();
+    return res.status(200).json(result);
+  } catch (error) {
+    if (isGroupFinanceRequestError(error)) {
+      return groupApiError(res, error.status, error.message, {
+        code: error.code,
+        solution: error.solution,
+      });
+    }
+    console.error(`[groups][finance][operator-payments][${req.method}]`, error);
     return groupApiError(
       res,
-      400,
-      "El identificador del pago es inválido.",
+      500,
+      "No pudimos guardar el cambio en el pago al operador.",
       {
-        code: "GROUP_FINANCE_OPERATOR_PAYMENT_ID_INVALID",
+        code: "GROUP_FINANCE_OPERATOR_PAYMENT_MUTATION_ERROR",
+        solution: "Reintentá en unos segundos.",
       },
     );
   }
-
-  const deleted = await prisma.travelGroupOperatorPayment.deleteMany({
-    where: {
-      id_travel_group_operator_payment: paymentId,
-      id_agency: ctx.auth.id_agency,
-      travel_group_id: ctx.group.id_travel_group,
-    },
-  });
-  if (deleted.count === 0) {
-    return groupApiError(
-      res,
-      404,
-      "No encontramos ese pago de operador en la grupal.",
-      {
-        code: "GROUP_FINANCE_OPERATOR_PAYMENT_NOT_FOUND",
-      },
-    );
-  }
-
-  return res.status(204).end();
 }
 
-export default async function handler(req: NextApiRequest, res: NextApiResponse) {
+export default async function handler(
+  req: NextApiRequest,
+  res: NextApiResponse,
+) {
   if (req.method === "GET") return handleGet(req, res);
-  if (req.method === "PUT") return handlePut(req, res);
-  if (req.method === "PATCH") return handlePatch(req, res);
-  if (req.method === "DELETE") return handleDelete(req, res);
+  if (
+    req.method === "PUT" ||
+    req.method === "PATCH" ||
+    req.method === "DELETE"
+  ) {
+    return handleMutation(req, res);
+  }
   res.setHeader("Allow", ["GET", "PUT", "PATCH", "DELETE"]);
   return res.status(405).end(`Method ${req.method} Not Allowed`);
 }

@@ -9,7 +9,7 @@ import {
 } from "@/lib/groups/financeShared";
 
 async function handleDelete(req: NextApiRequest, res: NextApiResponse) {
-  const ctx = await requireGroupFinanceContext(req, res, { write: true });
+  const ctx = await requireGroupFinanceContext(req, res, { write: true, operation: "payment_plans" });
   if (!ctx) return;
 
   const paymentId = parseOptionalPositiveInt(

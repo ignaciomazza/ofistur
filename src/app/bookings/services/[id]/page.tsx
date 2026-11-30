@@ -1,5 +1,6 @@
 // src/app/bookings/services/[id]/page.tsx
 "use client";
+import { createInvoiceRequestKey, readStoredInvoiceRequestKey, storeInvoiceRequestKey } from "@/utils/invoiceRequestKey";
 
 import { useState, useEffect, useCallback, useRef } from "react";
 import { useParams } from "next/navigation";
@@ -94,36 +95,6 @@ function normalizeIdList(value: unknown): number[] {
   return out;
 }
 
-function createInvoiceRequestKey(): string {
-  if (typeof globalThis.crypto?.randomUUID === "function") {
-    return globalThis.crypto.randomUUID();
-  }
-  return `invoice-${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random()
-    .toString(36)
-    .slice(2)}`;
-}
-
-function invoiceRequestStorageKey(bookingId: number): string {
-  return `ofistur:invoice-request:${bookingId}`;
-}
-
-function readStoredInvoiceRequestKey(bookingId: number): string | null {
-  try {
-    return window.localStorage.getItem(invoiceRequestStorageKey(bookingId));
-  } catch {
-    return null;
-  }
-}
-
-function storeInvoiceRequestKey(bookingId: number, value: string | null): void {
-  try {
-    const key = invoiceRequestStorageKey(bookingId);
-    if (value) window.localStorage.setItem(key, value);
-    else window.localStorage.removeItem(key);
-  } catch {
-    // El estado durable del servidor sigue protegiendo el intento actual.
-  }
-}
 
 function normalizeCurrencyCode(value: unknown): string {
   const code = String(value ?? "")

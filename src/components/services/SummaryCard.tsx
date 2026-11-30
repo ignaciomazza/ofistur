@@ -18,6 +18,12 @@ import Spinner from "@/components/Spinner";
 import { computeBillingAdjustments } from "@/utils/billingAdjustments";
 import { getGrossIncomeTaxAmountFromBillingOverride } from "@/utils/billingOverride";
 import { resolveCommissionForContext } from "@/utils/commissionOverrides";
+import { COMMISSION_BASIS_LABELS } from "@/types/commission";
+import {
+  calculateBookingCommissionAmounts,
+  calculateServiceCommissionAmounts,
+  selectCommissionBase,
+} from "@/lib/earnings/commissionMath";
 
 /* ===== Tipos ===== */
 interface Totals {
@@ -649,7 +655,7 @@ export default function SummaryCard({
             const fallbackPct = Number.isFinite(json.ownerPct)
               ? Number(json.ownerPct)
               : 100;
-            setRule({ sellerPct: fallbackPct, leaders: [] });
+            setRule({ basis: "PROFIT", sellerPct: fallbackPct, leaders: [] });
           }
           setCommissionCustom(json.custom ?? null);
           setApiCommissionBaseByCurrency(
@@ -1587,38 +1593,35 @@ export default function SummaryCard({
     if (!exists) setCommissionScopeServiceId(serviceOptions[0].id);
   }, [commissionScopeServiceId, serviceOptions]);
 
-  /** ====== cálculo local de comisión base por moneda (fallback) ====== */
+  const commissionBasis = rule?.basis ?? "PROFIT";
   const localCommissionBaseByCurrency = useMemo(() => {
     if (bookingSaleMode) {
       const out: Record<string, number> = {};
       for (const [cur, sale] of Object.entries(saleTotalsByCurrency)) {
         const cost = costTotalsByCurrency[cur] || 0;
         const taxes = taxTotalsByCurrency[cur] || 0;
-        const commissionBeforeFee = sale - cost - taxes;
         const fee = sale * (Number.isFinite(transferPct) ? transferPct : 0.024);
         const adjustments = bookingAdjustmentsByCurrency[cur]?.total || 0;
         const iibb = grossIncomeTaxByCurrency[cur] || 0;
-        out[cur] = Math.max(commissionBeforeFee - fee - adjustments - iibb, 0);
+        const amounts = calculateBookingCommissionAmounts({
+          sale, cost, taxes, fee, adjustments, grossIncomeTax: iibb,
+        });
+        out[cur] = selectCommissionBase(commissionBasis, amounts);
       }
       return out;
     }
 
     return services.reduce<Record<string, number>>((acc, raw) => {
-      const s = raw as ServiceWithCalcs;
-      const cur = normalizeCurrencyCode(s.currency || "ARS");
-      const sale = toNum(s.sale_price);
-      const dbCommission = toNum(s.totalCommissionWithoutVAT);
-      const fee = sale * (Number.isFinite(transferPct) ? transferPct : 0.024);
-      const extraCosts = toNum((s as ServiceWithCalcs).extra_costs_amount);
-      const extraTaxes = toNum((s as ServiceWithCalcs).extra_taxes_amount);
-      const adjustments = extraCosts + extraTaxes;
-      const base = Math.max(dbCommission - fee - adjustments, 0);
+      const cur = normalizeCurrencyCode(raw.currency || "ARS");
+      const amounts = calculateServiceCommissionAmounts(raw, transferPct);
+      const base = selectCommissionBase(commissionBasis, amounts);
       acc[cur] = (acc[cur] || 0) + base;
       return acc;
     }, {});
   }, [
     bookingAdjustmentsByCurrency,
     bookingSaleMode,
+    commissionBasis,
     costTotalsByCurrency,
     grossIncomeTaxByCurrency,
     saleTotalsByCurrency,
@@ -1629,10 +1632,11 @@ export default function SummaryCard({
 
   /** ====== Derivados para UI ====== */
   const commissionBaseFor = (cur: string) =>
-    apiCommissionBaseByCurrency[cur] ?? localCommissionBaseByCurrency[cur] ?? 0;
+    apiCommissionBaseByCurrency[cur] ??
+    (rule ? null : (localCommissionBaseByCurrency[cur] ?? 0));
 
   const baseRule = useMemo<CommissionRule>(
-    () => rule ?? { sellerPct: 100, leaders: [] },
+    () => rule ?? { basis: "PROFIT", sellerPct: 100, leaders: [] },
     [rule],
   );
   const forcedSellerPct = Number.isFinite(ownerPctOverride as number)
@@ -1645,6 +1649,7 @@ export default function SummaryCard({
     if (apiSellerEarningsByCurrency[cur] != null)
       return apiSellerEarningsByCurrency[cur];
     const base = commissionBaseFor(cur);
+    if (base == null) return null;
     const pct = forcedSellerPct ?? baseRule.sellerPct;
     return base * (pct / 100);
   };
@@ -2073,8 +2078,7 @@ export default function SummaryCard({
                 code,
               );
 
-          // Comisión base + ganancia del vendedor (preferimos API, sino fallback)
-          const netCommission = commissionBaseFor(code);
+          const commissionBase = commissionBaseFor(code);
           const myEarning = sellerEarningFor(code);
 
           return (
@@ -2201,18 +2205,20 @@ export default function SummaryCard({
                   <div className="flex flex-wrap justify-between gap-3 p-3">
                     <div>
                       <p className="text-sm opacity-70">
-                        Total Comisión neta (Costos Bancarios, ajustes e IIBB)
+                        {commissionReady
+                          ? `Base de comisión · ${COMMISSION_BASIS_LABELS[commissionBasis]}`
+                          : "Ganancia neta"}
                       </p>
                       <p className="text-lg font-semibold tabular-nums">
-                        {fmt(netCommission, code)}
+                        {commissionBase == null ? "—" : fmt(commissionBase, code)}
                       </p>
                     </div>
                     <div>
-                      {commissionReady ? (
+                      {commissionReady && myEarning != null ? (
                         <>
                           <div className="flex items-center justify-end gap-2 text-sm opacity-70">
                             <span>
-                              Ganancia del vendedor (
+                              Comisión del vendedor (
                               {sellerPctLabelForCurrency(code)})
                             </span>
                             {canEditCommission && (

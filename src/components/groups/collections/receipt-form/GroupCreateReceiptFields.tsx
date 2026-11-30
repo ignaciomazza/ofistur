@@ -60,14 +60,17 @@ const sanitizePercentInput = (raw: string): string => {
   }
 
   const intPart = cleaned.slice(0, sepIndex).replace(/[^\d]/g, "") || "0";
-  const decPart = cleaned.slice(sepIndex + 1).replace(/[^\d]/g, "").slice(0, 2);
+  const decPart = cleaned
+    .slice(sepIndex + 1)
+    .replace(/[^\d]/g, "")
+    .slice(0, 2);
   return decPart ? `${intPart},${decPart}` : intPart;
 };
 
 export default function GroupCreateReceiptFields(props: {
   token: string | null;
 
-  creditMethodId: number;
+  isCreditMethod: (methodId: number | null) => boolean;
   issueDate: string;
   setIssueDate: (v: string) => void;
 
@@ -160,11 +163,12 @@ export default function GroupCreateReceiptFields(props: {
   counterCurrency: string;
   setCounterCurrency: (v: string) => void;
 
+  serviceAllocationSection?: React.ReactNode;
   errors: Record<string, string>;
 }) {
   const {
     token,
-    creditMethodId,
+    isCreditMethod,
     issueDate,
     setIssueDate,
 
@@ -347,16 +351,26 @@ export default function GroupCreateReceiptFields(props: {
               (m) => m.id_method === line.payment_method_id,
             );
 
-            const isCredit =
-              line.payment_method_id != null &&
-              Number(line.payment_method_id) === Number(creditMethodId);
+            const isCredit = isCreditMethod(line.payment_method_id);
 
             const requiresAcc = !!method?.requires_account;
 
+            const lineCurrencyForCredit = (
+              line.payment_currency || effectiveCurrency
+            ).toUpperCase();
             const creditAccounts =
               line.operator_id != null
-                ? creditAccountsByOperator[line.operator_id] || []
+                ? (creditAccountsByOperator[line.operator_id] || []).filter(
+                    (account) => account.currency === lineCurrencyForCredit,
+                  )
                 : [];
+            if (line.credit_account_id && !creditAccounts.some((account) => account.id_credit_account === line.credit_account_id)) {
+              creditAccounts.unshift({
+                id_credit_account: line.credit_account_id,
+                name: `Cuenta Nº ${line.credit_account_id} (del recibo)`,
+                currency: lineCurrencyForCredit,
+              });
+            }
             const loadingCredit =
               line.operator_id != null
                 ? !!loadingCreditAccountsByOperator[line.operator_id]
@@ -364,9 +378,6 @@ export default function GroupCreateReceiptFields(props: {
             const filteredAccountsForLine = getFilteredAccountsByCurrency(
               line.payment_currency || effectiveCurrency,
             );
-            const lineCurrencyForCredit = (
-              line.payment_currency || effectiveCurrency
-            ).toUpperCase();
 
             const selectedCreditAccount = creditAccounts.find(
               (a) => a.id_credit_account === line.credit_account_id,
@@ -468,7 +479,10 @@ export default function GroupCreateReceiptFields(props: {
                             operators={operators}
                             valueId={line.operator_id ?? null}
                             onSelect={(operator) =>
-                              setPaymentLineOperator(line.key, operator.id_operator)
+                              setPaymentLineOperator(
+                                line.key,
+                                operator.id_operator,
+                              )
                             }
                             onClear={() =>
                               setPaymentLineOperator(line.key, null)
@@ -489,7 +503,8 @@ export default function GroupCreateReceiptFields(props: {
 
                         <div>
                           <label className="ml-1 block text-sm font-medium text-slate-900 dark:text-slate-100">
-                            Cuenta crédito <span className="text-rose-600">*</span>
+                            Cuenta crédito{" "}
+                            <span className="text-rose-600">*</span>
                           </label>
 
                           {loadingCredit ? (
@@ -616,7 +631,10 @@ export default function GroupCreateReceiptFields(props: {
                         {currencies
                           .filter((c) => c.enabled)
                           .map((c) => (
-                            <option key={`${line.key}-${c.code}`} value={c.code}>
+                            <option
+                              key={`${line.key}-${c.code}`}
+                              value={c.code}
+                            >
                               {c.code} {c.name ? `— ${c.name}` : ""}
                             </option>
                           ))}
@@ -690,7 +708,9 @@ export default function GroupCreateReceiptFields(props: {
                         );
                         setPaymentLineFeeValue(line.key, nextValue);
                       }}
-                      placeholder={line.fee_mode === "PERCENT" ? "Ej: 5" : "0,00"}
+                      placeholder={
+                        line.fee_mode === "PERCENT" ? "Ej: 5" : "0,00"
+                      }
                       className={inputBase}
                       disabled={line.fee_mode === "NONE"}
                     />
@@ -778,7 +798,11 @@ export default function GroupCreateReceiptFields(props: {
               <div className="mt-2 grid gap-1 text-[11px]">
                 <div>
                   <span className="font-medium">Recibo (PDF):</span>{" "}
-                  {fmtMaybe(baseAmount, baseNum, baseCurrency || lockedCurrency)}
+                  {fmtMaybe(
+                    baseAmount,
+                    baseNum,
+                    baseCurrency || lockedCurrency,
+                  )}
                 </div>
                 <div>
                   <span className="font-medium">
@@ -912,6 +936,7 @@ export default function GroupCreateReceiptFields(props: {
         )}
       </Section>
 
+      {props.serviceAllocationSection}
       <Section
         title="Detalle para PDF"
         desc="Texto visible en el recibo. Si no escribís nada, se autogenera."
