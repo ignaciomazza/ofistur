@@ -45,7 +45,7 @@ export function resolveWebsitePilot(
     (env.NODE_ENV === "test" ||
       (env.NODE_ENV === "development" && websiteLocalUploadsEnabled(env)));
   if (!local) return { kind: "closed" };
-  if (override === undefined) return { kind: "local" };
+  if (override === undefined || override === "") return { kind: "local" };
 
   const agencyId = Number(override);
   return /^[1-9]\d*$/.test(override) && agencyId <= 2_147_483_647

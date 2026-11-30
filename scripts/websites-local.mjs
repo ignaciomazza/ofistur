@@ -71,6 +71,8 @@ export function localWebsiteEnvironment(
     NODE_ENV: "development",
     OFISTUR_WEBSITES_LOCAL_BUILD: "1",
     OFISTUR_WEBSITES_ISOLATED_LAB: isolated ? "1" : "0",
+    OFISTUR_WEBSITES_PILOT_AGENCY_ID:
+      shellEnv.OFISTUR_WEBSITES_PILOT_AGENCY_ID ?? "",
     OFISTUR_WEBSITES_DOMAIN_LOCAL_PORT: String(port),
     OFISTUR_WEBSITES_LOCAL_DNS_PORT: dnsPort,
     WEBSITES_BACKOFFICE_HOSTS: "127.0.0.1,localhost",

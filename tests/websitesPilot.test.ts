@@ -35,6 +35,12 @@ describe("website pilot scope", () => {
     expect(
       resolveWebsitePilot({
         ...markedLabEnvironment,
+        OFISTUR_WEBSITES_PILOT_AGENCY_ID: "",
+      }),
+    ).toEqual({ kind: "local" });
+    expect(
+      resolveWebsitePilot({
+        ...markedLabEnvironment,
         DATABASE_URL: "postgresql://fixture@127.0.0.1:5432/another_db",
       }),
     ).toEqual({ kind: "closed" });
