@@ -3,6 +3,8 @@ import {
   getEventDetails,
   getEventLink,
   getEventsForDay,
+  getMonthGridEvents,
+  getTripActivityByDay,
   normalizeCalendarEvent,
   type CalendarEvent,
 } from "@/app/calendar/dayEvents";
@@ -63,6 +65,74 @@ describe("eventos del día del calendario", () => {
     expect(getEventsForDay([event, service], "2026-11-26")).toEqual([service]);
     expect(getEventsForDay([service], "2026-11-27")).toEqual([]);
     expect(normalizeCalendarEvent({ ...service, start: null })).toBeNull();
+  });
+
+  it("muestra reservas, servicios y grupales solo en su salida mensual y conserva su duración en el detalle", () => {
+    const service = normalizeCalendarEvent({
+      id: "s-9",
+      title: "Servicio entre meses",
+      start: "2026-11-30T00:00:00.000Z",
+      extendedProps: { returnDate: "2026-12-03T03:00:00.000Z" },
+    })!;
+    const events = [booking, group, service, note];
+    const monthly = getMonthGridEvents(events);
+
+    for (const [index, event] of [booking, group, service].entries()) {
+      expect(monthly[index]).toEqual({ ...event, end: undefined });
+      expect(getEventsForDay(monthly, event.start)).toContain(monthly[index]);
+    }
+    expect(monthly[3]).toBe(note);
+    expect(getEventsForDay(monthly, "2026-12-03")).toEqual([]);
+    expect(getEventsForDay(events, "2026-12-03")).toEqual([service]);
+  });
+
+  it("cuenta cada salida y cada viaje en curso durante los días visibles, incluido el regreso", () => {
+    const services = ["s-7", "s-8"].map(
+      (id) =>
+        normalizeCalendarEvent({
+          id,
+          title: "Mismo titular",
+          start: "2026-11-28",
+          extendedProps: { bookingId: 12, returnDate: "2026-11-29" },
+        })!,
+    );
+    const dayTrip = normalizeCalendarEvent({
+      id: "b-10",
+      title: "Salida y regreso en el día",
+      start: "2026-11-29",
+      extendedProps: { returnDate: "2026-11-29" },
+    })!;
+
+    expect(
+      getTripActivityByDay(
+        [booking, group, note, dayTrip, ...services],
+        "2026-11-25",
+        "2026-12-01",
+      ),
+    ).toEqual(
+      new Map([
+        ["2026-11-25", { departures: 1, ongoing: 0 }],
+        ["2026-11-26", { departures: 1, ongoing: 1 }],
+        ["2026-11-27", { departures: 0, ongoing: 2 }],
+        ["2026-11-28", { departures: 2, ongoing: 1 }],
+        ["2026-11-29", { departures: 1, ongoing: 2 }],
+      ]),
+    );
+  });
+
+  it("limita el recuento al mes incluso con viajes muy largos y fines exclusivos en sus límites", () => {
+    const events: CalendarEvent[] = [
+      { ...booking, start: "2000-01-01", end: "9999-01-01" },
+      { ...group, end: "2026-12-01" },
+      { ...booking, start: "2027-01-01", end: "2027-01-02" },
+    ];
+    const activity = getTripActivityByDay(events, "2026-12-01", "2027-01-01");
+
+    expect(activity.size).toBe(31);
+    expect(activity.get("2026-12-01")).toEqual({ departures: 0, ongoing: 1 });
+    expect(activity.get("2026-12-31")).toEqual({ departures: 0, ongoing: 1 });
+    expect(activity.has("2026-11-30")).toBe(false);
+    expect(activity.has("2027-01-01")).toBe(false);
   });
 
   it("reutiliza los destinos de grilla y no inventa IDs de reserva para vencimientos o servicios", () => {

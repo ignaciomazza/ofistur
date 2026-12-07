@@ -91,6 +91,63 @@ export function normalizeCalendarEvent(
   };
 }
 
+export function getMonthGridEvents(events: CalendarEvent[]): CalendarEvent[] {
+  return events.map((event) => {
+    if (!event.end) return event;
+    const kind = getEventKind(event);
+    return kind === "booking" || kind === "service"
+      ? { ...event, end: undefined }
+      : event;
+  });
+}
+
+export function getTripActivityByDay(
+  events: CalendarEvent[],
+  start: string,
+  end: string,
+) {
+  const departures = new Map<string, number>();
+  const ongoingChanges = new Map<string, number>();
+  const addOngoingChange = (date: string, change: number) => {
+    ongoingChanges.set(date, (ongoingChanges.get(date) ?? 0) + change);
+  };
+
+  for (const event of events) {
+    if (event.start >= end || (event.end ?? event.start) < start) continue;
+    const kind = getEventKind(event);
+    if (kind !== "booking" && kind !== "service") continue;
+
+    if (event.start >= start) {
+      departures.set(event.start, (departures.get(event.start) ?? 0) + 1);
+    }
+
+    if (!event.end || event.end <= start) continue;
+    const firstOngoing =
+      event.start < start ? start : addDaysToDateKey(event.start, 1);
+    if (!firstOngoing || firstOngoing >= event.end || firstOngoing >= end)
+      continue;
+
+    // Sweep just the visible dates, even for events that span many months.
+    addOngoingChange(firstOngoing, 1);
+    if (event.end < end) addOngoingChange(event.end, -1);
+  }
+
+  const activity = new Map<string, { departures: number; ongoing: number }>();
+  let ongoing = 0;
+  for (
+    let date: string | null = start;
+    date && date < end;
+    date = addDaysToDateKey(date, 1)
+  ) {
+    ongoing += ongoingChanges.get(date) ?? 0;
+    const departureCount = departures.get(date) ?? 0;
+    if (departureCount || ongoing) {
+      activity.set(date, { departures: departureCount, ongoing });
+    }
+  }
+  return activity;
+}
+
 export function getEventsForDay(events: CalendarEvent[], date: string) {
   return events
     .filter(

@@ -87,6 +87,23 @@ body {
     background-color: rgba(255, 255, 255, 0.1) !important;
   }
 
+  .fc .fc-daygrid-day.calendar-day-selected:not(.fc-day-today) {
+    background-color: rgb(14 165 233 / 0.055);
+  }
+
+  .dark .fc .fc-daygrid-day.calendar-day-selected:not(.fc-day-today) {
+    background-color: rgb(56 189 248 / 0.08);
+  }
+
+  .fc .fc-daygrid-day.calendar-day-selected .calendar-day-numeral {
+    background-color: #154a5b;
+    color: #f8fcff;
+  }
+
+  .dark .fc .fc-daygrid-day.calendar-day-selected .calendar-day-numeral {
+    background-color: #2f7584;
+  }
+
   .fc .fc-scrollgrid thead .fc-col-header-cell {
     border: none !important;
     background: transparent !important;

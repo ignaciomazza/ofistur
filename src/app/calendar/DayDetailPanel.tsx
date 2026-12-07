@@ -20,31 +20,58 @@ const eventKinds = {
 const actionClass =
   "inline-flex min-h-9 items-center gap-1 rounded-md text-sm font-semibold text-sky-800 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600 dark:text-sky-200";
 
+const daySteps = [
+  { offset: -1, label: "Día anterior", path: "m15 6-6 6 6 6" },
+  { offset: 1, label: "Día siguiente", path: "m9 6 6 6-6 6" },
+] as const;
+
 type Props = {
-  date: string;
+  day: {
+    date: string;
+    presentation: "inline" | "interactive";
+    focusRequest: object | null;
+  };
   events: CalendarEvent[];
+  selectedEventId?: string;
   loading: boolean;
   failed: boolean;
   canOpenPaymentPlans: boolean;
   canOpenOperatorPayments: boolean;
   onClose: () => void;
+  onMoveDay: (offset: -1 | 1) => void;
   onOpenNote: (event: CalendarEvent) => void;
   onCreateNote?: () => void;
 };
 
 export default function DayDetailPanel({
-  date,
+  day,
   events,
+  selectedEventId,
   loading,
   failed,
   canOpenPaymentPlans,
   canOpenOperatorPayments,
   onClose,
+  onMoveDay,
   onOpenNote,
   onCreateNote,
 }: Props) {
+  const { date, presentation, focusRequest } = day;
+  const inline = presentation === "inline";
   const dialogRef = useRef<HTMLDialogElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
+  const selectedHeadingRef = useRef<HTMLHeadingElement>(null);
+  const selectedIndex = events.findIndex(
+    (event) => event.id === selectedEventId,
+  );
+  const orderedEvents =
+    selectedIndex > 0
+      ? [
+          events[selectedIndex],
+          ...events.slice(0, selectedIndex),
+          ...events.slice(selectedIndex + 1),
+        ]
+      : events;
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -52,30 +79,47 @@ export default function DayDetailPanel({
     const desktop = window.matchMedia("(min-width: 1280px)");
 
     const updatePresentation = () => {
+      const modal = !inline && !desktop.matches;
+      if (dialog.open && dialog.matches(":modal") === modal) return;
+      const active = document.activeElement;
+      const focusedControl =
+        active instanceof HTMLElement && dialog.contains(active) ? active : null;
       if (dialog.open) dialog.close();
-      if (desktop.matches) {
-        dialog.show();
-      } else {
+      if (modal) {
         dialog.showModal();
+      } else {
+        dialog.open = true;
       }
+      focusedControl?.focus({ preventScroll: true });
     };
 
     updatePresentation();
     desktop.addEventListener("change", updatePresentation);
     return () => {
       desktop.removeEventListener("change", updatePresentation);
-      dialog.close();
+      if (dialog.matches(":modal")) dialog.close();
     };
-  }, []);
+  }, [inline]);
 
   useEffect(() => {
-    closeRef.current?.focus({ preventScroll: true });
-  }, [date]);
+    const dialog = dialogRef.current;
+    if (dialog) dialog.scrollTop = 0;
+  }, [date, focusRequest]);
+
+  useEffect(() => {
+    if (!focusRequest) return;
+    if (selectedHeadingRef.current) {
+      selectedHeadingRef.current.focus();
+    } else {
+      closeRef.current?.focus();
+    }
+  }, [focusRequest]);
 
   return (
     <dialog
       ref={dialogRef}
       id="calendar-day-detail"
+      open={inline || undefined}
       aria-labelledby="calendar-day-heading"
       onCancel={(event) => {
         event.preventDefault();
@@ -91,29 +135,48 @@ export default function DayDetailPanel({
         event.preventDefault();
         onClose();
       }}
-      className="fixed inset-y-0 left-auto right-0 m-0 h-dvh max-h-none w-[min(100%,25rem)] max-w-none overflow-y-auto overscroll-contain border-l border-sky-200 bg-sky-50 p-0 text-sky-950 shadow-xl backdrop:bg-slate-950/35 dark:border-white/10 dark:bg-slate-900 dark:text-sky-50 xl:static xl:h-auto xl:max-h-[min(48rem,calc(100dvh-3rem))] xl:w-full xl:self-start xl:rounded-3xl xl:border xl:shadow-sm"
+      className={`${inline ? "relative m-0 mt-4 max-h-[min(32rem,70dvh)] w-full rounded-3xl border shadow-sm" : "fixed inset-y-0 left-auto right-0 m-0 h-dvh max-h-none w-[min(100%,25rem)] border-l shadow-xl backdrop:bg-slate-950/35"} max-w-none overflow-y-auto overscroll-contain border-sky-200 bg-sky-50 p-0 text-sky-950 dark:border-white/10 dark:bg-slate-900 dark:text-sky-50 xl:absolute xl:inset-0 xl:mt-0 xl:size-full xl:max-h-none xl:rounded-3xl xl:border xl:shadow-sm`}
     >
-      <header className="sticky top-0 z-10 border-b border-sky-200/80 bg-sky-50 px-5 pb-4 pt-5 dark:border-white/10 dark:bg-slate-900">
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <p className="text-xs font-semibold uppercase tracking-wide text-sky-800 dark:text-sky-200">
+      <header className="sticky top-0 z-10 border-b border-sky-200/80 bg-sky-50 px-5 pb-4 pt-2 dark:border-white/10 dark:bg-slate-900">
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-x-2">
+            <p className="py-1 text-xs font-semibold uppercase tracking-wide text-sky-800 dark:text-sky-200">
               Detalle del día
             </p>
-            <h2
-              id="calendar-day-heading"
-              className="mt-1 text-lg font-semibold leading-snug first-letter:uppercase"
-            >
-              <time dateTime={date}>
-                {formatDateInBuenosAires(date, { dateStyle: "full" })}
-              </time>
-            </h2>
+            <div className="flex items-center">
+              {daySteps.map(({ offset, label, path }) => (
+                <button
+                  key={offset}
+                  type="button"
+                  aria-label={label}
+                  onClick={(event) => {
+                    event.currentTarget.focus({ preventScroll: true });
+                    onMoveDay(offset);
+                  }}
+                  className="grid size-10 place-items-center rounded-full text-sky-800 hover:bg-sky-100 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-sky-600 dark:text-sky-200 dark:hover:bg-white/10"
+                >
+                  <svg
+                    aria-hidden="true"
+                    className="size-4"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.75"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d={path} />
+                  </svg>
+                </button>
+              ))}
+            </div>
           </div>
           <button
             ref={closeRef}
             type="button"
             aria-label="Cerrar detalle del día"
             onClick={onClose}
-            className="-mr-2 -mt-2 grid size-11 shrink-0 place-items-center rounded-full text-sky-900 hover:bg-sky-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600 dark:text-sky-100 dark:hover:bg-white/10"
+            className="-mr-2 grid size-11 shrink-0 place-items-center rounded-full text-sky-900 hover:bg-sky-100 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-sky-600 dark:text-sky-100 dark:hover:bg-white/10"
           >
             <svg
               aria-hidden="true"
@@ -128,6 +191,16 @@ export default function DayDetailPanel({
             </svg>
           </button>
         </div>
+        <h2
+          id="calendar-day-heading"
+          aria-live="polite"
+          aria-atomic="true"
+          className="text-lg font-semibold leading-snug first-letter:uppercase"
+        >
+          <time dateTime={date}>
+            {formatDateInBuenosAires(date, { dateStyle: "full" })}
+          </time>
+        </h2>
         <div className="mt-3 flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
           <p
             role="status"
@@ -158,9 +231,10 @@ export default function DayDetailPanel({
             No hay eventos para esta fecha con los filtros actuales.
           </p>
         ) : (
-          <ul className="divide-y divide-sky-200/80 px-5 dark:divide-white/10">
-            {events.map((event) => {
+          <ul className="divide-y divide-sky-200/80 dark:divide-white/10">
+            {orderedEvents.map((event) => {
               const kind = getEventKind(event);
+              const isSelected = event.id === selectedEventId;
               const { label, color } = eventKinds[kind];
               const details = getEventDetails(event);
               const link = getEventLink(event);
@@ -172,7 +246,11 @@ export default function DayDetailPanel({
                   canOpenOperatorPayments);
 
               return (
-                <li key={event.id} className="py-4 [overflow-wrap:anywhere]">
+                <li
+                  key={event.id}
+                  data-selected={isSelected || undefined}
+                  className={`px-5 py-4 [overflow-wrap:anywhere] ${isSelected ? "bg-sky-100/70 dark:bg-sky-400/10" : ""}`}
+                >
                   <p className="flex items-center gap-2 text-xs font-medium text-sky-950/75 dark:text-sky-100/80">
                     <span
                       aria-hidden="true"
@@ -181,7 +259,13 @@ export default function DayDetailPanel({
                     {event.extendedProps?.origin === "groups" && "Grupal · "}
                     {label}
                   </p>
-                  <h3 className="mt-1 text-sm font-semibold">{event.title}</h3>
+                  <h3
+                    ref={isSelected ? selectedHeadingRef : undefined}
+                    tabIndex={isSelected ? -1 : undefined}
+                    className="mt-1 text-sm font-semibold"
+                  >
+                    {event.title}
+                  </h3>
                   {details.length > 0 && (
                     <dl className="mt-2 space-y-1 text-xs leading-relaxed">
                       {details.map(([name, value]) => (

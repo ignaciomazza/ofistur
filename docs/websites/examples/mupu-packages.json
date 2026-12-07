@@ -1,0 +1,185 @@
+{
+  "schemaVersion": 1,
+  "observedOn": "2026-10-29",
+  "timeZone": "America/Argentina/Buenos_Aires",
+  "sourceAgency": "Mupu Viajes",
+  "purpose": "Casos de definición basados en fichas públicas renderizadas en el navegador",
+  "notForAutomaticImport": true,
+  "notes": [
+    "La propuesta de borrador no cambia el estado de la ficha actualmente publicada en Mupu.",
+    "Los resúmenes son redacciones propuestas a partir de las fichas; no son copias del texto original.",
+    "Un importe o una fecha no visibles se conservan sin confirmar, hasta revisión editorial.",
+    "La presencia de una imagen en la ficha no crea por sí sola un recurso público de Ofistur.",
+    "El icono de avión y el régimen de comidas no prueban por sí solos su inclusión en una tarifa."
+  ],
+  "cases": [
+    {
+      "id": "mupu-public-iguazu",
+      "source": {
+        "pageUrl": "https://mupuviajes.com/viaje/AR-A/67afb3a9ba5b951c7ac40bdd",
+        "legacyRecordId": "67afb3a9ba5b951c7ac40bdd",
+        "legacyCategoryCode": "AR-A",
+        "destinationLabel": "Iguazú, Misiones, Argentina",
+        "minimumNights": 3,
+        "priceVisible": false,
+        "travelDatesVisible": false,
+        "primaryImageVisible": true,
+        "transportLabel": "Avión",
+        "mealPlanLabel": "Desayuno",
+        "explicitInclusions": ["accommodation", "transfers", "assistance"],
+        "itineraryOnRequest": true
+      },
+      "draftProposal": {
+        "status": "DRAFT",
+        "slugSuggestion": "iguazu",
+        "content": {
+          "title": "Iguazú",
+          "summary": "Propuesta para conocer Iguazú y su entorno natural, con estadía mínima y asesoramiento para definir el viaje.",
+          "description": null,
+          "geography": {
+            "state": "DEFINED",
+            "destinations": [{ "name": "Iguazú", "countryCode": "AR", "destinationId": null }]
+          },
+          "classification": {
+            "regionSlugs": ["argentina"],
+            "travelStyle": "UNSPECIFIED",
+            "collectionSlugs": []
+          },
+          "audienceLabel": null,
+          "coverAssetId": null,
+          "galleryAssetIds": [],
+          "duration": { "mode": "MINIMUM", "days": null, "nights": 3 },
+          "schedule": { "mode": "UNCONFIRMED" },
+          "pricing": { "mode": "UNCONFIRMED" },
+          "services": {
+            "transport": { "status": "UNKNOWN", "mode": "AIR", "detail": null },
+            "accommodation": { "status": "INCLUDED", "propertyName": null, "detail": null },
+            "meals": { "status": "UNKNOWN", "detail": "Desayuno" },
+            "transfers": { "status": "INCLUDED", "detail": null },
+            "assistance": { "status": "INCLUDED", "detail": null },
+            "activities": { "status": "ON_REQUEST", "detail": "Itinerario a consultar" }
+          },
+          "additionalInclusions": [],
+          "additionalExclusions": [],
+          "itinerary": [],
+          "conditions": null,
+          "contactPolicy": { "mode": "SITE_DEFAULT" },
+          "publication": { "startsAt": null, "endsAt": null }
+        }
+      },
+      "publicationBlockers": ["coverAssetId", "schedule.mode", "pricing.mode", "siteDefaultContact"],
+      "editorialReview": ["Confirmar alcance del transporte y del desayuno", "Revalidar las inclusiones antes de importar"]
+    },
+    {
+      "id": "mupu-public-tulum",
+      "source": {
+        "pageUrl": "https://mupuviajes.com/viaje/CA/67afb3a9ba5b951c7ac40be6",
+        "legacyRecordId": "67afb3a9ba5b951c7ac40be6",
+        "legacyCategoryCode": "CA",
+        "destinationLabel": "Tulum, México, Caribe",
+        "minimumNights": 4,
+        "priceVisible": false,
+        "travelDatesVisible": false,
+        "primaryImageVisible": true,
+        "transportLabel": "Avión",
+        "mealPlanLabel": "Desayuno",
+        "explicitInclusions": ["accommodation", "transfers", "assistance"],
+        "itineraryOnRequest": true
+      },
+      "draftProposal": {
+        "status": "DRAFT",
+        "slugSuggestion": "tulum",
+        "content": {
+          "title": "Tulum",
+          "summary": "Propuesta de viaje a Tulum para disfrutar del Caribe y conocer su entorno, con una estadía mínima.",
+          "description": null,
+          "geography": {
+            "state": "DEFINED",
+            "destinations": [{ "name": "Tulum", "countryCode": "MX", "destinationId": null }]
+          },
+          "classification": {
+            "regionSlugs": ["caribe"],
+            "travelStyle": "UNSPECIFIED",
+            "collectionSlugs": []
+          },
+          "audienceLabel": null,
+          "coverAssetId": null,
+          "galleryAssetIds": [],
+          "duration": { "mode": "MINIMUM", "days": null, "nights": 4 },
+          "schedule": { "mode": "UNCONFIRMED" },
+          "pricing": { "mode": "UNCONFIRMED" },
+          "services": {
+            "transport": { "status": "UNKNOWN", "mode": "AIR", "detail": null },
+            "accommodation": { "status": "INCLUDED", "propertyName": null, "detail": null },
+            "meals": { "status": "UNKNOWN", "detail": "Desayuno" },
+            "transfers": { "status": "INCLUDED", "detail": null },
+            "assistance": { "status": "INCLUDED", "detail": null },
+            "activities": { "status": "ON_REQUEST", "detail": "Itinerario a consultar" }
+          },
+          "additionalInclusions": [],
+          "additionalExclusions": [],
+          "itinerary": [],
+          "conditions": null,
+          "contactPolicy": { "mode": "SITE_DEFAULT" },
+          "publication": { "startsAt": null, "endsAt": null }
+        }
+      },
+      "publicationBlockers": ["coverAssetId", "schedule.mode", "pricing.mode", "siteDefaultContact"],
+      "editorialReview": ["No asignar moneda a partir de la región Caribe", "Confirmar alcance del transporte y del desayuno", "Revalidar las inclusiones antes de importar"]
+    },
+    {
+      "id": "mupu-public-x-ellas",
+      "source": {
+        "pageUrl": "https://mupuviajes.com/viaje/GR/67afb3a9ba5b951c7ac40bec",
+        "legacyRecordId": "67afb3a9ba5b951c7ac40bec",
+        "legacyCategoryCode": "GR",
+        "destinationLabel": "Salida de Mujeres",
+        "minimumNights": 5,
+        "priceVisible": false,
+        "travelDatesVisible": false,
+        "primaryImageVisible": true,
+        "transportLabel": "Avión",
+        "mealPlanLabel": "Consultar regimen",
+        "explicitInclusions": ["accommodation", "transfers", "assistance"],
+        "itineraryOnRequest": true
+      },
+      "draftProposal": {
+        "status": "DRAFT",
+        "slugSuggestion": "mupu-x-ellas",
+        "content": {
+          "title": "Mupu x Ellas",
+          "summary": "Propuesta grupal para mujeres, orientada a compartir experiencias de viaje y definir los detalles con el equipo de Mupu.",
+          "description": null,
+          "geography": { "state": "UNCONFIRMED", "destinations": [] },
+          "classification": {
+            "regionSlugs": [],
+            "travelStyle": "GROUP",
+            "collectionSlugs": []
+          },
+          "audienceLabel": "Mujeres",
+          "coverAssetId": null,
+          "galleryAssetIds": [],
+          "duration": { "mode": "MINIMUM", "days": null, "nights": 5 },
+          "schedule": { "mode": "UNCONFIRMED" },
+          "pricing": { "mode": "UNCONFIRMED" },
+          "services": {
+            "transport": { "status": "UNKNOWN", "mode": "AIR", "detail": null },
+            "accommodation": { "status": "INCLUDED", "propertyName": null, "detail": null },
+            "meals": { "status": "ON_REQUEST", "detail": null },
+            "transfers": { "status": "INCLUDED", "detail": null },
+            "assistance": { "status": "INCLUDED", "detail": null },
+            "activities": { "status": "ON_REQUEST", "detail": "Itinerario a consultar" }
+          },
+          "additionalInclusions": [],
+          "additionalExclusions": [],
+          "itinerary": [],
+          "conditions": null,
+          "contactPolicy": { "mode": "SITE_DEFAULT" },
+          "publication": { "startsAt": null, "endsAt": null }
+        }
+      },
+      "publicationBlockers": ["coverAssetId", "geography.state", "schedule.mode", "pricing.mode", "siteDefaultContact"],
+      "editorialReview": ["La etiqueta del destino describe el público, no una ubicación", "No usar el viaje histórico de abril de 2024 como salida actual", "Revalidar las inclusiones antes de importar"]
+    }
+  ]
+}

@@ -6,8 +6,9 @@ import type { OperationOrigin } from "@/lib/operationOrigin";
 import FullCalendar from "@fullcalendar/react";
 import type {
   DayCellContentArg,
-  EventApi,
+  EventClickArg,
   EventContentArg,
+  EventMountArg,
 } from "@fullcalendar/core";
 import dayGridPlugin from "@fullcalendar/daygrid";
 import interactionPlugin from "@fullcalendar/interaction";
@@ -21,6 +22,7 @@ import {
   addDaysToDateKey,
   formatDateInBuenosAires,
   formatDateOnlyInBuenosAires,
+  todayDateKeyInBuenosAires,
 } from "@/lib/buenosAiresDate";
 import DayDetailPanel from "./DayDetailPanel";
 import {
@@ -28,6 +30,8 @@ import {
   getEventKind,
   getEventLink,
   getEventsForDay,
+  getMonthGridEvents,
+  getTripActivityByDay,
   normalizeCalendarEvent,
   type CalendarEvent,
 } from "./dayEvents";
@@ -76,7 +80,30 @@ interface NoteModalData {
   creator: string;
 }
 
+type DaySelection = {
+  day: {
+    date: string;
+    control: HTMLElement | null;
+    presentation: "inline" | "interactive";
+    focusRequest: object | null;
+  };
+  trip?: { id: string; segmentDate: string; query: string | null };
+};
+
 const EMPTY_EVENTS: CalendarEvent[] = [];
+const MONTH_TRIPS_VIEWS = { dayGridMonth: { dayMaxEventRows: 3 } };
+const ONGOING_TRIP_DOT = "size-1.5 rounded-full bg-sky-700/75 dark:bg-sky-300/80";
+
+function getCalendarNow() {
+  const now = new Date();
+  const date = todayDateKeyInBuenosAires(now);
+  const time = formatDateInBuenosAires(now, {
+    timeStyle: "medium",
+    hourCycle: "h23",
+  });
+  // The day grid reads wall-clock values in its named timezone.
+  return `${date}T${time}`;
+}
 
 export default function CalendarPage() {
   const { token, role } = useAuth();
@@ -85,9 +112,15 @@ export default function CalendarPage() {
   const calendarGridRef = useRef<HTMLDivElement>(null);
   const previousPeriodRef = useRef<HTMLButtonElement>(null);
   const noteDialogRef = useRef<HTMLDialogElement>(null);
-  const [selectedDate, setSelectedDate] = useState<string | null>(null);
+  const initialDayOpened = useRef(false);
+  const [daySelection, setDaySelection] = useState<DaySelection | null>(null);
+  const selectedDate = daySelection?.day.date ?? null;
   const [calendarTitle, setCalendarTitle] = useState("");
   const [calendarYear, setCalendarYear] = useState("");
+  const [monthRange, setMonthRange] = useState<{
+    start: string;
+    end: string;
+  } | null>(null);
 
   const [profile, setProfile] = useState<User | null>(null);
   const [vendors, setVendors] = useState<User[]>([]);
@@ -498,10 +531,34 @@ export default function CalendarPage() {
   const eventsFailed =
     currentEventsResult?.failed ?? (!profile && profileFailed);
   const loadingEvents = !currentEventsResult && !eventsFailed;
+  const showTripDepartures =
+    calendarContext === "trips" && currentView === "dayGridMonth";
+  const gridEvents = useMemo(
+    () => (showTripDepartures ? getMonthGridEvents(events) : events),
+    [events, showTripDepartures],
+  );
+  const monthTripActivity = useMemo(
+    () =>
+      showTripDepartures && monthRange
+        ? getTripActivityByDay(events, monthRange.start, monthRange.end)
+        : null,
+    [events, monthRange, showTripDepartures],
+  );
   const dayEvents = useMemo(
     () => (selectedDate ? getEventsForDay(events, selectedDate) : EMPTY_EVENTS),
     [events, selectedDate],
   );
+  const selectedTrip = daySelection?.trip;
+  const selectedEventId =
+    selectedTrip?.query === eventsQuery ? selectedTrip.id : undefined;
+
+  useEffect(() => {
+    setDaySelection((selection) =>
+      selection?.trip && selection.trip.query !== eventsQuery
+        ? { day: selection.day }
+        : selection,
+    );
+  }, [eventsQuery]);
 
   const canOpenPaymentPlans = canAccessFinanceSection(
     effectiveRole,
@@ -568,13 +625,7 @@ export default function CalendarPage() {
     setCurrentView(view);
   };
 
-  const handleEventDidMount = ({
-    event,
-    el,
-  }: {
-    event: EventApi;
-    el: HTMLElement;
-  }) => {
+  const handleEventDidMount = ({ event, el }: EventMountArg) => {
     const kind = getEventKind(event);
     const props = event.extendedProps as CalendarEvent["extendedProps"];
     const amountLabel = formatEventAmount(props);
@@ -635,6 +686,21 @@ export default function CalendarPage() {
                     .join(" · ");
     el.setAttribute("title", tooltip);
     el.style.cursor = "pointer";
+    if (
+      calendarContext === "trips" &&
+      (kind === "booking" || kind === "service")
+    ) {
+      const label =
+        props?.origin === "groups"
+          ? "del grupal"
+          : kind === "service"
+            ? "del servicio"
+            : "de la reserva";
+      el.setAttribute("role", "button");
+      el.setAttribute("aria-haspopup", "dialog");
+      el.setAttribute("aria-label", `Ver detalle ${label} ${event.title}`);
+      el.dataset.calendarTripId = event.id;
+    }
   };
 
   const openNote = (
@@ -653,9 +719,44 @@ export default function CalendarPage() {
     });
   };
 
-  const handleEventClick = ({ event }: { event: EventApi }) => {
-    if (getEventKind(event) === "note") {
+  const handleEventClick = ({ event, el, jsEvent }: EventClickArg) => {
+    const kind = getEventKind(event);
+    if (kind === "note") {
       openNote(event, event.startStr);
+      return;
+    }
+    if (
+      calendarContext === "trips" &&
+      (kind === "booking" || kind === "service")
+    ) {
+      jsEvent.preventDefault();
+      const cell = el.closest<HTMLElement>(".fc-daygrid-day[data-date]");
+      const segmentDate = cell?.dataset.date;
+      if (!cell || !segmentDate) return;
+
+      // FullCalendar anchors a spanning card in the first day of its visible segment.
+      let date = segmentDate;
+      const end = event.endStr;
+      if (
+        end &&
+        jsEvent instanceof MouseEvent &&
+        (jsEvent.detail > 0 || jsEvent.clientX !== 0 || jsEvent.clientY !== 0)
+      ) {
+        const cells = cell.parentElement?.querySelectorAll<HTMLElement>(
+          ":scope > .fc-daygrid-day[data-date]",
+        );
+        for (const dayCell of cells ?? []) {
+          const day = dayCell.dataset.date;
+          if (!day || day < segmentDate || day >= end) continue;
+          const { left, right } = dayCell.getBoundingClientRect();
+          if (jsEvent.clientX >= left && jsEvent.clientX < right) {
+            date = day;
+            break;
+          }
+        }
+      }
+
+      openDay(date, el, { id: event.id, segmentDate, query: eventsQuery });
       return;
     }
     const link = getEventLink(event);
@@ -676,17 +777,83 @@ export default function CalendarPage() {
     });
   };
 
-  const dayControl = (date: string) =>
-    calendarGridRef.current?.querySelector<HTMLElement>(
-      `.fc-daygrid-day[data-date="${date}"] .fc-daygrid-day-number[data-navlink]`,
+  const dayControl = (date: string) => {
+    const grid = calendarGridRef.current;
+    return (
+      grid?.querySelector<HTMLElement>(
+        `.fc-daygrid-day[data-date="${date}"] .fc-daygrid-day-number[data-navlink]`,
+      ) ??
+      grid?.querySelector<HTMLElement>(
+        `.fc-col-header-cell[data-date="${date}"] a[data-navlink]`,
+      )
     );
+  };
+
+  const openDay = (
+    date: string,
+    control: HTMLElement | null = null,
+    trip?: DaySelection["trip"],
+  ) => {
+    setDaySelection({
+      day: { date, control, presentation: "interactive", focusRequest: {} },
+      trip,
+    });
+  };
+
+  const movePanelDay = (offset: -1 | 1) => {
+    if (!daySelection) return;
+    const date = addDaysToDateKey(daySelection.day.date, offset);
+    if (!date) return;
+
+    setDaySelection({ day: { ...daySelection.day, date } });
+    const calendar = calendarRef.current?.getApi();
+    if (!calendar) return;
+
+    const first = calendar.view.currentStart.toISOString().slice(0, 10);
+    const end = calendar.view.currentEnd.toISOString().slice(0, 10);
+    if (date < first || date >= end) calendar.gotoDate(date);
+  };
+
+  const openDayOverflow = (
+    event:
+      | React.MouseEvent<HTMLDivElement>
+      | React.KeyboardEvent<HTMLDivElement>,
+  ) => {
+    if (
+      !(event.target instanceof HTMLElement) ||
+      ("key" in event && event.key !== "Enter" && event.key !== " ")
+    )
+      return;
+
+    const control = event.target.closest<HTMLElement>(".fc-daygrid-more-link");
+    const date = control?.closest<HTMLElement>(".fc-daygrid-day")?.dataset.date;
+    if (!control || !date) return;
+
+    // Open our detail dialog in place of FullCalendar's default popover.
+    event.preventDefault();
+    event.stopPropagation();
+    openDay(date, control);
+  };
 
   const closeDay = () => {
-    if (!selectedDate) return;
-    const control = dayControl(selectedDate) ?? previousPeriodRef.current;
-    setSelectedDate(null);
+    if (!daySelection) return;
+    const { day, trip } = daySelection;
+    setDaySelection(null);
     // The mobile dialog makes the calendar inert until it unmounts.
-    requestAnimationFrame(() => control?.focus({ preventScroll: true }));
+    requestAnimationFrame(() => {
+      let control = day.control?.isConnected
+        ? day.control
+        : trip &&
+          calendarGridRef.current?.querySelector<HTMLElement>(
+            `.fc-daygrid-day[data-date="${trip.segmentDate}"] [data-calendar-trip-id="${CSS.escape(trip.id)}"]`,
+          );
+      control?.focus({ preventScroll: true });
+      if (!control || document.activeElement !== control) {
+        control = dayControl(day.date) ?? previousPeriodRef.current;
+        control?.focus({ preventScroll: true });
+      }
+      control?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    });
   };
 
   const moveBetweenDays = (event: React.KeyboardEvent<HTMLDivElement>) => {
@@ -715,21 +882,50 @@ export default function CalendarPage() {
   const renderDayCell = (arg: DayCellContentArg) => {
     // FullCalendar exposes the date marker in UTC with its configured named timezone.
     const key = arg.date.toISOString().slice(0, 10);
+    const dateLabel = formatDateInBuenosAires(key, { dateStyle: "full" });
+    const dayNumber =
+      arg.dayNumberText.replace(/[^\d]/g, "") || arg.date.getUTCDate();
+    const monthTrips = showTripDepartures && arg.view.type === "dayGridMonth";
+    const { departures = 0, ongoing = 0 } =
+      (monthTrips && monthTripActivity?.get(key)) || {};
+    const departureLabel = operationsMode === "services" ? "inicio" : "salida";
+    const selected = selectedDate === key;
+    const dayStyle = monthTrips
+      ? "underline-offset-4 group-hover/day:underline"
+      : "hover:bg-sky-100 dark:hover:bg-white/15";
+
     return (
       <>
-        <span className="sr-only">Ver detalle del </span>
-        <span className="sr-only">
-          {formatDateInBuenosAires(key, { dateStyle: "full" })}
+        <span
+          ref={(label) => {
+            const control = label?.closest(".fc-daygrid-day-number[data-navlink]");
+            control
+              ?.closest(".fc-daygrid-day")
+              ?.setAttribute("aria-selected", String(selected));
+            if (arg.isToday) control?.setAttribute("aria-current", "date");
+            else control?.removeAttribute("aria-current");
+          }}
+          className="sr-only"
+        >
+          Ver detalle del {dateLabel}
+          {departures > 0 &&
+            `. ${departures} ${departureLabel}${departures === 1 ? "" : "s"}`}
+          {ongoing > 0 && `. ${ongoing} en curso`}
+          {selected && ". Día seleccionado"}
         </span>
         <span
           aria-hidden="true"
-          className={`flex min-h-7 min-w-7 items-center justify-center rounded-full px-0.5 text-xs font-semibold sm:min-h-8 sm:min-w-8 sm:text-sm ${
-            selectedDate === key
-              ? "bg-sky-700 text-white dark:bg-sky-200 dark:text-sky-950"
-              : "text-sky-950 hover:bg-sky-100 dark:text-white dark:hover:bg-white/15"
-          }`}
+          className={`relative flex min-w-7 items-center justify-center rounded-full px-0.5 text-xs font-semibold text-sky-950 dark:text-white sm:min-h-8 sm:min-w-8 sm:text-sm ${monthTrips ? "min-h-8" : "min-h-7"} ${selected ? "" : dayStyle}`}
         >
-          {arg.dayNumberText.replace(/[^\d]/g, "") || arg.date.getUTCDate()}
+          <span className="calendar-day-numeral flex size-6 shrink-0 items-center justify-center rounded-full leading-none">
+            {dayNumber}
+          </span>
+          {ongoing > 0 && (
+            <span
+              data-calendar-ongoing
+              className={`pointer-events-none absolute left-1/2 top-1/2 -ml-5 -translate-y-1/2 ${ONGOING_TRIP_DOT}`}
+            />
+          )}
         </span>
       </>
     );
@@ -938,18 +1134,26 @@ export default function CalendarPage() {
     });
   };
 
-  const eventClassNames = ({ event }: { event: EventApi }) => {
+  const eventClassNames = ({ event, view }: EventContentArg) => {
     const kind = getEventKind(event);
+    const compact = calendarContext === "trips" && view.type === "dayGridMonth";
+    const opensTripDetail =
+      calendarContext === "trips" && (kind === "booking" || kind === "service");
     const base = [
       "rounded-2xl",
       "border",
       "shadow-sm",
       "backdrop-blur",
-      "px-2",
-      "py-1",
-      "whitespace-normal",
+      ...(compact ? ["px-1", "py-0.5"] : ["px-2", "py-1", "whitespace-normal"]),
       "transition",
-      "hover:scale-[1.01]",
+      ...(opensTripDetail
+        ? [
+            "focus-visible:outline",
+            "focus-visible:outline-2",
+            "focus-visible:-outline-offset-2",
+            "focus-visible:outline-sky-600",
+          ]
+        : ["hover:scale-[1.01]"]),
     ];
 
     if (kind === "note") {
@@ -1026,6 +1230,8 @@ export default function CalendarPage() {
     const kind = getEventKind(arg.event);
     const props = arg.event.extendedProps as CalendarEvent["extendedProps"];
     const isDay = arg.view.type === "dayGridDay";
+    const compact =
+      calendarContext === "trips" && arg.view.type === "dayGridMonth";
     const showDetails = isDay || detailMode === "detail";
     const noteSnippet =
       props?.content && props.content.length > 80
@@ -1255,17 +1461,21 @@ export default function CalendarPage() {
         className={`flex flex-col ${isDay ? "gap-1" : "gap-0.5"} text-sky-950 dark:text-sky-100`}
       >
         <div className="flex items-center gap-1">
-          <span className="flex size-4 items-center justify-center rounded-full bg-white/70 text-sky-950/80 dark:bg-white/10 dark:text-white/80">
+          <span
+            className={`${compact ? "hidden shrink-0 sm:flex" : "flex"} size-4 items-center justify-center rounded-full bg-white/70 text-sky-950/80 dark:bg-white/10 dark:text-white/80`}
+          >
             {icon}
           </span>
           <span
-            className={`font-semibold ${isDay ? "text-sm" : "text-[11px]"}`}
+            className={`font-semibold ${isDay ? "text-sm" : "text-[11px]"} ${compact ? "truncate" : ""}`}
           >
             {arg.event.title}
           </span>
         </div>
         {showDetails && secondaryLine ? (
-          <span className={`${isDay ? "text-xs" : "text-[10px]"} opacity-80`}>
+          <span
+            className={`${isDay ? "text-xs" : "text-[10px]"} ${compact ? "truncate" : ""} opacity-80`}
+          >
             {secondaryLine}
           </span>
         ) : null}
@@ -1548,9 +1758,9 @@ export default function CalendarPage() {
 
         <div>
           <div
-            className={`grid items-start gap-4 ${selectedDate ? "xl:grid-cols-[minmax(0,1fr)_minmax(18rem,24rem)]" : ""}`}
+            className={`grid grid-cols-1 items-start gap-x-4 ${selectedDate ? "xl:grid-cols-[minmax(0,1fr)_minmax(18rem,24rem)]" : ""}`}
           >
-            <div className="min-w-0">
+            <div className="min-w-0 xl:col-start-1 xl:row-start-1">
               <div className="mb-4 flex items-center justify-center py-2">
                 <div className="flex gap-4">
                   <button
@@ -1605,111 +1815,173 @@ export default function CalendarPage() {
                   </button>
                 </div>
               </div>
-              <div
-                ref={calendarGridRef}
-                onKeyDown={moveBetweenDays}
-                className="overflow-hidden rounded-3xl border border-sky-200/60 bg-gradient-to-br from-white/60 via-white/10 to-sky-50/30 p-1 text-sky-950 shadow-md shadow-sky-950/10 backdrop-blur dark:border-white/10 dark:from-white/10 dark:via-white/5 dark:to-sky-900/10 dark:text-white sm:p-4 [&_.fc-col-header-cell-cushion]:block [&_.fc-col-header-cell-cushion]:truncate [&_.fc-col-header-cell-cushion]:text-xs sm:[&_.fc-col-header-cell-cushion]:text-sm [&_.fc-daygrid-day-number:focus-visible]:rounded-md [&_.fc-daygrid-day-number:focus-visible]:outline [&_.fc-daygrid-day-number:focus-visible]:outline-2 [&_.fc-daygrid-day-number:focus-visible]:-outline-offset-2 [&_.fc-daygrid-day-number:focus-visible]:outline-sky-600"
-              >
-                <FullCalendar
-                  ref={calendarRef}
-                  plugins={[dayGridPlugin, interactionPlugin]}
-                  initialView={currentView}
-                  timeZone="America/Argentina/Buenos_Aires"
-                  locale={esLocale}
-                  headerToolbar={false}
-                  dayHeaderFormat={{ weekday: "long" }}
-                  dayHeaderClassNames={() => ["capitalize"]}
-                  navLinks
-                  navLinkHint="Ver detalle del $0"
-                  navLinkDayClick={(date) =>
-                    setSelectedDate(date.toISOString().slice(0, 10))
-                  }
-                  dayCellContent={renderDayCell}
-                  dayCellClassNames={({ date, isDisabled }) => {
-                    if (isDisabled) return [];
-                    return date.toISOString().slice(0, 10) === selectedDate
-                      ? [
-                          "cursor-pointer",
-                          "!bg-sky-100/70",
-                          "dark:!bg-sky-400/15",
-                        ]
-                      : [
-                          "cursor-pointer",
-                          "hover:bg-sky-50/60",
-                          "dark:hover:bg-white/5",
-                        ];
-                  }}
-                  dayCellDidMount={({ el }) => {
-                    const control = el.querySelector(
-                      ".fc-daygrid-day-number[data-navlink]",
-                    );
-                    control?.setAttribute("role", "button");
-                    control?.setAttribute("aria-haspopup", "dialog");
-                  }}
-                  datesSet={({ view }) => {
-                    const first = view.currentStart.toISOString().slice(0, 10);
-                    const end = view.currentEnd.toISOString().slice(0, 10);
-                    setSelectedDate((date) =>
-                      date && date >= first && date < end ? date : null,
-                    );
-
-                    const dateFormat = new Intl.DateTimeFormat("es-AR", {
-                      timeZone: "UTC",
-                      month: "long",
-                      day: view.type === "dayGridDay" ? "numeric" : undefined,
-                    });
-                    const title = dateFormat.format(view.currentStart);
-                    setCalendarTitle(
-                      title.charAt(0).toUpperCase() + title.slice(1),
-                    );
-                    setCalendarYear(first.slice(0, 4));
-                  }}
-                  fixedWeekCount={false}
-                  showNonCurrentDates={false}
-                  buttonText={{ today: "Hoy" }}
-                  events={events}
-                  eventClassNames={eventClassNames}
-                  eventContent={renderEventContent}
-                  eventDidMount={handleEventDidMount}
-                  eventClick={handleEventClick}
-                  dateClick={({ dateStr }) => setSelectedDate(dateStr)}
-                  height="auto"
-                />
-              </div>
-              {loadingEvents && (
-                <div
-                  role="status"
-                  aria-label="Cargando eventos"
-                  className="mt-3 flex justify-center"
-                >
-                  <Spinner />
-                </div>
-              )}
-              {eventsFailed && !selectedDate && (
-                <p
-                  role="status"
-                  className="mt-3 text-center text-sm text-sky-950 dark:text-white"
-                >
-                  No se pudieron cargar los eventos.
+              {showTripDepartures && (
+                <p className="mb-2 text-xs text-sky-950/75 dark:text-sky-100/80">
+                  <span
+                    aria-hidden="true"
+                    className={`mr-1.5 inline-block align-middle ${ONGOING_TRIP_DOT}`}
+                  />
+                  {operationsMode === "services" ? "Servicios" : "Viajes"} en
+                  curso. Tocá un día o un nombre para ver el detalle.
                 </p>
               )}
             </div>
-            {selectedDate && (
-              <DayDetailPanel
-                date={selectedDate}
-                events={dayEvents}
-                loading={loadingEvents}
-                failed={eventsFailed}
-                canOpenPaymentPlans={canOpenPaymentPlans}
-                canOpenOperatorPayments={canOpenOperatorPayments}
-                onClose={closeDay}
-                onOpenNote={(event) => openNote(event, event.start)}
-                onCreateNote={
-                  calendarContext === "notes" && canManageCalendarNotes
-                    ? openNewNote
-                    : undefined
+            <div
+              ref={calendarGridRef}
+              onClickCapture={openDayOverflow}
+              onKeyDownCapture={openDayOverflow}
+              onKeyDown={moveBetweenDays}
+              className={`overflow-hidden rounded-3xl border border-sky-200/60 bg-gradient-to-br from-white/60 via-white/10 to-sky-50/30 p-1 text-sky-950 shadow-md shadow-sky-950/10 backdrop-blur dark:border-white/10 dark:from-white/10 dark:via-white/5 dark:to-sky-900/10 dark:text-white sm:p-4 xl:col-start-1 xl:row-start-2 ${currentView !== "dayGridMonth" ? "xl:min-h-56" : ""} [&_.fc-col-header-cell-cushion]:block [&_.fc-col-header-cell-cushion]:truncate [&_.fc-col-header-cell-cushion]:text-xs sm:[&_.fc-col-header-cell-cushion]:text-sm [&_.fc-daygrid-day-number:focus-visible]:rounded-md [&_.fc-daygrid-day-number:focus-visible]:outline [&_.fc-daygrid-day-number:focus-visible]:outline-2 [&_.fc-daygrid-day-number:focus-visible]:-outline-offset-2 [&_.fc-daygrid-day-number:focus-visible]:outline-sky-600`}
+            >
+              <FullCalendar
+                ref={calendarRef}
+                plugins={[dayGridPlugin, interactionPlugin]}
+                initialView={currentView}
+                timeZone="America/Argentina/Buenos_Aires"
+                now={getCalendarNow}
+                locale={esLocale}
+                headerToolbar={false}
+                dayHeaderFormat={{ weekday: "long" }}
+                dayHeaderClassNames={() => ["capitalize"]}
+                navLinks
+                navLinkHint="Ver detalle del $0"
+                navLinkDayClick={(date, event) =>
+                  openDay(
+                    date.toISOString().slice(0, 10),
+                    event.target instanceof Element
+                      ? event.target.closest<HTMLElement>("a[data-navlink]")
+                      : null,
+                  )
                 }
+                dayCellContent={renderDayCell}
+                dayCellClassNames={({ date, isDisabled, view }) => {
+                  if (isDisabled) return [];
+                  const classes = ["cursor-pointer"];
+                  if (date.toISOString().slice(0, 10) === selectedDate)
+                    classes.push("calendar-day-selected");
+                  if (showTripDepartures && view.type === "dayGridMonth")
+                    classes.push("group/day");
+                  else classes.push("hover:bg-sky-50/60", "dark:hover:bg-white/5");
+                  return classes;
+                }}
+                dayCellDidMount={({ el }) => {
+                  const control = el.querySelector(
+                    ".fc-daygrid-day-number[data-navlink]",
+                  );
+                  control?.setAttribute("role", "button");
+                  control?.setAttribute("aria-haspopup", "dialog");
+                }}
+                datesSet={({ view }) => {
+                  const first = view.currentStart.toISOString().slice(0, 10);
+                  const end = view.currentEnd.toISOString().slice(0, 10);
+                  if (view.type === "dayGridMonth") {
+                    setMonthRange((range) =>
+                      range?.start === first && range.end === end
+                        ? range
+                        : { start: first, end },
+                    );
+                  }
+                  if (!initialDayOpened.current) {
+                    initialDayOpened.current = true;
+                    setDaySelection({
+                      day: {
+                        date: view.calendar.getDate().toISOString().slice(0, 10),
+                        control: null,
+                        presentation: "inline",
+                        focusRequest: null,
+                      },
+                    });
+                  } else {
+                    setDaySelection((selection) =>
+                      selection &&
+                      selection.day.date >= first &&
+                      selection.day.date < end
+                        ? selection
+                        : null,
+                    );
+                  }
+
+                  const dateFormat = new Intl.DateTimeFormat("es-AR", {
+                    timeZone: "UTC",
+                    month: "long",
+                    day: view.type === "dayGridDay" ? "numeric" : undefined,
+                  });
+                  const title = dateFormat.format(view.currentStart);
+                  setCalendarTitle(
+                    title.charAt(0).toUpperCase() + title.slice(1),
+                  );
+                  setCalendarYear(first.slice(0, 4));
+                }}
+                fixedWeekCount={false}
+                showNonCurrentDates={false}
+                buttonText={{ today: "Hoy" }}
+                views={
+                  calendarContext === "trips" ? MONTH_TRIPS_VIEWS : undefined
+                }
+                moreLinkContent={({ shortText, text }) => (
+                  <>
+                    <span className="sr-only">
+                      Ver todos los eventos del día.{" "}
+                    </span>
+                    <span aria-hidden="true" className="sm:hidden">
+                      {shortText}
+                    </span>
+                    <span className="sr-only sm:not-sr-only">{text}</span>
+                  </>
+                )}
+                moreLinkClassNames="max-w-full truncate font-semibold focus-visible:outline focus-visible:-outline-offset-2 focus-visible:outline-sky-600"
+                moreLinkDidMount={({ el }) => {
+                  el.setAttribute("role", "button");
+                  el.setAttribute("aria-haspopup", "dialog");
+                  el.removeAttribute("aria-controls");
+                  el.removeAttribute("aria-expanded");
+                }}
+                events={gridEvents}
+                eventClassNames={eventClassNames}
+                eventContent={renderEventContent}
+                eventDidMount={handleEventDidMount}
+                eventClick={handleEventClick}
+                dateClick={({ dateStr }) => openDay(dateStr)}
+                height="auto"
               />
+            </div>
+            {daySelection && (
+              <div className="relative min-w-0 xl:col-start-2 xl:row-start-2 xl:self-stretch">
+                <DayDetailPanel
+                  day={daySelection.day}
+                  events={dayEvents}
+                  selectedEventId={selectedEventId}
+                  loading={loadingEvents}
+                  failed={eventsFailed}
+                  canOpenPaymentPlans={canOpenPaymentPlans}
+                  canOpenOperatorPayments={canOpenOperatorPayments}
+                  onClose={closeDay}
+                  onMoveDay={movePanelDay}
+                  onOpenNote={(event) => openNote(event, event.start)}
+                  onCreateNote={
+                    calendarContext === "notes" && canManageCalendarNotes
+                      ? openNewNote
+                      : undefined
+                  }
+                />
+              </div>
+            )}
+            {loadingEvents && (
+              <div
+                role="status"
+                aria-label="Cargando eventos"
+                className="mt-3 flex justify-center xl:col-start-1 xl:row-start-3"
+              >
+                <Spinner />
+              </div>
+            )}
+            {eventsFailed && !selectedDate && (
+              <p
+                role="status"
+                className="mt-3 text-center text-sm text-sky-950 dark:text-white xl:col-start-1 xl:row-start-3"
+              >
+                No se pudieron cargar los eventos.
+              </p>
             )}
           </div>
         </div>
