@@ -235,12 +235,16 @@ try {
   const nextDay = `${dialog} button[aria-label="Día siguiente"]`;
   const selected = `${dialog} li[data-selected="true"]`;
   const selectedCell = ".fc-daygrid-day.calendar-day-selected";
+  const week = ".fc-dayGridWeek-view";
   const cell = (date) => `.fc-daygrid-day[data-date="${date}"]`;
   const number = (date) => `${cell(date)} .fc-daygrid-day-number`;
+  const ongoing = (date) => `${number(date)} [data-calendar-ongoing]`;
   const activate = (selector) =>
     page.viewport()?.hasTouch ? page.tap(selector) : page.click(selector);
+  const clickVisible = (selector) =>
+    page.locator(selector).setVisibility("visible").click();
   const clickText = (label) =>
-    page.click(
+    clickVisible(
       `::-p-xpath(//button[normalize-space(.)=${JSON.stringify(label)}])`,
     );
   const close = async () => {
@@ -364,6 +368,66 @@ try {
     );
     await waitForFocus(`${selected} h3`);
   };
+  const expectPanelHeaderVisible = async () => {
+    assert.ok(
+      await page.$eval(
+        dialog,
+        (panel, close) =>
+          [
+            panel.querySelector("header time"),
+            document.querySelector(close),
+          ].every((item) => {
+            const { top, bottom } = item.getBoundingClientRect();
+            return top >= 0 && bottom <= innerHeight;
+          }),
+        closeButton,
+      ),
+      "La fecha y el botón de cierre quedan visibles al abrir el panel con la grilla desplazada",
+    );
+  };
+  const visibleBelowPanelHeader = (selector) =>
+    page.$eval(selector, (element) => {
+      const panel = element.closest("dialog");
+      const header = panel.querySelector("header").getBoundingClientRect();
+      const bounds = element.getBoundingClientRect();
+      return (
+        bounds.top >= Math.max(header.bottom, 0) &&
+        bounds.bottom <=
+          Math.min(panel.getBoundingClientRect().bottom, innerHeight)
+      );
+    });
+  const weekLayout = () =>
+    page.$eval(week, (view) => {
+      const isVisible = (element) =>
+        element.getClientRects().length > 0 &&
+        getComputedStyle(element).visibility === "visible";
+      const cards = [...view.querySelectorAll(".fc-daygrid-event")];
+      const columns = [...view.querySelectorAll(".fc-daygrid-day")];
+      return {
+        height: Math.round(view.getBoundingClientRect().height),
+        multiDaySegments: cards.filter(
+          (card) => !card.matches(".fc-event-start.fc-event-end"),
+        ).length,
+        rows: columns.map((column) => ({
+          date: column.dataset.date,
+          count: [
+            ...column.querySelectorAll(
+              ".fc-daygrid-event, .fc-daygrid-more-link",
+            ),
+          ].filter(isVisible).length,
+        })),
+        fitsColumns: cards.filter(isVisible).every((card) => {
+          const column = card
+            .closest(".fc-daygrid-day")
+            ?.getBoundingClientRect();
+          const bounds = card.getBoundingClientRect();
+          return (
+            column && bounds.left >= column.left && bounds.right <= column.right
+          );
+        }),
+        documentWidth: document.documentElement.scrollWidth,
+      };
+    });
   const expectPanelLayout = async () => {
     const layout = await page.$eval(dialog, (panel) => {
       const left = panel.getBoundingClientRect().left + panel.clientLeft;
@@ -590,7 +654,6 @@ try {
       ),
       1,
     );
-    const ongoing = (date) => `${number(date)} [data-calendar-ongoing]`;
     assert.ok(await page.$(ongoing(followingDate)));
     assert.equal(await page.$(ongoing(peakDate)), null);
     assert.equal(await page.$(ongoing("2026-12-04")), null);
@@ -682,56 +745,116 @@ try {
 
     await clickText("Mostrar filtros avanzados");
     await clickText("Semana");
-    await page.waitForSelector(".fc-dayGridWeek-view");
+    await page.waitForSelector(`${week} ${overflow}`);
+    await clickText("Nombre + detalle");
+    const compactWeek = await weekLayout();
     assert.ok(
-      await page.$(
-        ".fc-dayGridWeek-view .fc-daygrid-event.fc-event-start:not(.fc-event-end)",
-      ),
+      compactWeek.height < 220,
+      `Altura semanal: ${compactWeek.height}px`,
     );
+    assert.equal(compactWeek.documentWidth, width);
+    assert.equal(compactWeek.multiDaySegments, 0);
+    assert.ok(compactWeek.fitsColumns, "Las fichas quedan dentro de su día");
+    assert.ok(compactWeek.rows.every(({ count }) => count <= 3));
+    assert.equal(
+      compactWeek.rows.find(({ date }) => date === peakDate).count,
+      3,
+    );
+    assert.equal(
+      compactWeek.rows.find(({ date }) => date === followingDate).count,
+      0,
+    );
+    assert.match(
+      await page.$eval(overflow, (link) => link.textContent),
+      /\+47 más/,
+    );
+    assert.match(await dayAccessibility(peakDate), /\b49\s+salidas/);
+    assert.match(await dayAccessibility(followingDate), /\b48\s+en\s+curso/);
+    assert.ok(await page.$(ongoing(followingDate)));
+    assert.ok(
+      await page.$eval(
+        `${week} [data-calendar-trip-id="${booking.id}"]`,
+        (card, title, detail) =>
+          [...card.querySelectorAll("span")].some((span) => {
+            const { textOverflow, whiteSpace } = getComputedStyle(span);
+            return (
+              span.textContent.includes(title) &&
+              span.textContent.includes(detail) &&
+              textOverflow === "ellipsis" &&
+              whiteSpace === "nowrap" &&
+              span.clientWidth > 0 &&
+              span.scrollWidth > span.clientWidth
+            );
+          }),
+        booking.title,
+        booking.extendedProps.details,
+      ),
+      "El nombre largo y el detalle se truncan en una línea",
+    );
+
+    await activate(overflow);
+    await expectDay(peakDate, expectedPeakTitles);
+    assert.equal(await page.$(".fc-more-popover"), null);
+    await waitForFocus(closeButton);
+    await expectPanelHeaderVisible();
+    const openedWeek = await weekLayout();
+    assert.ok(openedWeek.fitsColumns);
+    assert.ok(openedWeek.rows.every(({ count }) => count <= 3));
     if (width >= 1280) {
-      const point = await page.$eval(cell(today), (day) => {
-        const bottom = day.getBoundingClientRect().bottom + scrollY;
-        window.scrollTo({ top: bottom - innerHeight, behavior: "instant" });
-        const bounds = day.getBoundingClientRect();
-        const date = day.querySelector(".fc-daygrid-day-number");
-        return {
-          x: bounds.left + bounds.width / 2,
-          y: bounds.bottom - 24,
-          dateAboveViewport: date.getBoundingClientRect().bottom < 0,
-        };
-      });
-      assert.ok(
-        point.dateAboveViewport,
-        "La semana cargada queda desplazada hacia abajo",
+      await expectInlinePanel(width, true);
+      const listHeight = await page.$eval(
+        dialog,
+        (panel) =>
+          panel.clientHeight -
+          panel.querySelector("header").getBoundingClientRect().height,
       );
-      await page.mouse.click(point.x, point.y);
-    } else {
-      await activate(number(today));
+      assert.ok(
+        listHeight >= 220,
+        `Alto disponible para las fichas del panel semanal: ${listHeight}px`,
+      );
     }
-    await expectDay(today, []);
+    if (width < 1280) await close();
+    await clickText("Solo nombre");
     if (width >= 1280) {
-      await waitForFocus(closeButton);
       assert.ok(
-        await page.$eval(
-          dialog,
-          (panel, close) =>
-            [
-              panel.querySelector("header time"),
-              document.querySelector(close),
-            ].every((item) => {
-              const { top, bottom } = item.getBoundingClientRect();
-              return top >= 0 && bottom <= innerHeight;
-            }),
-          closeButton,
-        ),
-        "La fecha y el botón de cierre quedan visibles al abrir desde abajo de la semana",
+        await page.$eval(dialog, (panel) => {
+          panel.scrollTop = panel.scrollHeight;
+          return panel.scrollTop > 0;
+        }),
       );
     }
-    expectNumeralCircle(await dayStyle(today), unselectedPeak.numberFill);
+    await selectCard(booking, bookingLabel);
+    await expectDay(peakDate, expectedPeakTitles);
+    await expectSelected(booking.title);
+    assert.ok(
+      await visibleBelowPanelHeader(`${selected} h3`),
+      "La ficha enfocada queda visible debajo del encabezado fijo",
+    );
+    await page.keyboard.press("Tab");
+    const selectedLink = `${selected} a[href="/bookings/services/fixture-1"]`;
+    await waitForFocus(selectedLink);
+    assert.ok(await visibleBelowPanelHeader(selectedLink));
+    await expectPanelHeaderVisible();
     await close();
+
+    const returnDate = booking.extendedProps.returnDate;
+    const afterReturn = "2026-12-18";
+    await clickText("siguiente");
+    await page.waitForSelector(`${week} ${ongoing(returnDate)}`);
+    assert.equal(await page.$(`${week} .fc-daygrid-event`), null);
+    assert.equal(await page.$(ongoing(afterReturn)), null);
+    await activate(number(returnDate));
+    await expectDay(
+      returnDate,
+      longTrips.map((trip) => trip.title),
+    );
+    await moveDay(nextDay, afterReturn, []);
+    await close();
+
+    await clickText("anterior");
+    await page.waitForSelector(`${week} ${cell(today)}`);
     await clickText("Día");
-    await page.waitForSelector(`.fc-dayGridDay-view ${cell(today)}`);
-    await activate(number(today));
+    await clickVisible(`.fc-dayGridDay-view ${number(today)}[data-navlink]`);
     await expectDay(today, []);
     await moveDay(nextDay, peakDate, expectedPeakTitles);
     await page.waitForSelector(`.fc-dayGridDay-view ${cell(peakDate)}`);
@@ -743,16 +866,36 @@ try {
       expectedPeakTitles.length,
     );
     await close();
-    await clickText("Mes");
-    await page.waitForSelector(".fc-dayGridMonth-view");
-    await page.click(overflow);
-    await expectDay(peakDate, expectedPeakTitles);
-    await close();
+    if (width >= 1280) {
+      await waitForFocus(number(peakDate));
+      const dateAboveViewport = await page.$eval(number(peakDate), (date) => {
+        window.scrollTo({
+          top: document.documentElement.scrollHeight,
+          behavior: "instant",
+        });
+        return date.getBoundingClientRect().bottom < 0;
+      });
+      assert.ok(
+        dateAboveViewport,
+        "La fecha enfocada queda por encima del viewport en el Día cargado",
+      );
+      await page.keyboard.press("Enter");
+      await expectDay(peakDate, expectedPeakTitles);
+      await waitForFocus(closeButton);
+      await expectPanelHeaderVisible();
+      await close();
+    }
 
+    await clickText("Semana");
+    await page.waitForSelector(week);
+    await clickText("siguiente");
+    await clickText("siguiente");
+    await page.waitForSelector(`${week} ${cell(service.start)}`);
     await clickText("Servicios");
     await selectCard(service, "Ver detalle del servicio");
     await expectDay(service.start, [service.title]);
     await expectSelected(service.title);
+    assert.equal((await weekLayout()).multiDaySegments, 0);
     await followSelectedLink(
       "/bookings/services/fixture-service",
       /Abrir reserva/,
@@ -767,9 +910,14 @@ try {
     await selectCard(group, "Ver detalle del grupal", "Space");
     await expectDay(group.start, [group.title]);
     await expectSelected(group.title);
+    assert.equal((await weekLayout()).multiDaySegments, 0);
     await followSelectedLink("/groups/301", /Abrir grupal/);
     await page.select("select", "standard");
+    await clickText("Mes");
     await clickText("Ocultar filtros avanzados");
+    await clickVisible(`.fc-dayGridMonth-view ${overflow}`);
+    await expectDay(peakDate, expectedPeakTitles);
+    await close();
 
     await clickText("siguiente");
     await page.waitForSelector(cell("2027-01-04"));

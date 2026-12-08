@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  getDepartureGridEvents,
   getEventDetails,
   getEventLink,
   getEventsForDay,
-  getMonthGridEvents,
   getTripActivityByDay,
   normalizeCalendarEvent,
   type CalendarEvent,
@@ -67,7 +67,7 @@ describe("eventos del día del calendario", () => {
     expect(normalizeCalendarEvent({ ...service, start: null })).toBeNull();
   });
 
-  it("muestra reservas, servicios y grupales solo en su salida mensual y conserva su duración en el detalle", () => {
+  it("muestra reservas, servicios y grupales solo en su salida en Mes y Semana y conserva su duración en el detalle", () => {
     const service = normalizeCalendarEvent({
       id: "s-9",
       title: "Servicio entre meses",
@@ -75,14 +75,16 @@ describe("eventos del día del calendario", () => {
       extendedProps: { returnDate: "2026-12-03T03:00:00.000Z" },
     })!;
     const events = [booking, group, service, note];
-    const monthly = getMonthGridEvents(events);
+    const departures = getDepartureGridEvents(events);
 
     for (const [index, event] of [booking, group, service].entries()) {
-      expect(monthly[index]).toEqual({ ...event, end: undefined });
-      expect(getEventsForDay(monthly, event.start)).toContain(monthly[index]);
+      expect(departures[index]).toEqual({ ...event, end: undefined });
+      expect(getEventsForDay(departures, event.start)).toContain(
+        departures[index],
+      );
     }
-    expect(monthly[3]).toBe(note);
-    expect(getEventsForDay(monthly, "2026-12-03")).toEqual([]);
+    expect(departures[3]).toBe(note);
+    expect(getEventsForDay(departures, "2026-12-03")).toEqual([]);
     expect(getEventsForDay(events, "2026-12-03")).toEqual([service]);
   });
 

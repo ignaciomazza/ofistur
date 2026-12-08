@@ -91,7 +91,7 @@ export function normalizeCalendarEvent(
   };
 }
 
-export function getMonthGridEvents(events: CalendarEvent[]): CalendarEvent[] {
+export function getDepartureGridEvents(events: CalendarEvent[]): CalendarEvent[] {
   return events.map((event) => {
     if (!event.end) return event;
     const kind = getEventKind(event);
