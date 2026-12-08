@@ -61,3 +61,14 @@ scripts/migrate-viajemos-cero-stress.js
 viajemos-cero-stress/reportes/migrate-viajemos-cero-stress-agency-179-20260423-171938-apply.json
 viajemos-cero-stress/OPERADORES3.xlsx
 /.swc
+
+# Mi web
+/docs/websites/AUDIT_2026-11-18.md
+/docs/websites/IMPLEMENTATION_STAGE_2.md
+/docs/websites/MUPU_SITE_STRUCTURE.md
+/docs/websites/PACKAGE_MODEL.md
+/docs/websites/README.md
+/docs/websites/SITES_REUSE_AUDIT.md
+/docs/websites/examples/mupu-design.mjs
+/docs/websites/examples/mupu-packages.json
+/docs/websites/examples/mupu-refined-design.mjs
