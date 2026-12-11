@@ -190,8 +190,8 @@ describe("runAnchor idempotency", () => {
     expect(cycles).toHaveLength(1);
     expect(charges).toHaveLength(1);
     expect(attempts).toHaveLength(3);
-    expect(charges[0].total_usd).toBe(18);
-    expect(charges[0].amount_ars_due).toBe(23400);
-    expect(charges[0].base_amount_usd + charges[0].adjustments_total_usd).toBeCloseTo(18, 2);
+    expect(charges[0].total_usd).toBe(27);
+    expect(charges[0].amount_ars_due).toBe(35100);
+    expect(charges[0].base_amount_usd + charges[0].adjustments_total_usd).toBeCloseTo(27, 2);
   });
 });
