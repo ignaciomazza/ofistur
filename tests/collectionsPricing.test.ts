@@ -61,17 +61,17 @@ describe("collections use final monthly prices", () => {
       methodType: "DIRECT_DEBIT_CBU_GALICIA",
     });
 
-    expect(pricing.totalUsd).toBe(49.5);
-    expect(pricing.totalArs).toBe(64350);
-    expect(pricing.netAmountUsd + pricing.vatAmountUsd).toBeCloseTo(49.5, 2);
+    expect(pricing.totalUsd).toBe(58.5);
+    expect(pricing.totalArs).toBe(76050);
+    expect(pricing.netAmountUsd + pricing.vatAmountUsd).toBeCloseTo(58.5, 2);
     expect(
       pricing.preDiscountNetUsd + pricing.vatAmountUsd - pricing.discountAmountUsd,
-    ).toBeCloseTo(49.5, 2);
+    ).toBeCloseTo(58.5, 2);
   });
 
   it.each([
-    ["fixed", 5, 50],
-    ["percent", 10, 49.5],
+    ["fixed", 5, 60],
+    ["percent", 10, 58.5],
   ] as const)("applies %s discounts to the final amount", async (mode, value, total) => {
     const { tx, input } = setup();
     tx.agencyBillingAdjustment.findMany.mockResolvedValue([
@@ -92,15 +92,15 @@ describe("collections use final monthly prices", () => {
     const { input } = setup();
     const pricing = await buildCyclePricingSnapshot(input);
 
-    expect(pricing.totalUsd).toBe(55);
-    expect(pricing.netAmountUsd).toBe(49.77);
-    expect(pricing.vatAmountUsd).toBe(5.23);
+    expect(pricing.totalUsd).toBe(65);
+    expect(pricing.netAmountUsd).toBe(58.82);
+    expect(pricing.vatAmountUsd).toBe(6.18);
   });
 
   it("preserves optional storage and never produces a negative charge", async () => {
     const { tx, input } = setup();
     tx.agencyStorageConfig.findUnique.mockResolvedValue({ enabled: true });
-    expect((await buildCyclePricingSnapshot(input)).totalUsd).toBe(103.4);
+    expect((await buildCyclePricingSnapshot(input)).totalUsd).toBe(113.4);
 
     tx.agencyBillingAdjustment.findMany.mockResolvedValue([
       { id_adjustment: 1, label: "Bonificación", kind: "discount", mode: "fixed", value: 200, currency: "USD" },

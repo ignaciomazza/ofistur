@@ -104,7 +104,7 @@
 - Nuevas funcionalidades a medida.
 
 ## 10. Pricing (referencia actual)
-- Base mensual: Basico USD 20, Medio USD 40, Pro USD 50, con impuestos incluidos.
+- Base mensual: Basico USD 30, Medio USD 50, Pro USD 60, con impuestos incluidos.
 - Cada plan incluye 3 usuarios y el modulo de grupales, con permisos por rol.
 - Usuarios extra: USD 5 por usuario al mes desde el cuarto, con impuestos incluidos.
 - Sin cargo de infraestructura. Mostrar el total mensual sin desglose de precios.

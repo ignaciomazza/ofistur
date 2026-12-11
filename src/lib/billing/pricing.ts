@@ -10,17 +10,17 @@ export const PLAN_DATA: Record<
 > = {
   basico: {
     label: "Básico",
-    base: 20,
+    base: 30,
     short: "Pasajeros, reservas, facturación y recibos",
   },
   medio: {
     label: "Medio",
-    base: 40,
+    base: 50,
     short: "Calendario, templates, gastos y análisis",
   },
   pro: {
     label: "Pro",
-    base: 50,
+    base: 60,
     short: "Asesoramiento, capacitaciones, nuevas funcionalidades",
   },
 };
