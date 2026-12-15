@@ -301,6 +301,8 @@ async function seed() {
             PtoVta: 1,
             CbteTipo: 6,
             CbteDesde: 80001,
+            CAE: "00000000000042",
+            Resultado: "A",
             MonId: "PES",
             MonCotiz: 1,
             DocTipo: 96,
@@ -406,6 +408,7 @@ export default async function config(...args) {
   );
 }
 
+const responsePdfs = new Map();
 async function runProxy() {
   const drops = new Set();
   const writes = [];
@@ -437,6 +440,11 @@ async function runProxy() {
             status: source.statusCode,
             headers: source.headers,
           });
+        }
+        if (pathname.startsWith("/api/credit-notes/") && pathname.endsWith("/pdf")) {
+          const chunks = [];
+          source.on("data", (chunk) => chunks.push(chunk));
+          source.once("end", () => responsePdfs.set(pathname, Buffer.concat(chunks)));
         }
         if (!track) {
           downstream.writeHead(source.statusCode, source.headers);
@@ -668,19 +676,13 @@ async function testInvoiceIssuance({
   }
 
   async function selectPassenger(passengerId, name) {
-    await button(page, "nav button", "Grupal");
-    await page.waitForSelector("#panel-pasajeros select", { visible: true });
-    const selected = await page.select(
-      "#panel-pasajeros select",
-      String(passengerId),
-    );
-    assert.deepEqual(selected, [String(passengerId)]);
-    await button(page, "nav button", "Facturación");
+    const selector = "#panel-facturacion select";
+    await page.waitForSelector(selector, { visible: true });
+    assert.deepEqual(await page.select(selector, String(passengerId)), [String(passengerId)]);
     await page.waitForFunction(
       (recipient) =>
-        document
-          .querySelector("#panel-facturacion")
-          ?.textContent.includes(`Pasajero activo: ${recipient}`),
+        document.querySelector("#panel-facturacion select")?.selectedOptions[0]?.text === recipient &&
+        !document.querySelector("#panel-facturacion")?.innerText.includes("Cargando facturación"),
       {},
       name,
     );
@@ -690,14 +692,13 @@ async function testInvoiceIssuance({
     await page
       .locator('#panel-facturacion [aria-controls="invoice-form-body"]')
       .click();
-    await page.waitForFunction(
-      () =>
-        document.querySelector("#invoice-form-body")?.parentElement
-          .clientHeight > 1000,
-    );
-    await page
-      .locator('#invoice-form-body button[title^="Servicio N°"]')
-      .click();
+    const service = '#invoice-form-body button[title^="Servicio N°"]';
+    const submit = '#invoice-form-body button[type="submit"]';
+    await page.waitForSelector(service, { visible: true });
+    assert.equal(await page.$("#manualBase21"), null);
+    await page.locator(service).click();
+    await page.waitForSelector("#manualBase21", { visible: true });
+    assert.equal(await page.$eval(submit, (button) => button.disabled), true);
     assert.equal(
       await page.$eval(
         '#invoice-form-body input[name="tipoFactura"]',
@@ -719,13 +720,16 @@ async function testInvoiceIssuance({
       },
       today,
     );
-    for (const [id, value] of [
-      ["manualBase21", "100"],
-      ["manualIva21", "21"],
-      ["manualTotal", "121"],
-    ]) {
-      await page.locator(`#invoice-form-body #${id}`).fill(value);
-    }
+    await page.locator("#manualBase10_5").fill("200");
+    await page.waitForFunction(() => document.querySelector("#manualIva10_5")?.value === "US$ 21,00");
+    await page.locator(service).click();
+    await page.waitForFunction(() => !document.querySelector("#manualBase10_5"));
+    await page.locator(service).click();
+    await page.waitForSelector("#manualBase21");
+    assert.equal(await page.$eval("#manualIva10_5", (input) => input.value), "");
+    await page.locator("#manualBase21").fill("100");
+    await page.waitForFunction(() => document.querySelector("#manualIva21")?.value === "US$ 21,00");
+    assert.match(await page.$eval("#invoice-form-body output", (output) => output.value), /121,00/);
     await page.locator("#invoice-form-body #exchangeRate").fill("1500");
     const invalid = await page.$$eval(
       "#invoice-form-body input:invalid",
@@ -876,12 +880,14 @@ async function testInvoiceIssuance({
     '#panel-facturacion a[href^="/api/invoices/"][href$="/pdf"]',
     { visible: true },
   );
-  const pdfPath = await pdfLink.evaluate((link) => link.getAttribute("href"));
+  // A refresh can issue a new public URL for the same invoice between render and click.
+  const previousDownloads = pdfs.length;
   await pdfLink.click();
   const request = await until(
-    () => pdfs.find(({ pathname }) => pathname === pdfPath),
+    () => pdfs[previousDownloads],
     "descarga del PDF autorizado",
   );
+  const pdfPath = request.pathname;
   assert.equal(request.status, 200);
   assert.match(request.headers["content-type"], /^application\/pdf/);
   const filename = `factura_${first.agency_invoice_id}.pdf`;
@@ -1394,7 +1400,7 @@ try {
         .click(),
     ]);
     assert.equal(pdf.status(), 200);
-    const pdfBytes = await pdf.buffer();
+    const pdfBytes = await until(() => responsePdfs.get(pdfPath), "PDF de la nota");
     assert.equal(pdfBytes.subarray(0, 5).toString(), "%PDF-");
     await writeFile(path.join(workspace, "credit-note.pdf"), pdfBytes);
     const trace = (await readFile(fiscalTraceFile, "utf8"))

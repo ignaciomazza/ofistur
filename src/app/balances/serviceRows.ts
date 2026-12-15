@@ -1,3 +1,5 @@
+import { moneyRound, receiptCurrency } from "@/utils/receipts/paidByCurrency";
+import { distributeTotal } from "@/utils/receipts/serviceScope";
 export type CurrencyCode = "ARS" | "USD";
 
 export type CurrencyTotals = Record<CurrencyCode, number>;
@@ -34,6 +36,8 @@ export type ServiceRowInput = {
   } | null;
   sale_price?: number | null;
   cost_price?: number | null;
+  card_interest?: number | null;
+  operator_paid?: number | null;
   currency?: string | null;
   tax_21?: number | null;
   tax_105?: number | null;
@@ -67,6 +71,7 @@ export type ServiceFinancialRow = {
   cost: CurrencyTotals;
   paid: CurrencyTotals;
   debt: CurrencyTotals;
+  operatorPaid: CurrencyTotals;
   operatorDebt: CurrencyTotals;
   taxByCurrency: Record<CurrencyCode, TaxBucket>;
 };
@@ -77,6 +82,8 @@ export type BuildServiceFinancialRowsInput = {
   bookingPaid: CurrencyTotals;
   bookingDebt: CurrencyTotals;
   bookingOperatorDebt: CurrencyTotals;
+  customerByService?: Array<{ sale: number; paid: number }>;
+  operatorDebtByService?: CurrencyTotals[];
   bookingTaxByCurrency?: Record<CurrencyCode, Pick<TaxBucket, "commNet">>;
   transferFeePct: number;
   useBookingSaleTotal: boolean;
@@ -90,12 +97,11 @@ function toNum(v: number | string | null | undefined): number {
   return Number.isFinite(n) ? n : 0;
 }
 
-function normalizeCurrency(raw: string | null | undefined): CurrencyCode {
-  const s = String(raw || "")
-    .trim()
-    .toUpperCase();
-  if (s === "USD" || s === "US$" || s === "U$S" || s === "U$D") return "USD";
-  return "ARS";
+export function normalizeCurrency(
+  raw: string | null | undefined,
+): CurrencyCode | null {
+  const code = receiptCurrency(raw);
+  return code === "USD" || code === "ARS" ? code : null;
 }
 
 function makeEmptyTaxBucket(): TaxBucket {
@@ -117,40 +123,6 @@ function makeEmptyTaxBucket(): TaxBucket {
     commWithVAT: 0,
     total: 0,
   };
-}
-
-function distributeTotal(total: number, weights: number[]): number[] {
-  if (!weights.length) return [];
-  const safeTotal = Number.isFinite(total) ? total : 0;
-  const safeWeights = weights.map((w) => (Number.isFinite(w) && w > 0 ? w : 0));
-  const sum = safeWeights.reduce((acc, w) => acc + w, 0);
-
-  if (sum <= 0) {
-    const out = new Array<number>(weights.length).fill(0);
-    let assigned = 0;
-    for (let i = 0; i < out.length; i += 1) {
-      if (i === out.length - 1) out[i] = safeTotal - assigned;
-      else {
-        const value = safeTotal / out.length;
-        out[i] = value;
-        assigned += value;
-      }
-    }
-    return out;
-  }
-
-  const out = new Array<number>(weights.length).fill(0);
-  let assigned = 0;
-  for (let i = 0; i < safeWeights.length; i += 1) {
-    if (i === safeWeights.length - 1) {
-      out[i] = safeTotal - assigned;
-      continue;
-    }
-    const value = (safeTotal * safeWeights[i]) / sum;
-    out[i] = value;
-    assigned += value;
-  }
-  return out;
 }
 
 function buildServiceTaxBucket(
@@ -238,13 +210,19 @@ export function buildServiceFinancialRows(
   input: BuildServiceFinancialRowsInput,
 ): ServiceFinancialRow[] {
   const services = Array.isArray(input.services) ? input.services : [];
-  if (!services.length) return [];
 
-  const indexesByCurrency: Record<CurrencyCode, number[]> = { ARS: [], USD: [] };
-  const weightsByCurrency: Record<CurrencyCode, number[]> = { ARS: [], USD: [] };
+  const indexesByCurrency: Record<CurrencyCode, number[]> = {
+    ARS: [],
+    USD: [],
+  };
+  const weightsByCurrency: Record<CurrencyCode, number[]> = {
+    ARS: [],
+    USD: [],
+  };
 
   services.forEach((service, index) => {
     const currency = normalizeCurrency(service.currency);
+    if (!currency) return;
     indexesByCurrency[currency].push(index);
     weightsByCurrency[currency].push(toNum(service.sale_price));
   });
@@ -273,8 +251,14 @@ export function buildServiceFinancialRows(
     const saleDistribution = input.useBookingSaleTotal
       ? distributeTotal(input.bookingSaleNoInt[currency] || 0, weights)
       : weights.map((w) => (Number.isFinite(w) ? w : 0));
-    const paidDistribution = distributeTotal(input.bookingPaid[currency] || 0, weights);
-    const debtDistribution = distributeTotal(input.bookingDebt[currency] || 0, weights);
+    const paidDistribution = distributeTotal(
+      input.bookingPaid[currency] || 0,
+      weights,
+    );
+    const debtDistribution = distributeTotal(
+      input.bookingDebt[currency] || 0,
+      weights,
+    );
     const operatorDebtDistribution = distributeTotal(
       input.bookingOperatorDebt[currency] || 0,
       weights,
@@ -287,8 +271,14 @@ export function buildServiceFinancialRows(
     for (let i = 0; i < indexes.length; i += 1) {
       const serviceIndex = indexes[i];
       allocatedSaleByService[serviceIndex][currency] = saleDistribution[i] || 0;
-      allocatedPaidByService[serviceIndex][currency] = paidDistribution[i] || 0;
-      allocatedDebtByService[serviceIndex][currency] = debtDistribution[i] || 0;
+      const customer = input.customerByService?.[serviceIndex];
+      if (customer && input.useBookingSaleTotal)
+        allocatedSaleByService[serviceIndex][currency] = customer.sale;
+      allocatedPaidByService[serviceIndex][currency] =
+        customer?.paid ?? paidDistribution[i] ?? 0;
+      allocatedDebtByService[serviceIndex][currency] = customer
+        ? Math.round((customer.sale - customer.paid) * 100) / 100
+        : debtDistribution[i] || 0;
       allocatedOperatorDebtByService[serviceIndex][currency] =
         operatorDebtDistribution[i] || 0;
       allocatedCommNetByService[serviceIndex][currency] =
@@ -296,20 +286,26 @@ export function buildServiceFinancialRows(
     }
   }
 
-  return services.map((service, serviceIndex) => {
+  const rows: ServiceFinancialRow[] = [];
+  services.forEach((service, serviceIndex) => {
     const currency = normalizeCurrency(service.currency);
+    if (!currency) return;
     const taxByCurrency = initTaxByCurrency();
-    taxByCurrency[currency] = buildServiceTaxBucket(service, input.transferFeePct);
+    taxByCurrency[currency] = buildServiceTaxBucket(
+      service,
+      input.transferFeePct,
+    );
 
     if (input.useBookingSaleTotal) {
       taxByCurrency[currency].commNet =
         allocatedCommNetByService[serviceIndex][currency] || 0;
     }
 
-    return {
+    rows.push({
       serviceIndex,
       id_service:
-        typeof service.id_service === "number" && Number.isFinite(service.id_service)
+        typeof service.id_service === "number" &&
+        Number.isFinite(service.id_service)
           ? service.id_service
           : null,
       agency_service_id:
@@ -327,8 +323,48 @@ export function buildServiceFinancialRows(
       cost: costByCurrency(currency, service.cost_price),
       paid: allocatedPaidByService[serviceIndex],
       debt: allocatedDebtByService[serviceIndex],
-      operatorDebt: allocatedOperatorDebtByService[serviceIndex],
+      operatorPaid: costByCurrency(currency, service.operator_paid),
+      operatorDebt:
+        input.operatorDebtByService?.[serviceIndex] ??
+        allocatedOperatorDebtByService[serviceIndex],
       taxByCurrency,
-    };
+    });
   });
+
+  // No atribuir un remanente de la reserva a un servicio que no lo recibió.
+  if (input.customerByService) {
+    const saleNoInt = initCurrencyTotals(),
+      paid = initCurrencyTotals(),
+      debt = initCurrencyTotals();
+    for (const code of CURRENCIES) {
+      const sum = (key: "saleNoInt" | "paid" | "debt") =>
+        rows.reduce((n, r) => n + r[key][code], 0);
+      saleNoInt[code] = moneyRound(
+        input.bookingSaleNoInt[code] - sum("saleNoInt"),
+      );
+      paid[code] = moneyRound(input.bookingPaid[code] - sum("paid"));
+      debt[code] = moneyRound(input.bookingDebt[code] - sum("debt"));
+    }
+    if (CURRENCIES.some((c) => saleNoInt[c] || paid[c] || debt[c])) {
+      rows.push({
+        serviceIndex: services.length,
+        id_service: null,
+        agency_service_id: null,
+        type: "Sin imputar",
+        description: "Importes sin servicio asignado",
+        reference: "",
+        departure_date: null,
+        return_date: null,
+        operator_name: "",
+        saleNoInt,
+        paid,
+        debt,
+        cost: initCurrencyTotals(),
+        operatorPaid: initCurrencyTotals(),
+        operatorDebt: initCurrencyTotals(),
+        taxByCurrency: initTaxByCurrency(),
+      });
+    }
+  }
+  return rows;
 }

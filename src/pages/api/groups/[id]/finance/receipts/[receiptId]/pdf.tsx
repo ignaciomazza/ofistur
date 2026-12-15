@@ -1,3 +1,4 @@
+import { readGroupReceiptServiceAllocations } from "@/lib/groups/receiptServiceAllocations";
 import type { NextApiRequest, NextApiResponse } from "next";
 import { Prisma } from "@prisma/client";
 import prisma from "@/lib/prisma";
@@ -205,9 +206,13 @@ export default async function handler(
     }
   }
 
-  const serviceRefs = Array.isArray(receipt.service_refs)
-    ? receipt.service_refs
-    : [];
+  const allocations = readGroupReceiptServiceAllocations(receipt.metadata);
+  // Las referencias anteriores a la versión 1 sólo indican la selección.
+  const serviceRefs = allocations.length
+    ? Array.from(new Set(allocations.map((line) => line.service_id)))
+    : Array.isArray(receipt.service_refs)
+      ? receipt.service_refs
+      : [];
 
   const regularServiceIds: number[] = [];
   const inventoryByEncoded = new Map<number, number>();
@@ -306,7 +311,22 @@ export default async function handler(
       };
     })
     .filter((item): item is PdfServiceLine => item !== null);
-  const pdfItemsPayload = readGroupReceiptPdfItemsFromMetadata(receipt.metadata);
+  const pdfItemsPayload = readGroupReceiptPdfItemsFromMetadata(
+    receipt.metadata,
+  );
+  // Una atribución parcial no implica que todo el recibo se haya aplicado a esa línea.
+  for (const service of servicesForPdf) {
+    const line = allocations.find((a) => a.service_id === service.id);
+    if (line)
+      service.description +=
+        " · Imputado " +
+        line.service_currency +
+        " " +
+        line.amount_service.toLocaleString("es-AR", {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        });
+  }
   const manualServicesForPdf = pdfItemsPayload.items.map((item, idx) => ({
     id: -(idx + 1),
     description: item.description,

@@ -1,4 +1,21 @@
+import {
+  maySettleInstallments,
+  settleInstallments,
+} from "@/lib/receipts/settlement";
+import { withReceiptCredits } from "@/lib/receipts/excess";
+import { buildServiceAllocationAvailabilityByCurrency } from "@/utils/receipts/serviceAllocationBudget";
+import { receiptRequest, writeReceipt } from "@/lib/receipts/write";
+import { syncReceiptCredit } from "@/lib/receipts/credit";
 // src/pages/api/receipts/index.ts
+import {
+  reconcileCustomer,
+  excessOnAllocatedServices,
+} from "@/utils/receipts/serviceScope";
+import {
+  addReceiptToPaidByCurrency,
+  clientDeposits,
+  newExcess,
+} from "@/utils/receipts/paidByCurrency";
 import type { NextApiRequest, NextApiResponse } from "next";
 import prisma, { Prisma } from "@/lib/prisma";
 import { jwtVerify, JWTPayload } from "jose";
@@ -71,6 +88,10 @@ export type ReceiptPaymentLine = {
 
 // Respuesta normalizada (para no romper recibos viejos)
 export type ReceiptPaymentOut = {
+  client_id?: number;
+  operator_id?: number;
+  credit_account_id?: number;
+  client_credit_mode?: "DEBIT" | "CREDIT";
   amount: number;
   payment_method_id: number | null;
   account_id: number | null;
@@ -95,9 +116,15 @@ type ReceiptPaymentLineIn = {
   fee_amount?: unknown;
   fee_label?: unknown;
   operator_id?: unknown;
+  client_id?: unknown;
+  client_credit_mode?: unknown;
+  credit_account_id?: unknown;
 };
- 
+
 type ReceiptPaymentLineNormalized = {
+  client_id?: number;
+  client_credit_mode?: "DEBIT" | "CREDIT";
+  credit_account_id?: number;
   amount: number;
   payment_method_id: number;
   account_id?: number;
@@ -178,6 +205,10 @@ function buildReceiptPaymentSelect(
 ): Prisma.ReceiptPaymentSelect {
   return {
     id_receipt_payment: true,
+    client_id: true,
+    operator_id: true,
+    credit_account_id: true,
+    client_credit_mode: true,
     amount: true,
     payment_method_id: true,
     account_id: true,
@@ -194,6 +225,9 @@ const RECEIPT_SERVICE_ALLOCATION_SELECT = {
   service_id: true,
   amount_service: true,
   service_currency: true,
+  amount_payment: true,
+  payment_currency: true,
+  fx_rate: true,
 } satisfies Prisma.ReceiptServiceAllocationSelect;
 
 type ReceiptPostBody = {
@@ -362,13 +396,12 @@ const toOptionalId = (v: unknown): number | undefined => {
 
 const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 const DEBT_TOLERANCE = 0.01;
-const VALID_RECEIPT_FEE_MODES = new Set<ReceiptFeeMode>([
-  "FIXED",
-  "PERCENT",
-]);
+const VALID_RECEIPT_FEE_MODES = new Set<ReceiptFeeMode>(["FIXED", "PERCENT"]);
 
 const normalizeCurrency = (value: unknown): string => {
-  const code = String(value ?? "").trim().toUpperCase();
+  const code = String(value ?? "")
+    .trim()
+    .toUpperCase();
   if (!code) return "ARS";
   if (["US$", "U$S", "U$D", "DOL"].includes(code)) return "USD";
   if (["$", "AR$"].includes(code)) return "ARS";
@@ -468,7 +501,8 @@ function parseReceiptServiceAllocations(
     if (!Number.isFinite(service_id) || service_id <= 0) continue;
     if (!Number.isFinite(amount_service)) continue;
 
-    const hasAmountPayment = Number.isFinite(amount_payment) && amount_payment > 0;
+    const hasAmountPayment =
+      Number.isFinite(amount_payment) && amount_payment > 0;
     const hasFxRate = Number.isFinite(fx_rate) && fx_rate > 0;
     out.push({
       service_id: Math.trunc(service_id),
@@ -476,373 +510,10 @@ function parseReceiptServiceAllocations(
       ...(service_currency ? { service_currency } : {}),
       ...(hasAmountPayment ? { amount_payment: round2(amount_payment) } : {}),
       ...(payment_currency ? { payment_currency } : {}),
-      ...(hasFxRate ? { fx_rate: round2(fx_rate) } : {}),
+      ...(hasFxRate ? { fx_rate: Number(fx_rate.toFixed(6)) } : {}),
     });
   }
 
-  return out;
-}
-
-const normalizeSaleTotals = (input: unknown): Record<string, number> => {
-  const out: Record<string, number> = {};
-  if (!input || typeof input !== "object" || Array.isArray(input)) return out;
-  const obj = input as Record<string, unknown>;
-  for (const [keyRaw, val] of Object.entries(obj)) {
-    const key = normalizeCurrency(keyRaw);
-    const n = typeof val === "number" ? val : Number(String(val).replace(",", "."));
-    if (Number.isFinite(n) && n >= 0) out[key] = n;
-  }
-  return out;
-};
-
-type ServiceDebtInput = {
-  id_service: number;
-  currency: string | null;
-  sale_price: number | string | Prisma.Decimal | null;
-  card_interest?: number | string | Prisma.Decimal | null;
-  taxableCardInterest?: number | string | Prisma.Decimal | null;
-  vatOnCardInterest?: number | string | Prisma.Decimal | null;
-};
-
-function buildSelectedServiceSalesByCurrency(args: {
-  selectedServiceIds: number[];
-  services: ServiceDebtInput[];
-  bookingSaleMode: boolean;
-  bookingSaleTotals: Record<string, number>;
-}): Record<string, number> {
-  const out: Record<string, number> = {};
-  const selectedSet = new Set(args.selectedServiceIds);
-  const add = (code: string, amount: number) => {
-    if (!Number.isFinite(amount) || amount <= 0) return;
-    out[code] = round2((out[code] || 0) + amount);
-  };
-
-  if (args.bookingSaleMode) {
-    const saleTotalsByCurrencyFromServices: Record<string, number> = {};
-
-    for (const svc of args.services) {
-      const code = normalizeCurrency(svc.currency || "ARS");
-      const sale = Math.max(0, toNum(svc.sale_price));
-      saleTotalsByCurrencyFromServices[code] = round2(
-        (saleTotalsByCurrencyFromServices[code] || 0) + sale,
-      );
-    }
-
-    const saleTotalsByCurrency =
-      Object.keys(args.bookingSaleTotals).length > 0
-        ? args.bookingSaleTotals
-        : saleTotalsByCurrencyFromServices;
-
-    for (const [code, totalRaw] of Object.entries(saleTotalsByCurrency)) {
-      const total = Math.max(0, toNum(totalRaw));
-      if (total <= 0) continue;
-      add(code, total);
-    }
-
-    return out;
-  }
-
-  for (const svc of args.services) {
-    if (!selectedSet.has(svc.id_service)) continue;
-    const code = normalizeCurrency(svc.currency || "ARS");
-    const sale = Math.max(0, toNum(svc.sale_price));
-    const splitInterest =
-      toNum(svc.taxableCardInterest) + toNum(svc.vatOnCardInterest);
-    const cardInterest = splitInterest > 0 ? splitInterest : toNum(svc.card_interest);
-    const serviceTotal = Math.max(0, sale + (Number.isFinite(cardInterest) ? cardInterest : 0));
-    add(code, serviceTotal);
-  }
-
-  return out;
-}
-
-function addUnallocatedReceiptPaidByCurrencyForSelection(args: {
-  target: Record<string, number>;
-  receipt: ReceiptDebtView;
-  selectedServiceIds: Set<number>;
-  allServiceIds: number[];
-  serviceCurrencyById: Map<number, string>;
-  serviceWeightById: Map<number, number>;
-}) {
-  const rawScopeIds = normalizeIdList(args.receipt.serviceIds);
-  const validScopedIds = rawScopeIds.filter((id) =>
-    args.serviceCurrencyById.has(id),
-  );
-  const scopeIds =
-    validScopedIds.length > 0
-      ? validScopedIds
-      : args.allServiceIds.filter((id) => args.serviceCurrencyById.has(id));
-  if (scopeIds.length === 0) return;
-
-  const selectedScopeIds = scopeIds.filter((id) => args.selectedServiceIds.has(id));
-  if (selectedScopeIds.length === 0) return;
-
-  const fullPaidByCurrency: Record<string, number> = {};
-  addReceiptToPaidByCurrency(fullPaidByCurrency, args.receipt);
-
-  const sumWeight = (ids: number[]) =>
-    ids.reduce((sum, id) => sum + Math.max(0, args.serviceWeightById.get(id) || 0), 0);
-
-  for (const [currencyRaw, amountRaw] of Object.entries(fullPaidByCurrency)) {
-    const currency = normalizeCurrency(currencyRaw || "ARS");
-    const amount = toNum(amountRaw);
-    if (!Number.isFinite(amount) || Math.abs(amount) <= DEBT_TOLERANCE) continue;
-
-    const scopeIdsForCurrency = scopeIds.filter(
-      (id) => args.serviceCurrencyById.get(id) === currency,
-    );
-    const selectedIdsForCurrency = selectedScopeIds.filter(
-      (id) => args.serviceCurrencyById.get(id) === currency,
-    );
-
-    let ratio = 0;
-    const totalWeightForCurrency = sumWeight(scopeIdsForCurrency);
-    const selectedWeightForCurrency = sumWeight(selectedIdsForCurrency);
-    if (
-      totalWeightForCurrency > DEBT_TOLERANCE &&
-      selectedWeightForCurrency > DEBT_TOLERANCE
-    ) {
-      ratio = selectedWeightForCurrency / totalWeightForCurrency;
-    } else if (scopeIdsForCurrency.length > 0 && selectedIdsForCurrency.length > 0) {
-      ratio = selectedIdsForCurrency.length / scopeIdsForCurrency.length;
-    } else {
-      const totalWeight = sumWeight(scopeIds);
-      const selectedWeight = sumWeight(selectedScopeIds);
-      if (totalWeight > DEBT_TOLERANCE && selectedWeight > DEBT_TOLERANCE) {
-        ratio = selectedWeight / totalWeight;
-      } else {
-        ratio = selectedScopeIds.length / scopeIds.length;
-      }
-    }
-
-    if (!Number.isFinite(ratio) || ratio <= 0) continue;
-    const proratedAmount = round2(amount * ratio);
-    if (Math.abs(proratedAmount) <= DEBT_TOLERANCE) continue;
-    args.target[currency] = round2((args.target[currency] || 0) + proratedAmount);
-  }
-}
-
-type ReceiptDebtView = {
-  serviceIds?: number[] | null;
-  service_allocations?: Array<{
-    service_id?: number | string | null;
-    amount_service?: number | string | Prisma.Decimal | null;
-    service_currency?: string | null;
-  }> | null;
-  amount: number | string | Prisma.Decimal | null;
-  amount_currency: string | null;
-  payment_fee_amount?: number | string | Prisma.Decimal | null;
-  base_amount?: number | string | Prisma.Decimal | null;
-  base_currency?: string | null;
-  payments?: Array<{
-    amount?: number | string | Prisma.Decimal | null;
-    payment_currency?: string | null;
-    fee_amount?: number | string | Prisma.Decimal | null;
-  }> | null;
-};
-
-function addReceiptToPaidByCurrency(
-  target: Record<string, number>,
-  receipt: ReceiptDebtView,
-  options?: { selectedServiceIds?: Set<number> },
-) {
-  const selectedServiceIds = options?.selectedServiceIds;
-  const rawAllocations = Array.isArray(receipt.service_allocations)
-    ? receipt.service_allocations
-    : [];
-
-  if (selectedServiceIds && rawAllocations.length > 0) {
-    for (const alloc of rawAllocations) {
-      const serviceId = Number(alloc?.service_id);
-      if (!Number.isFinite(serviceId) || serviceId <= 0) continue;
-      if (!selectedServiceIds.has(Math.trunc(serviceId))) continue;
-      const amount = toNum(alloc?.amount_service ?? 0);
-      if (!Number.isFinite(amount) || Math.abs(amount) <= DEBT_TOLERANCE)
-        continue;
-      const currency = normalizeCurrency(alloc?.service_currency || "ARS");
-      target[currency] = round2((target[currency] || 0) + amount);
-    }
-    return;
-  }
-
-  const amountCurrency = normalizeCurrency(receipt.amount_currency || "ARS");
-  const parsedAmount = toNum(receipt.amount ?? 0);
-  const parsedFee = toNum(receipt.payment_fee_amount ?? 0);
-  const parsedBase = toNum(receipt.base_amount ?? 0);
-  const amountValue = Number.isFinite(parsedAmount) ? parsedAmount : 0;
-  const feeValue = Number.isFinite(parsedFee) ? parsedFee : 0;
-  const baseValue = Number.isFinite(parsedBase) ? parsedBase : 0;
-  const baseCurrency = receipt.base_currency
-    ? normalizeCurrency(receipt.base_currency)
-    : null;
-  const paymentLines = Array.isArray(receipt.payments) ? receipt.payments : [];
-  const lineFeeTotal = paymentLines.reduce(
-    (sum, line) => sum + toNum(line?.fee_amount ?? 0),
-    0,
-  );
-  const feeRemainder = feeValue - lineFeeTotal;
-
-  // Respetar signo para contemplar ajustes/reversiones de recibos históricos.
-  if (baseCurrency && Math.abs(baseValue) > DEBT_TOLERANCE) {
-    const hasDirectBasePaymentLine =
-      paymentLines.length > 0 &&
-      paymentLines.some((line) => {
-        const lineCurrency = normalizeCurrency(
-          line?.payment_currency || amountCurrency,
-        );
-        if (lineCurrency !== baseCurrency) return false;
-        const lineAmount = toNum(line?.amount ?? 0);
-        const lineFee = toNum(line?.fee_amount ?? 0);
-        return Math.abs(lineAmount + lineFee) > DEBT_TOLERANCE;
-      });
-
-    const feeInBaseCurrency =
-      paymentLines.length > 0
-        ? paymentLines.reduce((sum, line) => {
-            const lineCurrency = normalizeCurrency(
-              line?.payment_currency || amountCurrency,
-            );
-            if (lineCurrency !== baseCurrency) return sum;
-            return sum + toNum(line?.fee_amount ?? 0);
-          }, 0)
-        : baseCurrency === amountCurrency
-          ? feeValue
-          : 0;
-    const feeInBaseWithRemainder =
-      feeInBaseCurrency +
-      (Math.abs(feeRemainder) > DEBT_TOLERANCE && baseCurrency === amountCurrency
-        ? feeRemainder
-        : 0);
-    const credited = baseValue + feeInBaseWithRemainder;
-    if (Math.abs(credited) <= DEBT_TOLERANCE) return;
-    target[baseCurrency] = round2((target[baseCurrency] || 0) + credited);
-
-    if (hasDirectBasePaymentLine) {
-      for (const line of paymentLines) {
-        const lineCurrency = normalizeCurrency(
-          line?.payment_currency || amountCurrency,
-        );
-        if (lineCurrency === baseCurrency) continue;
-        const lineAmount = toNum(line?.amount ?? 0);
-        const lineFee = toNum(line?.fee_amount ?? 0);
-        const creditedLine = lineAmount + lineFee;
-        if (Math.abs(creditedLine) <= DEBT_TOLERANCE) continue;
-        target[lineCurrency] = round2((target[lineCurrency] || 0) + creditedLine);
-      }
-      if (
-        Math.abs(feeRemainder) > DEBT_TOLERANCE &&
-        amountCurrency !== baseCurrency
-      ) {
-        target[amountCurrency] = round2(
-          (target[amountCurrency] || 0) + feeRemainder,
-        );
-      }
-    }
-    return;
-  }
-
-  if (paymentLines.length > 0) {
-    for (const line of paymentLines) {
-      const lineCurrency = normalizeCurrency(
-        line?.payment_currency || amountCurrency,
-      );
-      const lineAmount = toNum(line?.amount ?? 0);
-      const lineFee = toNum(line?.fee_amount ?? 0);
-      const credited = lineAmount + lineFee;
-      if (Math.abs(credited) <= DEBT_TOLERANCE) continue;
-      target[lineCurrency] = round2((target[lineCurrency] || 0) + credited);
-    }
-    if (Math.abs(feeRemainder) > DEBT_TOLERANCE) {
-      target[amountCurrency] = round2(
-        (target[amountCurrency] || 0) + feeRemainder,
-      );
-    }
-    return;
-  }
-
-  const credited = amountValue + feeValue;
-  if (Math.abs(credited) <= DEBT_TOLERANCE) return;
-  target[amountCurrency] = round2((target[amountCurrency] || 0) + credited);
-}
-
-function buildServiceAllocationAvailabilityByCurrency(
-  receipt: ReceiptDebtView,
-): Record<string, number> {
-  const out: Record<string, number> = {};
-  const amountCurrency = normalizeCurrency(receipt.amount_currency || "ARS");
-  const parsedFee = toNum(receipt.payment_fee_amount ?? 0);
-  const parsedBase = toNum(receipt.base_amount ?? 0);
-  const feeValue = Number.isFinite(parsedFee) ? parsedFee : 0;
-  const baseValue = Number.isFinite(parsedBase) ? parsedBase : 0;
-  const baseCurrency = receipt.base_currency
-    ? normalizeCurrency(receipt.base_currency)
-    : null;
-  const paymentLines = Array.isArray(receipt.payments) ? receipt.payments : [];
-
-  if (paymentLines.length > 0) {
-    let lineFeeTotal = 0;
-    for (const line of paymentLines) {
-      const lineCurrency = normalizeCurrency(
-        line?.payment_currency || amountCurrency,
-      );
-      const lineAmount = toNum(line?.amount ?? 0);
-      const lineFee = toNum(line?.fee_amount ?? 0);
-      lineFeeTotal += lineFee;
-      const credited = lineAmount + lineFee;
-      if (Math.abs(credited) <= DEBT_TOLERANCE) continue;
-      out[lineCurrency] = round2((out[lineCurrency] || 0) + credited);
-    }
-
-    const feeRemainder = feeValue - lineFeeTotal;
-    if (Math.abs(feeRemainder) > DEBT_TOLERANCE) {
-      out[amountCurrency] = round2((out[amountCurrency] || 0) + feeRemainder);
-    }
-
-    // Si no hay pagos directos en moneda base, usar la conversión base como respaldo.
-    if (baseCurrency && Math.abs(baseValue) > DEBT_TOLERANCE) {
-      const hasDirectBaseCurrency =
-        Math.abs(out[baseCurrency] || 0) > DEBT_TOLERANCE;
-      if (!hasDirectBaseCurrency) {
-        const feeInBaseFromLines = paymentLines.reduce((sum, line) => {
-          const lineCurrency = normalizeCurrency(
-            line?.payment_currency || amountCurrency,
-          );
-          if (lineCurrency !== baseCurrency) return sum;
-          return sum + toNum(line?.fee_amount ?? 0);
-        }, 0);
-        const feeInBaseWithRemainder =
-          feeInBaseFromLines +
-          (Math.abs(feeRemainder) > DEBT_TOLERANCE &&
-          amountCurrency === baseCurrency
-            ? feeRemainder
-            : 0);
-        const converted = baseValue + feeInBaseWithRemainder;
-        if (Math.abs(converted) > DEBT_TOLERANCE) {
-          out[baseCurrency] = round2(
-            Math.max(out[baseCurrency] || 0, converted),
-          );
-        }
-      }
-    }
-
-    return out;
-  }
-
-  if (baseCurrency && Math.abs(baseValue) > DEBT_TOLERANCE) {
-    const feeInBase = amountCurrency === baseCurrency ? feeValue : 0;
-    const credited = baseValue + feeInBase;
-    if (Math.abs(credited) > DEBT_TOLERANCE) {
-      out[baseCurrency] = round2((out[baseCurrency] || 0) + credited);
-    }
-    return out;
-  }
-
-  const parsedAmount = toNum(receipt.amount ?? 0);
-  const amountValue = Number.isFinite(parsedAmount) ? parsedAmount : 0;
-  const credited = amountValue + feeValue;
-  if (Math.abs(credited) > DEBT_TOLERANCE) {
-    out[amountCurrency] = round2((out[amountCurrency] || 0) + credited);
-  }
   return out;
 }
 
@@ -877,6 +548,11 @@ function normalizePaymentsFromReceipt(r: unknown): ReceiptPaymentOut[] {
         fee_value: Number.isFinite(feeValueRaw) ? feeValueRaw : null,
         fee_amount: Number.isFinite(feeAmountRaw) ? feeAmountRaw : null,
         fee_label: feeLabel,
+        credit_account_id: toOptionalId(pay.credit_account_id),
+        client_id: toOptionalId(pay.client_id),
+        operator_id: toOptionalId(pay.operator_id),
+        client_credit_mode:
+          pay.client_credit_mode === "CREDIT" ? "CREDIT" : "DEBIT",
       };
     });
   }
@@ -921,9 +597,7 @@ function normalizeServiceAllocationsFromReceipt(
       const rec = (item ?? {}) as Record<string, unknown>;
       const serviceId = Number(rec.service_id);
       const amountRaw = toNum(rec.amount_service);
-      const amountService = Number.isFinite(amountRaw)
-        ? round2(amountRaw)
-        : 0;
+      const amountService = Number.isFinite(amountRaw) ? round2(amountRaw) : 0;
       const currency = normalizeCurrency(rec.service_currency ?? "ARS");
       const amountPaymentRaw = toNum(rec.amount_payment);
       const amountPayment = Number.isFinite(amountPaymentRaw)
@@ -933,7 +607,9 @@ function normalizeServiceAllocationsFromReceipt(
         ? normalizeCurrency(rec.payment_currency)
         : "";
       const fxRateRaw = toNum(rec.fx_rate);
-      const fxRate = Number.isFinite(fxRateRaw) ? round2(fxRateRaw) : 0;
+      const fxRate = Number.isFinite(fxRateRaw)
+        ? Number(fxRateRaw.toFixed(6))
+        : 0;
       const allocIdRaw = Number(rec.id_receipt_service_allocation);
       return {
         id_receipt_service_allocation:
@@ -957,6 +633,7 @@ function normalizeServiceAllocationsFromReceipt(
 async function ensureBookingInAgency(
   bookingId: number,
   agencyId: number,
+  db: Prisma.TransactionClient = prisma,
 ): Promise<{
   id_booking: number;
   id_agency: number;
@@ -964,7 +641,7 @@ async function ensureBookingInAgency(
   sale_totals: Prisma.JsonValue | null;
   use_booking_sale_total_override: boolean | null;
 }> {
-  const b = await prisma.booking.findUnique({
+  const b = await db.booking.findUnique({
     where: { id_booking: bookingId },
     select: {
       id_booking: true,
@@ -981,8 +658,11 @@ async function ensureBookingInAgency(
   return b;
 }
 
-async function nextReceiptNumberForBooking(bookingId: number) {
-  const existing = await prisma.receipt.findMany({
+async function nextReceiptNumberForBooking(
+  bookingId: number,
+  db: Prisma.TransactionClient,
+) {
+  const existing = await db.receipt.findMany({
     where: { receipt_number: { startsWith: `${bookingId}-` } },
     select: { receipt_number: true },
   });
@@ -995,8 +675,11 @@ async function nextReceiptNumberForBooking(bookingId: number) {
   return `${bookingId}-${nextIdx}`;
 }
 
-async function nextReceiptNumberForAgency(agencyId: number) {
-  const existing = await prisma.receipt.findMany({
+async function nextReceiptNumberForAgency(
+  agencyId: number,
+  db: Prisma.TransactionClient,
+) {
+  const existing = await db.receipt.findMany({
     where: {
       receipt_number: { startsWith: `A${agencyId}-` },
     },
@@ -1032,13 +715,14 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
       ? req.query.bookingId[0]
       : req.query.bookingId;
     const bookingId = Number(bookingIdParam);
-    const debugDebt = String(
-      Array.isArray(req.query.debugDebt)
-        ? req.query.debugDebt[0]
-        : req.query.debugDebt ?? "",
-    )
-      .trim()
-      .toLowerCase() === "1";
+    const debugDebt =
+      String(
+        Array.isArray(req.query.debugDebt)
+          ? req.query.debugDebt[0]
+          : (req.query.debugDebt ?? ""),
+      )
+        .trim()
+        .toLowerCase() === "1";
 
     const financeGrants = await getFinanceSectionGrants(
       authAgencyId,
@@ -1091,7 +775,9 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
         },
       });
 
-      const normalized = receipts.map((r) => ({
+      const normalized = (
+        await withReceiptCredits(prisma, authAgencyId, receipts)
+      ).map((r) => ({
         ...r,
         public_id:
           r.agency_receipt_id != null
@@ -1140,10 +826,14 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
             new Set(
               allocationRows
                 .filter(
-                  (alloc) => Math.abs(toNum(alloc?.amount_service ?? 0)) > DEBT_TOLERANCE,
+                  (alloc) =>
+                    Math.abs(toNum(alloc?.amount_service ?? 0)) >
+                    DEBT_TOLERANCE,
                 )
                 .map((alloc) => Number(alloc?.service_id))
-                .filter((id) => Number.isFinite(id) && bookingServiceIdSet.has(id))
+                .filter(
+                  (id) => Number.isFinite(id) && bookingServiceIdSet.has(id),
+                )
                 .map((id) => Math.trunc(id)),
             ),
           );
@@ -1278,7 +968,7 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
       ? req.query.verification_status[0]
       : Array.isArray(req.query.verificationStatus)
         ? req.query.verificationStatus[0]
-        : req.query.verification_status ?? req.query.verificationStatus ?? "";
+        : (req.query.verification_status ?? req.query.verificationStatus ?? "");
 
     const verificationStatus = String(verificationStatusRaw || "")
       .trim()
@@ -1290,10 +980,10 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
         ? req.query.verify_scope[0]
         : Array.isArray(req.query.verificationScope)
           ? req.query.verificationScope[0]
-          : req.query.verification_scope ??
+          : (req.query.verification_scope ??
             req.query.verify_scope ??
             req.query.verificationScope ??
-            "";
+            "");
 
     const verificationScope = ["1", "true", "yes", "on"].includes(
       String(verificationScopeRaw || "")
@@ -1424,7 +1114,11 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
                 booking: {
                   OR: [
                     { titular_id: { in: matchedClientIds } },
-                    { clients: { some: { id_client: { in: matchedClientIds } } } },
+                    {
+                      clients: {
+                        some: { id_client: { in: matchedClientIds } },
+                      },
+                    },
                   ],
                 },
               },
@@ -1542,7 +1236,9 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
               ],
             });
           } else {
-            whereAND.push({ payment_method_id: { in: rule.payment_method_ids } });
+            whereAND.push({
+              payment_method_id: { in: rule.payment_method_ids },
+            });
           }
         }
 
@@ -1668,12 +1364,15 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
     const formatClientLabel = (clientId: number): string => {
       const found = receiptClientById.get(clientId);
       if (!found) return `N°${clientId}`;
-      const fullName = `${found.first_name ?? ""} ${found.last_name ?? ""}`.trim();
+      const fullName =
+        `${found.first_name ?? ""} ${found.last_name ?? ""}`.trim();
       const displayId = found.agency_client_id ?? found.id_client ?? clientId;
       return fullName ? `${fullName} · N°${displayId}` : `N°${displayId}`;
     };
 
-    const normalized = items.map((r) => {
+    const normalized = (
+      await withReceiptCredits(prisma, authAgencyId, items)
+    ).map((r) => {
       const public_id =
         r.agency_receipt_id != null
           ? encodePublicId({
@@ -1728,45 +1427,40 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
  * ====================================================== */
 
 async function handlePost(req: NextApiRequest, res: NextApiResponse) {
-    const authUser = await getUserFromAuth(req);
-    const authUserId = authUser?.id_user;
-    const authAgencyId = authUser?.id_agency;
-    const authRole = authUser?.role ?? "";
+  const authUser = await getUserFromAuth(req);
+  const authUserId = authUser?.id_user;
+  const authAgencyId = authUser?.id_agency;
+  const authRole = authUser?.role ?? "";
 
-    if (!authUserId || !authAgencyId) {
-      return res.status(401).json({ error: "No autenticado" });
-    }
+  if (!authUserId || !authAgencyId) {
+    return res.status(401).json({ error: "No autenticado" });
+  }
 
-    const financeGrants = await getFinanceSectionGrants(
+  const financeGrants = await getFinanceSectionGrants(authAgencyId, authUserId);
+  const canReceipts = canAccessFinanceSection(
+    authRole,
+    financeGrants,
+    "receipts",
+  );
+  let canReceiptsForm = false;
+  if (!canReceipts) {
+    const bookingGrants = await getBookingComponentGrants(
       authAgencyId,
       authUserId,
     );
-    const canReceipts = canAccessFinanceSection(
+    canReceiptsForm = canAccessBookingComponent(
       authRole,
-      financeGrants,
-      "receipts",
+      bookingGrants,
+      "receipts_form",
     );
-    let canReceiptsForm = false;
-    if (!canReceipts) {
-      const bookingGrants = await getBookingComponentGrants(
-        authAgencyId,
-        authUserId,
-      );
-      canReceiptsForm = canAccessBookingComponent(
-        authRole,
-        bookingGrants,
-        "receipts_form",
-      );
-    }
+  }
 
-    if (!canReceipts && !canReceiptsForm) {
-      return res.status(403).json({ error: "Sin permisos" });
-    }
+  if (!canReceipts && !canReceiptsForm) {
+    return res.status(403).json({ error: "Sin permisos" });
+  }
   const schemaFlags = await getReceiptSchemaFlags();
 
   const rawBody = req.body;
-  // eslint-disable-next-line no-console
-  console.log("[API] POST /api/receipts raw body:", rawBody);
 
   if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
     return res.status(400).json({ error: "Body inválido o vacío" });
@@ -1821,7 +1515,23 @@ async function handlePost(req: NextApiRequest, res: NextApiResponse) {
     rawServiceAllocations,
   );
   let normalizedClientIds = normalizeIdList(rawClientIds);
-  const allowClientCreditExcess = Boolean(allow_client_credit_excess);
+  const allowClientCreditExcess = allow_client_credit_excess === true;
+  const installments = normalizeIdList(rawBody.settle_payment_ids);
+  if (rawBody.settle_payment_ids !== undefined) {
+    if (
+      !hasBooking ||
+      !Array.isArray(rawBody.settle_payment_ids) ||
+      !installments.length ||
+      installments.length !== rawBody.settle_payment_ids.length
+    )
+      return res
+        .status(400)
+        .json({ error: "Revisá las cuotas seleccionadas." });
+    if (!(await maySettleInstallments(authAgencyId, authRole, financeGrants)))
+      return res
+        .status(403)
+        .json({ error: "Sin permisos para liquidar cuotas." });
+  }
   const requestedClientCreditClientId = toOptionalId(client_credit_client_id);
 
   if (!hasBooking && normalizedRequestedServiceAllocations.length > 0) {
@@ -1837,7 +1547,10 @@ async function handlePost(req: NextApiRequest, res: NextApiResponse) {
   if (!isNonEmptyString(amountString)) {
     return res.status(400).json({ error: "amountString es requerido" });
   }
-  if (!isNonEmptyString(amountCurrencyISO) && !(Array.isArray(payments) && payments.length > 0)) {
+  if (
+    !isNonEmptyString(amountCurrencyISO) &&
+    !(Array.isArray(payments) && payments.length > 0)
+  ) {
     return res.status(400).json({ error: "amountCurrency es requerido (ISO)" });
   }
 
@@ -1885,6 +1598,10 @@ async function handlePost(req: NextApiRequest, res: NextApiResponse) {
         fee_amount: normalizedFee.fee_amount,
         fee_label: feeLabel,
         operator_id: toOptionalId(p.operator_id),
+        credit_account_id: toOptionalId(p.credit_account_id),
+        client_id: toOptionalId(p.client_id),
+        client_credit_mode:
+          p.client_credit_mode === "CREDIT" ? "CREDIT" : "DEBIT",
       };
     });
 
@@ -1943,506 +1660,506 @@ async function handlePost(req: NextApiRequest, res: NextApiResponse) {
   if (!Number.isFinite(amountNum)) {
     return res.status(400).json({ error: "amount numérico inválido" });
   }
- 
+
   let serviceIdsForReceipt = normalizedServiceIds;
   let serviceAllocationsForReceipt: ReceiptServiceAllocationNormalized[] = [];
   let clientCreditExcessByCurrency: Record<string, number> = {};
   let clientCreditClientId: number | null = null;
 
   try {
-    // Si hay booking: validar pertenencia y servicios
-    if (hasBooking) {
-      const booking = await ensureBookingInAgency(bookingId, authAgencyId);
-
-      const calcConfig = await prisma.serviceCalcConfig.findUnique({
-        where: { id_agency: authAgencyId },
-        select: {
-          use_booking_sale_total: true,
-          billing_breakdown_mode: true,
-          booking_access_rules: true,
-        },
-      });
-      const receiptServiceSelectionMode =
-        extractReceiptServiceSelectionModeFromBookingAccessRules(
-          calcConfig?.booking_access_rules,
-        );
-
-      const inheritedUseBookingSaleTotal = Boolean(calcConfig?.use_booking_sale_total);
-      const bookingSaleMode =
-        typeof booking.use_booking_sale_total_override === "boolean"
-          ? booking.use_booking_sale_total_override
-          : inheritedUseBookingSaleTotal;
-      const bookingSaleTotals = normalizeSaleTotals(booking.sale_totals);
-
-      const services = await prisma.service.findMany({
-        where: { booking_id: bookingId },
-        select: {
-          id_service: true,
-          currency: true,
-          sale_price: true,
-          card_interest: true,
-          taxableCardInterest: true,
-          vatOnCardInterest: true,
-        },
-      });
-
-      const allServiceIds = services.map((s) => s.id_service);
-      let resolvedServiceIds = normalizedServiceIds;
-
-      if (receiptServiceSelectionMode === "booking") {
-        resolvedServiceIds = allServiceIds;
-      } else if (
-        receiptServiceSelectionMode === "optional" &&
-        resolvedServiceIds.length === 0
+    if (!canReceipts) {
+      if (
+        !hasBooking ||
+        !(await canAccessBookingByRole(
+          authUser as DecodedUser,
+          await ensureBookingInAgency(bookingId, authAgencyId),
+        ))
       ) {
-        resolvedServiceIds = allServiceIds;
-      } else if (
-        receiptServiceSelectionMode === "required" &&
-        resolvedServiceIds.length === 0
-      ) {
-        return res.status(400).json({
-          error:
-            "serviceIds debe tener al menos un ID para recibos asociados a una reserva",
+        return res
+          .status(403)
+          .json({ error: "Sin permisos para cobrar en esta reserva." });
+      }
+    }
+    return await writeReceipt(res, authAgencyId, async (tx, res) => {
+      const request = await receiptRequest(
+        tx,
+        authAgencyId,
+        authUserId,
+        rawBody,
+      );
+      if (request?.receiptId) {
+        const replay = await tx.receipt.findFirst({
+          where: { id_agency: authAgencyId, id_receipt: request.receiptId },
+          include: {
+            payments: { select: buildReceiptPaymentSelect(schemaFlags) },
+            service_allocations: { select: RECEIPT_SERVICE_ALLOCATION_SELECT },
+          },
+        });
+        if (!replay)
+          return res
+            .status(409)
+            .json({ error: "El recibo de esta solicitud fue eliminado." });
+        res.setHeader("X-Receipt-Id", String(replay.id_receipt));
+        return res.status(200).json({
+          receipt: {
+            ...(await withReceiptCredits(tx, authAgencyId, [replay]))[0],
+            public_id:
+              replay.agency_receipt_id == null
+                ? null
+                : encodePublicId({
+                    t: "receipt",
+                    a: authAgencyId,
+                    i: replay.agency_receipt_id,
+                  }),
+            payments: normalizePaymentsFromReceipt(replay),
+            service_allocations: normalizeServiceAllocationsFromReceipt(replay),
+          },
+          replayed: true,
+          ...(installments.length ? { installments_settled: true } : {}),
+          credit_entries_saved: true,
         });
       }
 
-      const okServiceIds = new Set(services.map((s) => s.id_service));
-      const badServices = resolvedServiceIds.filter((id) => !okServiceIds.has(id));
-
-      if (badServices.length > 0) {
-        return res
-          .status(400)
-          .json({ error: "Algún servicio no pertenece a la reserva" });
-      }
-
-      if (bookingSaleMode) {
-        serviceIdsForReceipt = allServiceIds;
-      } else {
-        serviceIdsForReceipt = resolvedServiceIds;
-      }
-
-      if (normalizedRequestedServiceAllocations.length > 0) {
-        const serviceMap = new Map(
-          services.map((service) => [service.id_service, service]),
+      // Si hay booking: validar pertenencia y servicios
+      if (hasBooking) {
+        const booking = await ensureBookingInAgency(
+          bookingId,
+          authAgencyId,
+          tx,
         );
-        const validServiceIds = new Set(serviceIdsForReceipt);
-        const deduped = new Map<number, ReceiptServiceAllocationNormalized>();
 
-        for (const alloc of normalizedRequestedServiceAllocations) {
-          if (alloc.amount_service <= 0) {
-            return res.status(400).json({
-              error: "serviceAllocations debe tener montos mayores a 0.",
-            });
-          }
-          if (deduped.has(alloc.service_id)) {
-            return res.status(400).json({
-              error: "No podés repetir servicios en serviceAllocations.",
-            });
-          }
-          if (!okServiceIds.has(alloc.service_id)) {
-            return res.status(400).json({
-              error:
-                "Algún servicio de serviceAllocations no pertenece a la reserva.",
-            });
-          }
-          if (!validServiceIds.has(alloc.service_id)) {
-            return res.status(400).json({
-              error:
-                "serviceAllocations solo puede incluir servicios aplicados al recibo.",
-            });
-          }
+        const calcConfig = await tx.serviceCalcConfig.findUnique({
+          where: { id_agency: authAgencyId },
+          select: {
+            use_booking_sale_total: true,
+            billing_breakdown_mode: true,
+            booking_access_rules: true,
+          },
+        });
+        const receiptServiceSelectionMode =
+          extractReceiptServiceSelectionModeFromBookingAccessRules(
+            calcConfig?.booking_access_rules,
+          );
 
-          const service = serviceMap.get(alloc.service_id);
-          const serviceCurrency = normalizeCurrency(service?.currency || "ARS");
-          const paymentCurrency = alloc.payment_currency
-            ? normalizeCurrency(alloc.payment_currency)
-            : undefined;
-          const amountPayment = toNum(alloc.amount_payment);
-          const isCrossCurrency =
-            Boolean(paymentCurrency) && paymentCurrency !== serviceCurrency;
-          if (
-            alloc.service_currency &&
-            normalizeCurrency(alloc.service_currency) !== serviceCurrency
-          ) {
-            return res.status(400).json({
-              error:
-                "La moneda de serviceAllocations no coincide con la moneda del servicio.",
-            });
-          }
-          if (isCrossCurrency) {
-            if (!Number.isFinite(amountPayment) || amountPayment <= 0) {
-              return res.status(400).json({
-                error:
-                  "Cuando la moneda de pago difiere de la moneda del servicio, serviceAllocations debe incluir amount_payment > 0.",
-              });
-            }
-          }
+        const inheritedUseBookingSaleTotal = Boolean(
+          calcConfig?.use_booking_sale_total,
+        );
+        const bookingSaleMode =
+          typeof booking.use_booking_sale_total_override === "boolean"
+            ? booking.use_booking_sale_total_override
+            : inheritedUseBookingSaleTotal;
+        const bookingSaleTotals = booking.sale_totals;
 
-          deduped.set(alloc.service_id, {
-            service_id: alloc.service_id,
-            amount_service: round2(alloc.amount_service),
-            service_currency: serviceCurrency,
-            ...(isCrossCurrency &&
-            Number.isFinite(amountPayment) &&
-            amountPayment > 0
-              ? { amount_payment: round2(amountPayment) }
-              : {}),
-            ...(paymentCurrency ? { payment_currency: paymentCurrency } : {}),
-            ...(isCrossCurrency &&
-            Number.isFinite(alloc.fx_rate) &&
-            Number(alloc.fx_rate) > 0
-              ? { fx_rate: round2(Number(alloc.fx_rate)) }
-              : {}),
+        const services = await tx.service.findMany({
+          where: { booking_id: bookingId },
+          select: {
+            id_service: true,
+            currency: true,
+            sale_price: true,
+            card_interest: true,
+            taxableCardInterest: true,
+            vatOnCardInterest: true,
+          },
+        });
+
+        const allServiceIds = services.map((s) => s.id_service);
+        let resolvedServiceIds = normalizedServiceIds;
+
+        if (receiptServiceSelectionMode === "booking") {
+          resolvedServiceIds = allServiceIds;
+        } else if (
+          receiptServiceSelectionMode === "optional" &&
+          resolvedServiceIds.length === 0
+        ) {
+          resolvedServiceIds = allServiceIds;
+        } else if (
+          receiptServiceSelectionMode === "required" &&
+          resolvedServiceIds.length === 0
+        ) {
+          return res.status(400).json({
+            error:
+              "serviceIds debe tener al menos un ID para recibos asociados a una reserva",
           });
         }
 
-        serviceAllocationsForReceipt = Array.from(deduped.values());
-      } else {
-        serviceAllocationsForReceipt = [];
-      }
+        const okServiceIds = new Set(services.map((s) => s.id_service));
+        const badServices = resolvedServiceIds.filter(
+          (id) => !okServiceIds.has(id),
+        );
 
-      if (serviceAllocationsForReceipt.length > 0) {
-        const availableByCurrency = buildServiceAllocationAvailabilityByCurrency({
-          amount: amountNum,
-          amount_currency: amountCurrencyISO,
-          payment_fee_amount: paymentFeeAmountNum,
-          base_amount: base_amount ?? null,
-          base_currency: baseCurrencyISO ?? null,
-          payments: normalizedPayments.map((p) => ({
-            amount: p.amount,
-            payment_currency: p.payment_currency,
-            fee_amount: p.fee_amount,
-          })),
+        if (badServices.length > 0) {
+          return res
+            .status(400)
+            .json({ error: "Algún servicio no pertenece a la reserva" });
+        }
+
+        // La selección determina qué se describe. El precio del paquete
+        // determina el saldo aunque se haya elegido un único servicio.
+        serviceIdsForReceipt = resolvedServiceIds;
+
+        if (normalizedRequestedServiceAllocations.length > 0) {
+          const serviceMap = new Map(
+            services.map((service) => [service.id_service, service]),
+          );
+          const validServiceIds = new Set(serviceIdsForReceipt);
+          const deduped = new Map<number, ReceiptServiceAllocationNormalized>();
+
+          for (const alloc of normalizedRequestedServiceAllocations) {
+            if (alloc.amount_service <= 0) {
+              return res.status(400).json({
+                error: "serviceAllocations debe tener montos mayores a 0.",
+              });
+            }
+            if (deduped.has(alloc.service_id)) {
+              return res.status(400).json({
+                error: "No podés repetir servicios en serviceAllocations.",
+              });
+            }
+            if (!okServiceIds.has(alloc.service_id)) {
+              return res.status(400).json({
+                error:
+                  "Algún servicio de serviceAllocations no pertenece a la reserva.",
+              });
+            }
+            if (!validServiceIds.has(alloc.service_id)) {
+              return res.status(400).json({
+                error:
+                  "serviceAllocations solo puede incluir servicios aplicados al recibo.",
+              });
+            }
+
+            const service = serviceMap.get(alloc.service_id);
+            const serviceCurrency = normalizeCurrency(
+              service?.currency || "ARS",
+            );
+            const paymentCurrency = alloc.payment_currency
+              ? normalizeCurrency(alloc.payment_currency)
+              : undefined;
+            const amountPayment = toNum(alloc.amount_payment);
+            const isCrossCurrency =
+              Boolean(paymentCurrency) && paymentCurrency !== serviceCurrency;
+            if (
+              alloc.service_currency &&
+              normalizeCurrency(alloc.service_currency) !== serviceCurrency
+            ) {
+              return res.status(400).json({
+                error:
+                  "La moneda de serviceAllocations no coincide con la moneda del servicio.",
+              });
+            }
+            if (isCrossCurrency) {
+              if (!Number.isFinite(amountPayment) || amountPayment <= 0) {
+                return res.status(400).json({
+                  error:
+                    "Cuando la moneda de pago difiere de la moneda del servicio, serviceAllocations debe incluir amount_payment > 0.",
+                });
+              }
+            }
+
+            deduped.set(alloc.service_id, {
+              service_id: alloc.service_id,
+              amount_service: round2(alloc.amount_service),
+              service_currency: serviceCurrency,
+              ...(isCrossCurrency &&
+              Number.isFinite(amountPayment) &&
+              amountPayment > 0
+                ? { amount_payment: round2(amountPayment) }
+                : {}),
+              ...(paymentCurrency ? { payment_currency: paymentCurrency } : {}),
+              ...(isCrossCurrency &&
+              Number.isFinite(alloc.fx_rate) &&
+              Number(alloc.fx_rate) > 0
+                ? { fx_rate: Number(Number(alloc.fx_rate).toFixed(6)) }
+                : {}),
+            });
+          }
+
+          serviceAllocationsForReceipt = Array.from(deduped.values());
+        } else {
+          serviceAllocationsForReceipt = [];
+        }
+
+        if (serviceAllocationsForReceipt.length > 0) {
+          const availableByCurrency =
+            buildServiceAllocationAvailabilityByCurrency({
+              credit_added_by_currency: clientDeposits(normalizedPayments),
+              amount: amountNum,
+              amount_currency: amountCurrencyISO,
+              payment_fee_amount: paymentFeeAmountNum,
+              base_amount: base_amount ?? null,
+              base_currency: baseCurrencyISO ?? null,
+              payments: normalizedPayments.map((p) => ({
+                amount: p.amount,
+                payment_currency: p.payment_currency,
+                fee_amount: p.fee_amount,
+              })),
+            });
+
+          const allocatedByCurrency = serviceAllocationsForReceipt.reduce<
+            Record<string, number>
+          >((acc, alloc) => {
+            const serviceCurrency = normalizeCurrency(
+              alloc.service_currency || "ARS",
+            );
+            const paymentCurrency = normalizeCurrency(
+              alloc.payment_currency || serviceCurrency,
+            );
+            const isCrossCurrency = paymentCurrency !== serviceCurrency;
+            const amountPayment = toNum(alloc.amount_payment);
+            const amountService = toNum(alloc.amount_service);
+            const amount =
+              isCrossCurrency &&
+              Number.isFinite(amountPayment) &&
+              amountPayment > 0
+                ? amountPayment
+                : amountService;
+            const code = isCrossCurrency ? paymentCurrency : serviceCurrency;
+            acc[code] = round2((acc[code] || 0) + amount);
+            return acc;
+          }, {});
+
+          for (const [code, allocated] of Object.entries(allocatedByCurrency)) {
+            const available = availableByCurrency[code] || 0;
+            if (allocated - available > DEBT_TOLERANCE) {
+              return res.status(400).json({
+                error: `serviceAllocations excede el monto disponible en ${code}.`,
+              });
+            }
+          }
+        }
+
+        const allocationScopeServiceIds = bookingSaleMode
+          ? undefined
+          : new Set(resolvedServiceIds);
+        const existingReceipts = await tx.receipt.findMany({
+          where: {
+            bookingId_booking: bookingId,
+          },
+          select: {
+            id_receipt: true,
+            serviceIds: true,
+            service_allocations: {
+              select: {
+                service_id: true,
+                amount_service: true,
+                service_currency: true,
+                amount_payment: true,
+                payment_currency: true,
+                fx_rate: true,
+              },
+            },
+            amount: true,
+            amount_currency: true,
+            payment_fee_amount: true,
+            base_amount: true,
+            base_currency: true,
+            ...(schemaFlags.hasPaymentLines
+              ? {
+                  payments: {
+                    select: {
+                      amount: true,
+                      ...(schemaFlags.hasPaymentCurrency
+                        ? { payment_currency: true }
+                        : {}),
+                      ...(schemaFlags.hasPaymentFeeAmount
+                        ? { fee_amount: true }
+                        : {}),
+                    },
+                  },
+                }
+              : {}),
+          },
         });
 
-        const allocatedByCurrency = serviceAllocationsForReceipt.reduce<
-          Record<string, number>
-        >((acc, alloc) => {
-          const serviceCurrency = normalizeCurrency(alloc.service_currency || "ARS");
-          const paymentCurrency = normalizeCurrency(
-            alloc.payment_currency || serviceCurrency,
-          );
-          const isCrossCurrency = paymentCurrency !== serviceCurrency;
-          const amountPayment = toNum(alloc.amount_payment);
-          const amountService = toNum(alloc.amount_service);
-          const amount =
-            isCrossCurrency &&
-            Number.isFinite(amountPayment) &&
-            amountPayment > 0
-              ? amountPayment
-              : amountService;
-          const code = isCrossCurrency ? paymentCurrency : serviceCurrency;
-          acc[code] = round2((acc[code] || 0) + amount);
-          return acc;
-        }, {});
-
-        for (const [code, allocated] of Object.entries(allocatedByCurrency)) {
-          const available = availableByCurrency[code] || 0;
-          if (allocated - available > DEBT_TOLERANCE) {
-            return res.status(400).json({
-              error: `serviceAllocations excede el monto disponible en ${code}.`,
-            });
-          }
-        }
-      }
-
-      const salesByCurrency = buildSelectedServiceSalesByCurrency({
-        selectedServiceIds: resolvedServiceIds,
-        services,
-        bookingSaleMode,
-        bookingSaleTotals,
-      });
-
-      const selectedServiceIdSet = new Set(resolvedServiceIds);
-      const allocationScopeServiceIds = bookingSaleMode
-        ? undefined
-        : selectedServiceIdSet;
-      const allBookingServiceIds = services.map((service) => service.id_service);
-      const allBookingServiceIdSet = new Set(allBookingServiceIds);
-      const serviceCurrencyById = new Map(
-        services.map((service) => [
-          service.id_service,
-          normalizeCurrency(service.currency || "ARS"),
-        ]),
-      );
-      const serviceWeightById = new Map(
-        services.map((service) => {
-          const sale = Math.max(0, toNum(service.sale_price));
-          const splitInterest =
-            toNum(service.taxableCardInterest) + toNum(service.vatOnCardInterest);
-          const cardInterest =
-            splitInterest > 0 ? splitInterest : toNum(service.card_interest);
-          const total = Math.max(
-            0,
-            sale + (Number.isFinite(cardInterest) ? cardInterest : 0),
-          );
-          return [service.id_service, round2(total)];
-        }),
-      );
-      const existingReceipts = await prisma.receipt.findMany({
-        where: {
-          bookingId_booking: bookingId,
-        },
-        select: {
-          serviceIds: true,
-          service_allocations: {
-            select: {
-              service_id: true,
-              amount_service: true,
-              service_currency: true,
-            },
-          },
-          amount: true,
-          amount_currency: true,
-          payment_fee_amount: true,
-          base_amount: true,
-          base_currency: true,
-          ...(schemaFlags.hasPaymentLines
-            ? {
-                payments: {
-                  select: {
-                    amount: true,
-                    ...(schemaFlags.hasPaymentCurrency
-                      ? { payment_currency: true }
-                      : {}),
-                    ...(schemaFlags.hasPaymentFeeAmount
-                      ? { fee_amount: true }
-                      : {}),
-                  },
-                },
-              }
-            : {}),
-        },
-      });
-
-      const paidByCurrency: Record<string, number> = {};
-      for (const receipt of existingReceipts) {
-        const receiptAllocationIds = Array.isArray(receipt.service_allocations)
-          ? Array.from(
-              new Set(
-                receipt.service_allocations
-                  .filter(
-                    (alloc) => Math.abs(toNum(alloc?.amount_service ?? 0)) > DEBT_TOLERANCE,
-                  )
-                  .map((alloc) => Number(alloc?.service_id))
-                  .filter((sid) => Number.isFinite(sid) && sid > 0)
-                  .map((sid) => Math.trunc(sid)),
-              ),
-            )
-          : [];
-        const receiptServiceIds = normalizeIdList(receipt.serviceIds).filter((id) =>
-          allBookingServiceIdSet.has(id),
+        const { remaining: remainingBeforeCurrent, rows: debtRows } =
+          reconcileCustomer({
+            services: services,
+            receipts: await withReceiptCredits(
+              tx,
+              authAgencyId,
+              existingReceipts,
+            ),
+            selectedServiceIds: resolvedServiceIds,
+            bookingSaleMode,
+            bookingSaleTotals,
+            manual: calcConfig?.billing_breakdown_mode === "manual",
+          });
+        const hasPendingBalance = Object.values(remainingBeforeCurrent).some(
+          (value) => value > DEBT_TOLERANCE,
         );
-        const hasAllocations = receiptAllocationIds.length > 0;
-        const appliesToSelection =
-          bookingSaleMode ||
-          (hasAllocations
-            ? receiptAllocationIds.some((id) => selectedServiceIdSet.has(id))
-            : receiptServiceIds.length === 0 ||
-              receiptServiceIds.some((id) => selectedServiceIdSet.has(id)));
-        if (!appliesToSelection) continue;
-
-        if (!bookingSaleMode && allocationScopeServiceIds) {
-          if (hasAllocations) {
-            addReceiptToPaidByCurrency(paidByCurrency, receipt, {
-              selectedServiceIds: allocationScopeServiceIds,
-            });
-          } else {
-            addUnallocatedReceiptPaidByCurrencyForSelection({
-              target: paidByCurrency,
-              receipt,
-              selectedServiceIds: allocationScopeServiceIds,
-              allServiceIds: allBookingServiceIds,
-              serviceCurrencyById,
-              serviceWeightById,
-            });
-          }
-          continue;
+        if (!hasPendingBalance) {
+          return res.status(400).json({
+            error: bookingSaleMode
+              ? "La reserva ya está saldada."
+              : "Los servicios seleccionados ya están saldados.",
+          });
         }
 
+        const currentPaidByCurrency: Record<string, number> = {};
         addReceiptToPaidByCurrency(
-          paidByCurrency,
-          receipt,
+          currentPaidByCurrency,
+          {
+            amount: amountNum,
+            amount_currency: amountCurrencyISO,
+            payment_fee_amount: paymentFeeAmountNum,
+            base_amount: base_amount ?? null,
+            base_currency: baseCurrencyISO ?? null,
+            service_allocations: serviceAllocationsForReceipt,
+            credit_added_by_currency: clientDeposits(normalizedPayments),
+            payments: normalizedPayments.map((p) => ({
+              amount: p.amount,
+              payment_currency: p.payment_currency,
+              fee_amount: p.fee_amount,
+            })),
+          },
           allocationScopeServiceIds
             ? {
                 selectedServiceIds: allocationScopeServiceIds,
               }
             : undefined,
         );
-      }
 
-      const remainingBeforeCurrent: Record<string, number> = {};
-      const debtCurrencies = new Set([
-        ...Object.keys(salesByCurrency),
-        ...Object.keys(paidByCurrency),
-      ]);
-      for (const code of debtCurrencies) {
-        const remaining = round2(
-          (salesByCurrency[code] || 0) - (paidByCurrency[code] || 0),
-        );
-        remainingBeforeCurrent[code] = remaining;
-      }
-
-      const hasPendingBalance = Object.values(remainingBeforeCurrent).some(
-        (value) => value > DEBT_TOLERANCE,
-      );
-      if (!hasPendingBalance) {
-        return res.status(400).json({
-          error: bookingSaleMode
-            ? "La reserva ya está saldada."
-            : "Los servicios seleccionados ya están saldados.",
-        });
-      }
-
-      const currentPaidByCurrency: Record<string, number> = {};
-      addReceiptToPaidByCurrency(currentPaidByCurrency, {
-        amount: amountNum,
-        amount_currency: amountCurrencyISO,
-        payment_fee_amount: paymentFeeAmountNum,
-        base_amount: base_amount ?? null,
-        base_currency: baseCurrencyISO ?? null,
-        service_allocations: serviceAllocationsForReceipt,
-        payments: normalizedPayments.map((p) => ({
-          amount: p.amount,
-          payment_currency: p.payment_currency,
-          fee_amount: p.fee_amount,
-        })),
-      }, allocationScopeServiceIds
-        ? {
-            selectedServiceIds: allocationScopeServiceIds,
+        const overpaidCurrencies: string[] = [];
+        const overpaidByCurrency: Record<string, number> = {};
+        for (const [code, payment] of Object.entries(currentPaidByCurrency)) {
+          const excess = newExcess(payment, remainingBeforeCurrent[code] || 0);
+          if (excess > DEBT_TOLERANCE) {
+            overpaidCurrencies.push(code);
+            overpaidByCurrency[code] = excess;
           }
-        : undefined);
+        }
+        if (!bookingSaleMode) {
+          const excess = excessOnAllocatedServices(
+            debtRows,
+            serviceAllocationsForReceipt,
+          ).filter(
+            (code) => !allowClientCreditExcess || !overpaidByCurrency[code],
+          );
+          if (excess.length)
+            return res.status(400).json({
+              error: `El recibo excede el saldo pendiente en ${excess.join(", ")}.`,
+            });
+        }
 
-      const overpaidCurrencies: string[] = [];
-      const overpaidByCurrency: Record<string, number> = {};
-      const allCurrencies = new Set([
-        ...Object.keys(remainingBeforeCurrent),
-        ...Object.keys(currentPaidByCurrency),
-      ]);
-      for (const code of allCurrencies) {
-        const remainingAfterCurrent = round2(
-          (remainingBeforeCurrent[code] || 0) - (currentPaidByCurrency[code] || 0),
-        );
-        if (remainingAfterCurrent < -DEBT_TOLERANCE) {
-          overpaidCurrencies.push(code);
-          overpaidByCurrency[code] = round2(Math.abs(remainingAfterCurrent));
+        if (overpaidCurrencies.length > 0) {
+          if (!allowClientCreditExcess) {
+            return res.status(400).json({
+              error: `El recibo excede el saldo pendiente en ${overpaidCurrencies.join(", ")}.`,
+            });
+          }
+          clientCreditExcessByCurrency = overpaidByCurrency;
+          clientCreditClientId =
+            requestedClientCreditClientId ?? normalizedClientIds[0] ?? null;
+          if (!clientCreditClientId) {
+            return res.status(400).json({
+              error:
+                "Para dejar excedente en cuenta crédito/corriente, seleccioná un pax.",
+            });
+          }
         }
       }
 
-      if (overpaidCurrencies.length > 0) {
-        if (!allowClientCreditExcess) {
-          return res.status(400).json({
-            error: `El recibo excede el saldo pendiente en ${overpaidCurrencies.join(", ")}.`,
-          });
+      // Validar clientIds contra la reserva (solo si hay booking)
+      if (
+        hasBooking &&
+        (normalizedClientIds.length > 0 || clientCreditClientId != null)
+      ) {
+        const bk = await tx.booking.findUnique({
+          where: { id_booking: bookingId },
+          select: {
+            titular_id: true,
+            clients: { select: { id_client: true } },
+          },
+        });
+
+        if (!bk) {
+          return res.status(400).json({ error: "La reserva no existe" });
         }
-        clientCreditExcessByCurrency = overpaidByCurrency;
-        clientCreditClientId =
-          requestedClientCreditClientId ?? normalizedClientIds[0] ?? null;
-        if (!clientCreditClientId) {
+
+        const allowed = new Set<number>();
+        if (bk.titular_id) allowed.add(bk.titular_id);
+        bk.clients.forEach((c) => allowed.add(c.id_client));
+
+        const badClients = normalizedClientIds.filter((id) => !allowed.has(id));
+
+        if (badClients.length > 0) {
+          return res
+            .status(400)
+            .json({ error: "Algún pax no pertenece a la reserva" });
+        }
+
+        if (
+          clientCreditClientId != null &&
+          !allowed.has(clientCreditClientId)
+        ) {
           return res.status(400).json({
             error:
-              "Para dejar excedente en cuenta crédito/corriente, seleccioná un pax.",
+              "El pax elegido para cuenta crédito/corriente no pertenece a la reserva.",
           });
         }
-      }
-    }
-
-    // Validar clientIds contra la reserva (solo si hay booking)
-    if (
-      hasBooking &&
-      (normalizedClientIds.length > 0 || clientCreditClientId != null)
-    ) {
-      const bk = await prisma.booking.findUnique({
-        where: { id_booking: bookingId },
-        select: {
-          titular_id: true,
-          clients: { select: { id_client: true } },
-        },
-      });
-
-      if (!bk) {
-        return res.status(400).json({ error: "La reserva no existe" });
+        if (
+          clientCreditClientId != null &&
+          !normalizedClientIds.includes(clientCreditClientId)
+        ) {
+          normalizedClientIds = [...normalizedClientIds, clientCreditClientId];
+        }
       }
 
-      const allowed = new Set<number>();
-      if (bk.titular_id) allowed.add(bk.titular_id);
-      bk.clients.forEach((c) => allowed.add(c.id_client));
+      const receipt_number = hasBooking
+        ? await nextReceiptNumberForBooking(bookingId, tx)
+        : await nextReceiptNumberForAgency(authAgencyId, tx);
 
-      const badClients = normalizedClientIds.filter((id) => !allowed.has(id));
+      // legacy fields: si hay payments => seteo ids a nivel Receipt (primera línea)
+      const legacyPmId = hasPayments
+        ? normalizedPayments[0].payment_method_id
+        : Number.isFinite(Number(payment_method_id)) &&
+            Number(payment_method_id) > 0
+          ? Number(payment_method_id)
+          : undefined;
 
-      if (badClients.length > 0) {
-        return res
-          .status(400)
-          .json({ error: "Algún pax no pertenece a la reserva" });
-      }
+      const legacyAccId = hasPayments
+        ? normalizedPayments[0].account_id
+        : Number.isFinite(Number(account_id)) && Number(account_id) > 0
+          ? Number(account_id)
+          : undefined;
 
-      if (clientCreditClientId != null && !allowed.has(clientCreditClientId)) {
-        return res.status(400).json({
-          error:
-            "El pax elegido para cuenta crédito/corriente no pertenece a la reserva.",
-        });
-      }
-      if (
-        clientCreditClientId != null &&
-        !normalizedClientIds.includes(clientCreditClientId)
-      ) {
-        normalizedClientIds = [...normalizedClientIds, clientCreditClientId];
-      }
-    }
+      const data: Prisma.ReceiptCreateInput = {
+        receipt_number,
+        concept,
+        amount: amountNum,
+        amount_string: amountString,
+        amount_currency: amountCurrencyISO,
+        currency: isNonEmptyString(currency) ? currency : amountCurrencyISO,
+        serviceIds: serviceIdsForReceipt,
+        clientIds: normalizedClientIds,
+        issue_date: parsedIssueDate ?? new Date(),
 
-    const receipt_number = hasBooking
-      ? await nextReceiptNumberForBooking(bookingId)
-      : await nextReceiptNumberForAgency(authAgencyId);
+        // legacy texto (para no romper listados viejos)
+        ...(isNonEmptyString(payment_method) ? { payment_method } : {}),
+        ...(isNonEmptyString(account) ? { account } : {}),
 
-    // legacy fields: si hay payments => seteo ids a nivel Receipt (primera línea)
-    const legacyPmId = hasPayments
-      ? normalizedPayments[0].payment_method_id
-      : Number.isFinite(Number(payment_method_id)) &&
-          Number(payment_method_id) > 0
-        ? Number(payment_method_id)
-        : undefined;
+        // ids a nivel Receipt (existen en tu schema)
+        ...(legacyPmId ? { payment_method_id: legacyPmId } : {}),
+        ...(legacyAccId ? { account_id: legacyAccId ?? undefined } : {}),
 
-    const legacyAccId = hasPayments
-      ? normalizedPayments[0].account_id
-      : Number.isFinite(Number(account_id)) && Number(account_id) > 0
-        ? Number(account_id)
-        : undefined;
+        ...(toDec(base_amount) ? { base_amount: toDec(base_amount) } : {}),
+        ...(baseCurrencyISO ? { base_currency: baseCurrencyISO } : {}),
+        ...(toDec(counter_amount)
+          ? { counter_amount: toDec(counter_amount) }
+          : {}),
+        ...(counterCurrencyISO ? { counter_currency: counterCurrencyISO } : {}),
+        ...(toDec(paymentFeeAmountNum)
+          ? { payment_fee_amount: toDec(paymentFeeAmountNum) }
+          : {}),
 
-    const data: Prisma.ReceiptCreateInput = {
-      receipt_number,
-      concept,
-      amount: amountNum,
-      amount_string: amountString,
-      amount_currency: amountCurrencyISO,
-      currency: isNonEmptyString(currency) ? currency : amountCurrencyISO,
-      serviceIds: serviceIdsForReceipt,
-      clientIds: normalizedClientIds,
-      issue_date: parsedIssueDate ?? new Date(),
+        agency: { connect: { id_agency: authAgencyId } },
+        ...(hasBooking
+          ? { booking: { connect: { id_booking: bookingId } } }
+          : {}),
+      };
 
-      // legacy texto (para no romper listados viejos)
-      ...(isNonEmptyString(payment_method) ? { payment_method } : {}),
-      ...(isNonEmptyString(account) ? { account } : {}),
+      // ---- Crear recibo + payments en transacción
 
-      // ids a nivel Receipt (existen en tu schema)
-      ...(legacyPmId ? { payment_method_id: legacyPmId } : {}),
-      ...(legacyAccId ? { account_id: legacyAccId ?? undefined } : {}),
-
-      ...(toDec(base_amount) ? { base_amount: toDec(base_amount) } : {}),
-      ...(baseCurrencyISO ? { base_currency: baseCurrencyISO } : {}),
-      ...(toDec(counter_amount)
-        ? { counter_amount: toDec(counter_amount) }
-        : {}),
-      ...(counterCurrencyISO ? { counter_currency: counterCurrencyISO } : {}),
-      ...(toDec(paymentFeeAmountNum) ? { payment_fee_amount: toDec(paymentFeeAmountNum) } : {}),
-
-      agency: { connect: { id_agency: authAgencyId } },
-      ...(hasBooking
-        ? { booking: { connect: { id_booking: bookingId } } }
-        : {}),
-    };
-
-    // ---- Crear recibo + payments en transacción
-    const createdReceipt = await prisma.$transaction(async (tx) => {
       const agencyReceiptId = await getNextAgencyCounter(
         tx,
         authAgencyId,
@@ -2460,6 +2177,12 @@ async function handlePost(req: NextApiRequest, res: NextApiResponse) {
           data: normalizedPayments.map((p) => ({
             receipt_id: created.id_receipt,
             amount: new Prisma.Decimal(Number(p.amount)),
+            credit_account_id: p.credit_account_id,
+            client_id: p.client_id,
+            operator_id: p.operator_id,
+            client_credit_mode: p.credit_account_id
+              ? p.client_credit_mode
+              : null,
             payment_method_id: Number(p.payment_method_id),
             account_id: p.account_id ? Number(p.account_id) : null,
             ...(schemaFlags.hasPaymentCurrency
@@ -2469,7 +2192,9 @@ async function handlePost(req: NextApiRequest, res: NextApiResponse) {
                   ),
                 }
               : {}),
-            ...(schemaFlags.hasPaymentFeeMode ? { fee_mode: p.fee_mode ?? null } : {}),
+            ...(schemaFlags.hasPaymentFeeMode
+              ? { fee_mode: p.fee_mode ?? null }
+              : {}),
             ...(schemaFlags.hasPaymentFeeValue
               ? {
                   fee_value:
@@ -2490,7 +2215,7 @@ async function handlePost(req: NextApiRequest, res: NextApiResponse) {
               ? {
                   fee_label:
                     Math.abs(Number(p.fee_amount ?? 0)) > DEBT_TOLERANCE
-                      ? p.fee_label ?? null
+                      ? (p.fee_label ?? null)
                       : null,
                 }
               : {}),
@@ -2503,6 +2228,9 @@ async function handlePost(req: NextApiRequest, res: NextApiResponse) {
           data: serviceAllocationsForReceipt.map((alloc) => ({
             receipt_id: created.id_receipt,
             service_id: alloc.service_id,
+            amount_payment: alloc.amount_payment,
+            payment_currency: alloc.payment_currency,
+            fx_rate: alloc.fx_rate,
             amount_service: new Prisma.Decimal(Number(alloc.amount_service)),
             service_currency: normalizeCurrency(
               alloc.service_currency || "ARS",
@@ -2511,56 +2239,79 @@ async function handlePost(req: NextApiRequest, res: NextApiResponse) {
         });
       }
 
-      return created;
-    });
+      await syncReceiptCredit(tx, {
+        agencyId: authAgencyId,
+        userId: authUserId,
+        receipt: created,
+        payments: normalizedPayments,
+        canCredit: canAccessFinanceSection(authRole, financeGrants, "credits"),
+        excess: clientCreditExcessByCurrency,
+        recipient: clientCreditClientId,
+      });
+      if (installments.length)
+        await settleInstallments(
+          tx,
+          { id_agency: authAgencyId, id_user: authUserId },
+          created.id_receipt,
+          installments,
+          "Pago registrado desde /finance/payment-plans",
+        );
+      if (request)
+        await tx.receiptWriteRequest.create({
+          data: { ...request.data, receipt_id: created.id_receipt },
+        });
+      const createdReceipt = created;
 
-    res.setHeader("Location", `/api/receipts/${createdReceipt.id_receipt}`);
-    res.setHeader("X-Receipt-Id", String(createdReceipt.id_receipt));
+      res.setHeader("Location", `/api/receipts/${createdReceipt.id_receipt}`);
+      res.setHeader("X-Receipt-Id", String(createdReceipt.id_receipt));
 
-    const full = await prisma.receipt.findUnique({
-      where: { id_receipt: createdReceipt.id_receipt },
-      include: {
-        ...(schemaFlags.hasPaymentLines
-          ? {
-              payments: { select: buildReceiptPaymentSelect(schemaFlags) },
-            }
-          : {}),
-        service_allocations: {
-          select: RECEIPT_SERVICE_ALLOCATION_SELECT,
+      const full = await tx.receipt.findUnique({
+        where: { id_receipt: createdReceipt.id_receipt },
+        include: {
+          ...(schemaFlags.hasPaymentLines
+            ? {
+                payments: { select: buildReceiptPaymentSelect(schemaFlags) },
+              }
+            : {}),
+          service_allocations: {
+            select: RECEIPT_SERVICE_ALLOCATION_SELECT,
+          },
         },
-      },
-    });
+      });
 
-    const createdPublicId =
-      createdReceipt.agency_receipt_id != null
-        ? encodePublicId({
-            t: "receipt",
-            a: authAgencyId,
-            i: createdReceipt.agency_receipt_id,
-          })
-        : null;
+      const createdPublicId =
+        createdReceipt.agency_receipt_id != null
+          ? encodePublicId({
+              t: "receipt",
+              a: authAgencyId,
+              i: createdReceipt.agency_receipt_id,
+            })
+          : null;
 
-    const clientCreditExcessPayload =
-      clientCreditClientId != null &&
-      Object.keys(clientCreditExcessByCurrency).length > 0
-        ? {
-            client_id: clientCreditClientId,
-            by_currency: clientCreditExcessByCurrency,
-          }
-        : null;
+      const clientCreditExcessPayload =
+        clientCreditClientId != null &&
+        Object.keys(clientCreditExcessByCurrency).length > 0
+          ? {
+              client_id: clientCreditClientId,
+              by_currency: clientCreditExcessByCurrency,
+            }
+          : null;
 
-    return res.status(201).json({
-      receipt: full
-        ? {
-            ...full,
-            public_id: createdPublicId,
-            payments: normalizePaymentsFromReceipt(full),
-            service_allocations: normalizeServiceAllocationsFromReceipt(full),
-          }
-        : { ...createdReceipt, public_id: createdPublicId },
-      ...(clientCreditExcessPayload
-        ? { client_credit_excess: clientCreditExcessPayload }
-        : {}),
+      return res.status(201).json({
+        receipt: full
+          ? {
+              ...(await withReceiptCredits(tx, authAgencyId, [full]))[0],
+              public_id: createdPublicId,
+              payments: normalizePaymentsFromReceipt(full),
+              service_allocations: normalizeServiceAllocationsFromReceipt(full),
+            }
+          : { ...createdReceipt, public_id: createdPublicId },
+        credit_entries_saved: true,
+        ...(installments.length ? { installments_settled: true } : {}),
+        ...(clientCreditExcessPayload
+          ? { client_credit_excess: clientCreditExcessPayload }
+          : {}),
+      });
     });
   } catch (error: unknown) {
     // eslint-disable-next-line no-console

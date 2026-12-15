@@ -343,16 +343,29 @@ async function handlePatch(req: NextApiRequest, res: NextApiResponse) {
         agencyId: ctx.auth.id_agency,
         payments: effectivePayments,
         paymentMethod,
+        preservePaymentDetails:
+          !shouldResettle &&
+          paymentMethod === existing.payment_method &&
+          JSON.stringify(previousPayments) ===
+            JSON.stringify(effectivePayments),
         previousPayments: operatorCreditEnabled ? previousPayments : undefined,
-        historical: operatorCreditEnabled ? undefined : {
-          payments: previousPayments,
-          paymentMethod: existing.payment_method,
-          financialsChanged: !creditsAreEquivalent ||
-            toAmountNumber(counterAmount) !== toAmountNumber(existing.counter_amount) ||
-            counterCurrency !== existing.counter_currency,
-        },
+        historical: operatorCreditEnabled
+          ? undefined
+          : {
+              payments: previousPayments,
+              paymentMethod: existing.payment_method,
+              financialsChanged:
+                !creditsAreEquivalent ||
+                toAmountNumber(counterAmount) !==
+                  toAmountNumber(existing.counter_amount) ||
+                counterCurrency !== existing.counter_currency,
+            },
       });
-      if (operatorCreditEnabled) nextMetadata = withGroupReceiptPaymentsInMetadata(nextMetadata, payments);
+      if (operatorCreditEnabled)
+        nextMetadata = withGroupReceiptPaymentsInMetadata(
+          nextMetadata,
+          payments,
+        );
       await validateGroupReceiptReferences(tx, {
         agencyId: ctx.auth.id_agency,
         clientIds: finalClientIds,

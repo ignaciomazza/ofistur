@@ -13,6 +13,13 @@ import type {
   CommissionRule,
 } from "@/types";
 import { useAuth } from "@/context/AuthContext";
+import { outstandingOperatorAmount } from "@/lib/operatorPayments/outstanding";
+import { reconcileCustomer } from "@/utils/receipts/serviceScope";
+import {
+  addMoney,
+  transferredToClient,
+  extractReceiptPaidByCurrency,
+} from "@/utils/receipts/paidByCurrency";
 import { authFetch } from "@/utils/authFetch";
 import Spinner from "@/components/Spinner";
 import { computeBillingAdjustments } from "@/utils/billingAdjustments";
@@ -420,69 +427,6 @@ function parseOperatorPaymentSummaryItem(
   };
 }
 
-function extractReceiptPaidByCurrency(raw: ReceiptWithConversion): Record<string, number> {
-  const out: Record<string, number> = {};
-  const amountCurrency = normalizeCurrencyCode(String(raw.amount_currency || "ARS"));
-  const amountVal = toNum(raw.amount ?? 0);
-  const feeVal = toNum(raw.payment_fee_amount ?? 0);
-  const baseCurrency = raw.base_currency
-    ? normalizeCurrencyCode(String(raw.base_currency))
-    : null;
-  const baseVal = toNum(raw.base_amount ?? 0);
-  const lines = Array.isArray(raw.payments) ? raw.payments : [];
-
-  const add = (cur: string, value: number) => {
-    if (Math.abs(value) <= PAYMENT_TOLERANCE) return;
-    out[cur] = (out[cur] || 0) + value;
-  };
-
-  const lineFeeTotal = lines.reduce(
-    (sum, line) => sum + toNum(line?.fee_amount ?? 0),
-    0,
-  );
-  const feeRemainder = feeVal - lineFeeTotal;
-
-  if (baseCurrency && Math.abs(baseVal) > PAYMENT_TOLERANCE) {
-    let feeInBase = 0;
-    if (lines.length > 0) {
-      lines.forEach((line) => {
-        const lineCur = normalizeCurrencyCode(
-          String(line?.payment_currency || amountCurrency),
-        );
-        if (lineCur !== baseCurrency) return;
-        feeInBase += toNum(line?.fee_amount ?? 0);
-      });
-      if (
-        Math.abs(feeRemainder) > PAYMENT_TOLERANCE &&
-        amountCurrency === baseCurrency
-      ) {
-        feeInBase += feeRemainder;
-      }
-    } else if (amountCurrency === baseCurrency) {
-      feeInBase = feeVal;
-    }
-    add(baseCurrency, baseVal + feeInBase);
-    return out;
-  }
-
-  if (lines.length > 0) {
-    lines.forEach((line) => {
-      const lineCur = normalizeCurrencyCode(
-        String(line?.payment_currency || amountCurrency),
-      );
-      const credited = toNum(line?.amount ?? 0) + toNum(line?.fee_amount ?? 0);
-      add(lineCur, credited);
-    });
-    if (Math.abs(feeRemainder) > PAYMENT_TOLERANCE) {
-      add(amountCurrency, feeRemainder);
-    }
-    return out;
-  }
-
-  add(amountCurrency, amountVal + feeVal);
-  return out;
-}
-
 /* ------------------------------------------------------- */
 
 export default function SummaryCard({
@@ -801,15 +745,24 @@ export default function SummaryCard({
   }, [bookingSaleMode, saleTotalsByCurrency, services]);
  
   /** Pagos por moneda (considerando también payment_fee_amount). */
-  const paidByCurrency = useMemo(() => {
-    return receipts.reduce<Record<string, number>>((acc, raw) => {
-      const amounts = extractReceiptPaidByCurrency(raw as ReceiptWithConversion);
-      Object.entries(amounts).forEach(([cur, value]) => {
-        if (!value) return;
-        acc[cur] = (acc[cur] || 0) + value;
-      });
-      return acc;
-    }, {});
+  const customer = useMemo(
+    () =>
+      reconcileCustomer({
+        services,
+        receipts: receipts as ReceiptWithConversion[],
+        bookingSaleMode,
+        bookingSaleTotals: saleTotalsByCurrency,
+        manual: manualMode,
+      }),
+    [services, receipts, bookingSaleMode, saleTotalsByCurrency, manualMode],
+  );
+  const paidByCurrency = customer.paid;
+  const toCredit = useMemo(() => {
+    const totals: Record<string, number> = {};
+    for (const r of receipts)
+      for (const [code, amount] of Object.entries(transferredToClient(r)))
+        addMoney(totals, code, amount);
+    return totals;
   }, [receipts]);
 
   const costTotalsByCurrency = useMemo(() => {
@@ -997,234 +950,60 @@ export default function SummaryCard({
     paxDebtBreakdownByCurrency,
     paxUnallocatedPaidByCurrency,
     paxAllocationDiagnostics,
-  } = useMemo(
-    () => {
-      const rowsByCurrency: Record<string, ServiceDebtBreakdownRow[]> = {};
-      const unallocatedByCurrency: Record<string, number> = {};
-      const diagnostics: PaxAllocationDiagnostic[] = [];
-      const svcList = services as ServiceWithCalcs[];
-
-      const serviceIds = svcList
-        .map((svc) => Number(svc.id_service))
-        .filter((id) => Number.isFinite(id) && id > 0);
-      if (!serviceIds.length) {
-        return {
-          paxDebtBreakdownByCurrency: rowsByCurrency,
-          paxUnallocatedPaidByCurrency: unallocatedByCurrency,
-          paxAllocationDiagnostics: diagnostics,
-        };
-      }
-
-      const serviceMap = new Map<number, ServiceWithCalcs>();
-      const serviceCurrency = new Map<number, string>();
-      const serviceLabel = new Map<number, string>();
-      const servicesByCurrency = new Map<string, number[]>();
-      const saleByService = new Map<number, number>();
-
-      svcList.forEach((svc) => {
-        const id = Number(svc.id_service);
-        if (!Number.isFinite(id) || id <= 0) return;
-        serviceMap.set(id, svc);
-
-        const cur = normalizeCurrencyCode(svc.currency || "ARS");
-        serviceCurrency.set(id, cur);
-        const numberLabel = svc.agency_service_id ?? id;
-        const desc = (svc.description || svc.type || "").trim();
-        serviceLabel.set(
-          id,
-          desc ? `N° ${numberLabel} · ${desc}` : `N° ${numberLabel}`,
-        );
-        servicesByCurrency.set(cur, [...(servicesByCurrency.get(cur) || []), id]);
-      });
-
-      if (bookingSaleMode) {
-        for (const [cur, totalSale] of Object.entries(saleTotalsByCurrency)) {
-          const ids = servicesByCurrency.get(cur) || [];
-          if (!ids.length) continue;
-          const weights = ids.map((id) =>
-            Math.max(0, toNum(serviceMap.get(id)?.sale_price)),
-          );
-          const weightSum = weights.reduce((sum, val) => sum + val, 0);
-          ids.forEach((id, idx) => {
-            const share =
-              weightSum > 0
-                ? (toNum(totalSale) * weights[idx]) / weightSum
-                : toNum(totalSale) / ids.length;
-            saleByService.set(id, share);
-          });
-        }
-      } else {
-        serviceMap.forEach((svc, id) => {
-          const sale = toNum(svc.sale_price);
-          const split =
-            toNum(svc.taxableCardInterest) + toNum(svc.vatOnCardInterest);
-          const interest = split > 0 ? split : toNum(svc.card_interest);
-          saleByService.set(id, manualMode ? sale : sale + interest);
+  } = useMemo(() => {
+    const rowsByCurrency: Record<string, ServiceDebtBreakdownRow[]> = {};
+    const unallocatedByCurrency = customer.unallocated;
+    const diagnostics: PaxAllocationDiagnostic[] = [];
+    const ids = new Set(customer.rows.map((row) => row.id));
+    for (const raw of receipts) {
+      const receipt = raw as ReceiptWithConversion;
+      const rawServiceIds = receipt.serviceIds || [];
+      const validServiceIds = rawServiceIds.filter((id) => ids.has(id));
+      const allocations = receipt.service_allocations || [];
+      const applicable = allocations.filter(
+        (a) => ids.has(Number(a.service_id)) && Number(a.amount_service),
+      );
+      const reasons: string[] = [];
+      if (rawServiceIds.length && !validServiceIds.length)
+        reasons.push("stale_service_scope_ids");
+      if (allocations.length && !applicable.length)
+        reasons.push("allocation_rows_without_valid_service_or_amount");
+      if (reasons.length)
+        diagnostics.push({
+          receiptId: Number(receipt.id_receipt) || null,
+          receiptNumber: String(receipt.receipt_number || ""),
+          reasons,
+          rawServiceIds,
+          validServiceIds,
+          allocationServiceIds: allocations.map((a) => Number(a.service_id)),
+          applicableAllocationServiceIds: applicable.map((a) =>
+            Number(a.service_id),
+          ),
+          amountsByCurrency: extractReceiptPaidByCurrency(receipt),
         });
-      }
-
-      const paidByService = new Map<number, number>();
-      serviceIds.forEach((id) => paidByService.set(id, 0));
-
-      receipts.forEach((rawReceipt) => {
-        const receipt = rawReceipt as ReceiptWithConversion;
-        const amounts = extractReceiptPaidByCurrency(receipt);
-        const manualAllocations = Array.isArray(receipt.service_allocations)
-          ? receipt.service_allocations
-          : [];
-        const rawSelectedServiceIds =
-          Array.isArray(receipt.serviceIds) && receipt.serviceIds.length
-            ? receipt.serviceIds
-                .map((id) => Number(id))
-                .filter((id) => Number.isFinite(id) && id > 0)
-            : [];
-        const validSelectedServiceIds = rawSelectedServiceIds.filter((id) =>
-          paidByService.has(id),
-        );
-        const selectedServiceIds =
-          validSelectedServiceIds.length > 0 ? validSelectedServiceIds : serviceIds;
-        const receiptIdRaw = Number((receipt as { id_receipt?: unknown }).id_receipt);
-        const receiptNumber = String(
-          (receipt as { receipt_number?: unknown }).receipt_number || "",
-        );
-
-        if (
-          rawSelectedServiceIds.length > 0 &&
-          validSelectedServiceIds.length === 0
-        ) {
-          diagnostics.push({
-            receiptId:
-              Number.isFinite(receiptIdRaw) && receiptIdRaw > 0
-                ? Math.trunc(receiptIdRaw)
-                : null,
-            receiptNumber,
-            reasons: ["stale_service_scope_ids"],
-            rawServiceIds: rawSelectedServiceIds,
-            validServiceIds: validSelectedServiceIds,
-            allocationServiceIds: [],
-            applicableAllocationServiceIds: [],
-            amountsByCurrency: amounts,
-          });
-        }
-
-        const allocateBySelectedServices = () => {
-          Object.entries(amounts).forEach(([cur, amount]) => {
-            if (!amount) return;
-            const targetIds = selectedServiceIds.filter(
-              (id) => serviceCurrency.get(id) === cur,
-            );
-            if (!targetIds.length) {
-              unallocatedByCurrency[cur] = (unallocatedByCurrency[cur] || 0) + amount;
-              return;
-            }
-
-            const weights = targetIds.map((id) =>
-              Math.max(0, saleByService.get(id) || 0),
-            );
-            const weightSum = weights.reduce((sum, val) => sum + val, 0);
-
-            targetIds.forEach((id, idx) => {
-              const allocated =
-                weightSum > 0
-                  ? (amount * weights[idx]) / weightSum
-                  : amount / targetIds.length;
-              paidByService.set(id, (paidByService.get(id) || 0) + allocated);
-            });
-          });
-        };
-
-        if (manualAllocations.length > 0) {
-          const allocatedByCurrency: Record<string, number> = {};
-          let hasApplicableAllocation = false;
-          const allocationServiceIds = Array.from(
-            new Set(
-              manualAllocations
-                .map((allocRaw) => Number(allocRaw?.service_id))
-                .filter((id) => Number.isFinite(id) && id > 0)
-                .map((id) => Math.trunc(id)),
-            ),
-          );
-          const applicableAllocationServiceIds: number[] = [];
-          for (const allocRaw of manualAllocations) {
-            const serviceId = Number(allocRaw?.service_id);
-            const amountService = toNum(allocRaw?.amount_service ?? 0);
-            if (!Number.isFinite(serviceId) || serviceId <= 0) continue;
-            if (Math.abs(amountService) <= PAYMENT_TOLERANCE) continue;
-            if (!paidByService.has(serviceId)) continue;
-            hasApplicableAllocation = true;
-            applicableAllocationServiceIds.push(Math.trunc(serviceId));
-
-            const serviceCur =
-              serviceCurrency.get(serviceId) ||
-              normalizeCurrencyCode(
-                String(allocRaw?.service_currency || "ARS"),
-              );
-            paidByService.set(
-              serviceId,
-              (paidByService.get(serviceId) || 0) + amountService,
-            );
-            allocatedByCurrency[serviceCur] =
-              (allocatedByCurrency[serviceCur] || 0) + amountService;
-          }
-
-          // Fallback defensivo para recibos legacy con allocations vacías/no aplicables.
-          if (!hasApplicableAllocation) {
-            diagnostics.push({
-              receiptId:
-                Number.isFinite(receiptIdRaw) && receiptIdRaw > 0
-                  ? Math.trunc(receiptIdRaw)
-                  : null,
-              receiptNumber,
-              reasons: ["allocation_rows_without_valid_service_or_amount"],
-              rawServiceIds: rawSelectedServiceIds,
-              validServiceIds: validSelectedServiceIds,
-              allocationServiceIds,
-              applicableAllocationServiceIds,
-              amountsByCurrency: amounts,
-            });
-            allocateBySelectedServices();
-            return;
-          }
-
-          Object.entries(amounts).forEach(([cur, amount]) => {
-            const remainder = amount - (allocatedByCurrency[cur] || 0);
-            if (Math.abs(remainder) <= PAYMENT_TOLERANCE) return;
-            unallocatedByCurrency[cur] =
-              (unallocatedByCurrency[cur] || 0) + remainder;
-          });
-          return;
-        }
-
-        allocateBySelectedServices();
+    }
+    customer.rows.forEach(({ id, currency, sale, paid }, i) => {
+      const svc = services[i];
+      const desc = (svc.description || svc.type || "").trim();
+      (rowsByCurrency[currency] ||= []).push({
+        serviceId: id,
+        currency,
+        label: `N° ${svc.agency_service_id ?? id}${desc ? " · " + desc : ""}`,
+        sale,
+        paid,
+        debt: sale - paid,
       });
+    });
+    Object.values(rowsByCurrency).forEach((rows) =>
+      rows.sort((a, b) => a.serviceId - b.serviceId),
+    );
 
-      serviceIds.forEach((id) => {
-        const cur = serviceCurrency.get(id) || "ARS";
-        const sale = saleByService.get(id) || 0;
-        const paid = paidByService.get(id) || 0;
-        const row: ServiceDebtBreakdownRow = {
-          serviceId: id,
-          currency: cur,
-          label: serviceLabel.get(id) || `Servicio N° ${id}`,
-          sale,
-          paid,
-          debt: sale - paid,
-        };
-        rowsByCurrency[cur] = [...(rowsByCurrency[cur] || []), row];
-      });
-
-      Object.values(rowsByCurrency).forEach((rows) => {
-        rows.sort((a, b) => a.serviceId - b.serviceId);
-      });
-
-      return {
-        paxDebtBreakdownByCurrency: rowsByCurrency,
-        paxUnallocatedPaidByCurrency: unallocatedByCurrency,
-        paxAllocationDiagnostics: diagnostics,
-      };
-    },
-    [bookingSaleMode, manualMode, receipts, saleTotalsByCurrency, services],
-  );
+    return {
+      paxDebtBreakdownByCurrency: rowsByCurrency,
+      paxUnallocatedPaidByCurrency: unallocatedByCurrency,
+      paxAllocationDiagnostics: diagnostics,
+    };
+  }, [customer, receipts, services]);
 
   useEffect(() => {
     if (!paxAllocationDiagnostics.length) return;
@@ -1252,281 +1031,301 @@ export default function SummaryCard({
     });
   }, [bookingId, paxAllocationDiagnostics]);
 
-  const { operatorDebtBreakdownByCurrency, operatorDebtTotalsByCurrency } =
-    useMemo(() => {
-      const rowsByCurrency: Record<string, OperatorDebtBreakdownRow[]> = {};
-      const totalsByCurrency: Record<string, number> = {};
-      const baseByKey = new Map<string, OperatorDebtBreakdownRow>();
-      const paidByKey = new Map<string, number>();
+  const {
+    operatorDebtBreakdownByCurrency,
+    operatorDebtTotalsByCurrency,
+    costRemaining,
+    scheduledDue,
+  } = useMemo(() => {
+    const rowsByCurrency: Record<string, OperatorDebtBreakdownRow[]> = {};
+    const totalsByCurrency: Record<string, number> = {};
+    const baseByKey = new Map<string, OperatorDebtBreakdownRow>();
+    const paidByKey = new Map<string, number>();
 
-      const serviceMeta = new Map<
-        number,
-        {
-          currency: string;
-          label: string;
-          operatorId: number | null;
-          fallbackWeight: number;
-        }
-      >();
-      (services as ServiceWithCalcs[]).forEach((svc) => {
-        const serviceId = toPositiveInt(svc.id_service);
-        if (serviceId == null) return;
-        const currency = normalizeCurrencyCode(String(svc.currency || "ARS"));
-        const numberLabel = svc.agency_service_id ?? serviceId;
-        const desc = (svc.description || svc.type || "").trim();
-        const label = desc ? `N° ${numberLabel} · ${desc}` : `N° ${numberLabel}`;
-        serviceMeta.set(serviceId, {
-          currency,
-          label,
-          operatorId: toPositiveInt(svc.id_operator),
-          fallbackWeight: Math.max(0, toNum(svc.cost_price)),
-        });
-      });
-
-      const keyFor = (currency: string, serviceId: number | null) =>
-        `${normalizeCurrencyCode(currency)}:${serviceId ?? "none"}`;
-
-      const parseKey = (key: string) => {
-        const [currencyRaw, serviceRaw] = key.split(":");
-        return {
-          currency: normalizeCurrencyCode(currencyRaw || "ARS"),
-          serviceId: toPositiveInt(serviceRaw),
-        };
-      };
-
-      const addBase = (
-        serviceId: number | null,
-        currency: string,
-        amount: number,
-        label?: string,
-      ) => {
-        if (Math.abs(amount) <= PAYMENT_TOLERANCE) return;
-        const key = keyFor(currency, serviceId);
-        const existing = baseByKey.get(key);
-        if (existing) {
-          existing.amount += amount;
-          return;
-        }
-        const fallbackLabel =
-          serviceId == null
-            ? "Sin servicio asociado"
-            : serviceMeta.get(serviceId)?.label || `Servicio N° ${serviceId}`;
-        baseByKey.set(key, {
-          serviceId,
-          currency: normalizeCurrencyCode(currency),
-          label: label || fallbackLabel,
-          amount,
-        });
-      };
-
-      const addPaid = (
-        serviceId: number | null,
-        currency: string,
-        amount: number,
-      ) => {
-        if (Math.abs(amount) <= PAYMENT_TOLERANCE) return;
-        const key = keyFor(currency, serviceId);
-        paidByKey.set(key, (paidByKey.get(key) || 0) + amount);
-      };
-
-      operatorDues.forEach((due) => {
-        if (!String(normalizeStatusKey(due?.status)).startsWith("PEND")) return;
-        const amount = toNum(due?.amount ?? 0);
-        if (Math.abs(amount) <= PAYMENT_TOLERANCE) return;
-
-        const serviceId = toPositiveInt(due?.service_id);
-        const currency = normalizeCurrencyCode(String(due?.currency || "ARS"));
-        addBase(serviceId, currency, amount);
-      });
-
-      if (operatorDues.length === 0) {
-        serviceMeta.forEach((meta, serviceId) => {
-          addBase(serviceId, meta.currency, meta.fallbackWeight, meta.label);
-        });
+    const serviceMeta = new Map<
+      number,
+      {
+        currency: string;
+        label: string;
+        operatorId: number | null;
+        fallbackWeight: number;
       }
-
-      if (baseByKey.size === 0) {
-        return {
-          operatorDebtBreakdownByCurrency: rowsByCurrency,
-          operatorDebtTotalsByCurrency: totalsByCurrency,
-        };
-      }
-
-      const allServiceIds = Array.from(serviceMeta.keys());
-      operatorPayments.forEach((payment) => {
-        let usedAllocations = false;
-        payment.allocations.forEach((alloc) => {
-          if (
-            bookingId &&
-            alloc.booking_id != null &&
-            alloc.booking_id !== bookingId
-          ) {
-            return;
-          }
-          if (!serviceMeta.has(alloc.service_id)) return;
-          if (Math.abs(alloc.amount_service) <= PAYMENT_TOLERANCE) return;
-          addPaid(
-            alloc.service_id,
-            alloc.service_currency || payment.currency,
-            alloc.amount_service,
-          );
-          usedAllocations = true;
-        });
-        if (usedAllocations) return;
-
-        const scopedAmount =
-          payment.booking_amount != null ? payment.booking_amount : payment.amount;
-        if (Math.abs(scopedAmount) <= PAYMENT_TOLERANCE) return;
-
-        const paymentCurrency = normalizeCurrencyCode(payment.currency || "ARS");
-        let targetServiceIds = payment.serviceIds.filter((id) =>
-          serviceMeta.has(id),
-        );
-
-        if (targetServiceIds.length === 0 && payment.operator_id != null) {
-          targetServiceIds = allServiceIds.filter(
-            (id) => serviceMeta.get(id)?.operatorId === payment.operator_id,
-          );
-        }
-        if (targetServiceIds.length === 0) {
-          targetServiceIds = allServiceIds.filter(
-            (id) => serviceMeta.get(id)?.currency === paymentCurrency,
-          );
-        }
-        if (targetServiceIds.length === 0) {
-          addPaid(null, paymentCurrency, scopedAmount);
-          return;
-        }
-
-        const fullAmount = payment.amount;
-        const rawScopeRatio =
-          payment.booking_amount != null && Math.abs(fullAmount) > PAYMENT_TOLERANCE
-            ? scopedAmount / fullAmount
-            : 1;
-        const scopeRatio =
-          Number.isFinite(rawScopeRatio) && rawScopeRatio > 0
-            ? rawScopeRatio
-            : 1;
-        const scaleAmount = (value: number | null): number | null => {
-          if (value == null) return null;
-          const scaled = value * scopeRatio;
-          return Number.isFinite(scaled) ? scaled : null;
-        };
-
-        const baseCurrency = payment.base_currency
-          ? normalizeCurrencyCode(payment.base_currency)
-          : null;
-        const counterCurrency = payment.counter_currency
-          ? normalizeCurrencyCode(payment.counter_currency)
-          : null;
-        const scopedBaseAmount = scaleAmount(payment.base_amount);
-        const scopedCounterAmount = scaleAmount(payment.counter_amount);
-
-        const amountForCurrency = (targetCurrency: string): number | null => {
-          const normalized = normalizeCurrencyCode(targetCurrency);
-          if (
-            baseCurrency &&
-            normalized === baseCurrency &&
-            scopedBaseAmount != null &&
-            Math.abs(scopedBaseAmount) > PAYMENT_TOLERANCE
-          ) {
-            return scopedBaseAmount;
-          }
-          if (
-            counterCurrency &&
-            normalized === counterCurrency &&
-            scopedCounterAmount != null &&
-            Math.abs(scopedCounterAmount) > PAYMENT_TOLERANCE
-          ) {
-            return scopedCounterAmount;
-          }
-          if (normalized === paymentCurrency) return scopedAmount;
-          return null;
-        };
-
-        const candidateCurrencies = Array.from(
-          new Set(
-            [paymentCurrency, baseCurrency, counterCurrency].filter(
-              (cur): cur is string => Boolean(cur),
-            ),
-          ),
-        );
-
-        let amountToAllocate = scopedAmount;
-        for (const targetCurrency of candidateCurrencies) {
-          const sameCurrencyTargets = targetServiceIds.filter(
-            (id) => serviceMeta.get(id)?.currency === targetCurrency,
-          );
-          if (sameCurrencyTargets.length === 0) continue;
-          const resolvedAmount = amountForCurrency(targetCurrency);
-          if (resolvedAmount == null) continue;
-          targetServiceIds = sameCurrencyTargets;
-          amountToAllocate = resolvedAmount;
-          break;
-        }
-
-        const weights = targetServiceIds.map((id) => {
-          const meta = serviceMeta.get(id);
-          if (!meta) return 0;
-          const base = baseByKey.get(keyFor(meta.currency, id));
-          return Math.max(0, base?.amount ?? meta.fallbackWeight);
-        });
-        const weightSum = weights.reduce((sum, value) => sum + value, 0);
-
-        targetServiceIds.forEach((id, idx) => {
-          const meta = serviceMeta.get(id);
-          if (!meta) return;
-          const allocated =
-            weightSum > 0
-              ? (amountToAllocate * weights[idx]) / weightSum
-              : amountToAllocate / targetServiceIds.length;
-          addPaid(id, meta.currency, allocated);
-        });
+    >();
+    (services as ServiceWithCalcs[]).forEach((svc) => {
+      const serviceId = toPositiveInt(svc.id_service);
+      if (serviceId == null) return;
+      const currency = normalizeCurrencyCode(String(svc.currency || "ARS"));
+      const numberLabel = svc.agency_service_id ?? serviceId;
+      const desc = (svc.description || svc.type || "").trim();
+      const label = desc ? `N° ${numberLabel} · ${desc}` : `N° ${numberLabel}`;
+      serviceMeta.set(serviceId, {
+        currency,
+        label,
+        operatorId: toPositiveInt(svc.id_operator),
+        fallbackWeight: Math.max(0, toNum(svc.cost_price)),
       });
+    });
 
-      const allKeys = new Set<string>([
-        ...Array.from(baseByKey.keys()),
-        ...Array.from(paidByKey.keys()),
-      ]);
+    const keyFor = (currency: string, serviceId: number | null) =>
+      `${normalizeCurrencyCode(currency)}:${serviceId ?? "none"}`;
 
-      allKeys.forEach((key) => {
-        const base = baseByKey.get(key);
-        const paid = paidByKey.get(key) || 0;
-        const parsed = parseKey(key);
-        const serviceId = base?.serviceId ?? parsed.serviceId ?? null;
-        const currency = base?.currency || parsed.currency;
-        const label =
-          base?.label ||
-          (serviceId == null
-            ? "Sin servicio asociado"
-            : serviceMeta.get(serviceId)?.label || `Servicio N° ${serviceId}`);
-        const amount = (base?.amount || 0) - paid;
-
-        const row: OperatorDebtBreakdownRow = {
-          serviceId,
-          currency,
-          label,
-          amount,
-        };
-        rowsByCurrency[currency] = [...(rowsByCurrency[currency] || []), row];
-        totalsByCurrency[currency] =
-          (totalsByCurrency[currency] || 0) + amount;
-      });
-
-      Object.values(rowsByCurrency).forEach((rows) => {
-        rows.sort((a, b) => {
-          if (a.serviceId == null && b.serviceId != null) return 1;
-          if (a.serviceId != null && b.serviceId == null) return -1;
-          if (a.serviceId == null && b.serviceId == null) return 0;
-          return (a.serviceId || 0) - (b.serviceId || 0);
-        });
-      });
-
+    const parseKey = (key: string) => {
+      const [currencyRaw, serviceRaw] = key.split(":");
       return {
-        operatorDebtBreakdownByCurrency: rowsByCurrency,
-        operatorDebtTotalsByCurrency: totalsByCurrency,
+        currency: normalizeCurrencyCode(currencyRaw || "ARS"),
+        serviceId: toPositiveInt(serviceRaw),
       };
-    }, [bookingId, operatorDues, operatorPayments, services]);
+    };
+
+    const addBase = (
+      serviceId: number | null,
+      currency: string,
+      amount: number,
+      label?: string,
+    ) => {
+      if (Math.abs(amount) <= PAYMENT_TOLERANCE) return;
+      const key = keyFor(currency, serviceId);
+      const existing = baseByKey.get(key);
+      if (existing) {
+        existing.amount += amount;
+        return;
+      }
+      const fallbackLabel =
+        serviceId == null
+          ? "Sin servicio asociado"
+          : serviceMeta.get(serviceId)?.label || `Servicio N° ${serviceId}`;
+      baseByKey.set(key, {
+        serviceId,
+        currency: normalizeCurrencyCode(currency),
+        label: label || fallbackLabel,
+        amount,
+      });
+    };
+
+    const addPaid = (
+      serviceId: number | null,
+      currency: string,
+      amount: number,
+    ) => {
+      if (Math.abs(amount) <= PAYMENT_TOLERANCE) return;
+      const key = keyFor(currency, serviceId);
+      paidByKey.set(key, (paidByKey.get(key) || 0) + amount);
+    };
+
+    const servicesWithDues = new Set<number>();
+    const settledByKey = new Map<string, number>();
+    const scheduledDue: Record<string, number> = {};
+    const costRemaining: Record<string, number> = {};
+    operatorDues.forEach((due) => {
+      const serviceId = toPositiveInt(due?.service_id);
+      if (serviceId != null) servicesWithDues.add(serviceId);
+      const amount = toNum(due?.amount ?? 0);
+      const currency = normalizeCurrencyCode(String(due?.currency || "ARS"));
+      const status = normalizeStatusKey(due?.status);
+      if (status.startsWith("CANCEL")) return;
+      if (status.startsWith("PAG")) {
+        const key = keyFor(currency, serviceId);
+        settledByKey.set(key, (settledByKey.get(key) || 0) + amount);
+        return;
+      }
+      scheduledDue[currency] = (scheduledDue[currency] || 0) + amount;
+      addBase(serviceId, currency, amount);
+    });
+    serviceMeta.forEach((meta, serviceId) => {
+      if (!servicesWithDues.has(serviceId))
+        addBase(serviceId, meta.currency, meta.fallbackWeight, meta.label);
+    });
+
+    const allServiceIds = Array.from(serviceMeta.keys());
+    operatorPayments.forEach((payment) => {
+      let usedAllocations = false;
+      payment.allocations.forEach((alloc) => {
+        if (
+          bookingId &&
+          alloc.booking_id != null &&
+          alloc.booking_id !== bookingId
+        ) {
+          return;
+        }
+        if (!serviceMeta.has(alloc.service_id)) return;
+        if (Math.abs(alloc.amount_service) <= PAYMENT_TOLERANCE) return;
+        addPaid(
+          alloc.service_id,
+          alloc.service_currency || payment.currency,
+          alloc.amount_service,
+        );
+        usedAllocations = true;
+      });
+      if (usedAllocations) return;
+
+      const scopedAmount =
+        payment.booking_amount != null
+          ? payment.booking_amount
+          : payment.amount;
+      if (Math.abs(scopedAmount) <= PAYMENT_TOLERANCE) return;
+
+      const paymentCurrency = normalizeCurrencyCode(payment.currency || "ARS");
+      let targetServiceIds = payment.serviceIds.filter((id) =>
+        serviceMeta.has(id),
+      );
+
+      if (targetServiceIds.length === 0 && payment.operator_id != null) {
+        targetServiceIds = allServiceIds.filter(
+          (id) => serviceMeta.get(id)?.operatorId === payment.operator_id,
+        );
+      }
+      if (targetServiceIds.length === 0) {
+        targetServiceIds = allServiceIds.filter(
+          (id) => serviceMeta.get(id)?.currency === paymentCurrency,
+        );
+      }
+      if (targetServiceIds.length === 0) {
+        addPaid(null, paymentCurrency, scopedAmount);
+        return;
+      }
+
+      const fullAmount = payment.amount;
+      const rawScopeRatio =
+        payment.booking_amount != null &&
+        Math.abs(fullAmount) > PAYMENT_TOLERANCE
+          ? scopedAmount / fullAmount
+          : 1;
+      const scopeRatio =
+        Number.isFinite(rawScopeRatio) && rawScopeRatio > 0 ? rawScopeRatio : 1;
+      const scaleAmount = (value: number | null): number | null => {
+        if (value == null) return null;
+        const scaled = value * scopeRatio;
+        return Number.isFinite(scaled) ? scaled : null;
+      };
+
+      const baseCurrency = payment.base_currency
+        ? normalizeCurrencyCode(payment.base_currency)
+        : null;
+      const counterCurrency = payment.counter_currency
+        ? normalizeCurrencyCode(payment.counter_currency)
+        : null;
+      const scopedBaseAmount = scaleAmount(payment.base_amount);
+      const scopedCounterAmount = scaleAmount(payment.counter_amount);
+
+      const amountForCurrency = (targetCurrency: string): number | null => {
+        const normalized = normalizeCurrencyCode(targetCurrency);
+        if (
+          baseCurrency &&
+          normalized === baseCurrency &&
+          scopedBaseAmount != null &&
+          Math.abs(scopedBaseAmount) > PAYMENT_TOLERANCE
+        ) {
+          return scopedBaseAmount;
+        }
+        if (
+          counterCurrency &&
+          normalized === counterCurrency &&
+          scopedCounterAmount != null &&
+          Math.abs(scopedCounterAmount) > PAYMENT_TOLERANCE
+        ) {
+          return scopedCounterAmount;
+        }
+        if (normalized === paymentCurrency) return scopedAmount;
+        return null;
+      };
+
+      const candidateCurrencies = Array.from(
+        new Set(
+          [paymentCurrency, baseCurrency, counterCurrency].filter(
+            (cur): cur is string => Boolean(cur),
+          ),
+        ),
+      );
+
+      let amountToAllocate = scopedAmount;
+      for (const targetCurrency of candidateCurrencies) {
+        const sameCurrencyTargets = targetServiceIds.filter(
+          (id) => serviceMeta.get(id)?.currency === targetCurrency,
+        );
+        if (sameCurrencyTargets.length === 0) continue;
+        const resolvedAmount = amountForCurrency(targetCurrency);
+        if (resolvedAmount == null) continue;
+        targetServiceIds = sameCurrencyTargets;
+        amountToAllocate = resolvedAmount;
+        break;
+      }
+
+      const weights = targetServiceIds.map((id) => {
+        const meta = serviceMeta.get(id);
+        if (!meta) return 0;
+        const base = baseByKey.get(keyFor(meta.currency, id));
+        return Math.max(0, base?.amount ?? meta.fallbackWeight);
+      });
+      const weightSum = weights.reduce((sum, value) => sum + value, 0);
+
+      targetServiceIds.forEach((id, idx) => {
+        const meta = serviceMeta.get(id);
+        if (!meta) return;
+        const allocated =
+          weightSum > 0
+            ? (amountToAllocate * weights[idx]) / weightSum
+            : amountToAllocate / targetServiceIds.length;
+        addPaid(id, meta.currency, allocated);
+      });
+    });
+
+    const allKeys = new Set<string>([
+      ...Array.from(baseByKey.keys()),
+      ...Array.from(paidByKey.keys()),
+    ]);
+
+    allKeys.forEach((key) => {
+      const base = baseByKey.get(key);
+      const paid = paidByKey.get(key) || 0;
+      const parsed = parseKey(key);
+      const serviceId = base?.serviceId ?? parsed.serviceId ?? null;
+      const currency = base?.currency || parsed.currency;
+      const label =
+        base?.label ||
+        (serviceId == null
+          ? "Sin servicio asociado"
+          : serviceMeta.get(serviceId)?.label || `Servicio N° ${serviceId}`);
+      const amount = outstandingOperatorAmount({
+        hasDues: serviceId != null && servicesWithDues.has(serviceId),
+        cost: base?.amount || 0,
+        pending: base?.amount || 0,
+        settled: settledByKey.get(key) || 0,
+        applied: paid,
+      });
+
+      const row: OperatorDebtBreakdownRow = {
+        serviceId,
+        currency,
+        label,
+        amount,
+      };
+      rowsByCurrency[currency] = [...(rowsByCurrency[currency] || []), row];
+      totalsByCurrency[currency] = (totalsByCurrency[currency] || 0) + amount;
+    });
+
+    Object.values(rowsByCurrency).forEach((rows) => {
+      rows.sort((a, b) => {
+        if (a.serviceId == null && b.serviceId != null) return 1;
+        if (a.serviceId != null && b.serviceId == null) return -1;
+        if (a.serviceId == null && b.serviceId == null) return 0;
+        return (a.serviceId || 0) - (b.serviceId || 0);
+      });
+    });
+
+    serviceMeta.forEach((meta, id) => {
+      const code = meta.currency;
+      costRemaining[code] =
+        (costRemaining[code] || 0) +
+        meta.fallbackWeight -
+        (paidByKey.get(keyFor(code, id)) || 0);
+    });
+    return {
+      costRemaining,
+      scheduledDue,
+      operatorDebtBreakdownByCurrency: rowsByCurrency,
+      operatorDebtTotalsByCurrency: totalsByCurrency,
+    };
+  }, [bookingId, operatorDues, operatorPayments, services]);
 
   const debtSummaryByCurrency = useMemo(() => {
     const out: Record<
@@ -2614,6 +2413,23 @@ export default function SummaryCard({
                         value={fmt(debtSummary.paid, code)}
                       />
                       <Row label="Deuda" value={fmt(debtSummary.debt, code)} />
+                      {toCredit[code] > 0 && (
+                        <p className="mt-2 text-xs">
+                          Se acreditaron {fmt(toCredit[code], code)} en cuenta
+                          corriente al emitir los recibos.
+                          {debtSummary.debt > 0 &&
+                            " Verificá el saldo disponible del pasajero antes de volver a cobrar."}
+                        </p>
+                      )}
+                      {!bookingSaleMode &&
+                        debtSummary.debt <= 0 &&
+                        paxDebtRows.some((r) => r.debt >= 0.01) && (
+                          <p className="mt-2 text-xs">
+                            Hay servicios pendientes aunque la reserva esté
+                            cubierta. Revisá a qué servicios se aplicaron los
+                            cobros.
+                          </p>
+                        )}
                       {!bookingSaleMode && paxDebtRows.length > 0 && (
                         <div className="space-y-1 py-3">
                           <p className="text-xs font-semibold uppercase tracking-wide opacity-60">
@@ -2664,6 +2480,18 @@ export default function SummaryCard({
                         label="Pendiente"
                         value={fmt(operatorDebtTotal, code)}
                       />
+                      {operatorDues.length > 0 && (
+                        <>
+                          <Row
+                            label="Costo menos pagos"
+                            value={fmt(costRemaining[code] || 0, code)}
+                          />
+                          <Row
+                            label="Vencimientos pendientes"
+                            value={fmt(scheduledDue[code] || 0, code)}
+                          />
+                        </>
+                      )}
                       {operatorDebtRows.length > 0 ? (
                         <div className="space-y-1 py-3">
                           <p className="text-xs font-semibold uppercase tracking-wide opacity-60">

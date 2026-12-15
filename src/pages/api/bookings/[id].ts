@@ -1,3 +1,4 @@
+import { withReceiptCredits } from "@/lib/receipts/excess";
 // src/pages/api/bookings/[id].ts
 import { NextApiRequest, NextApiResponse } from "next";
 import prisma, { Prisma } from "@/lib/prisma";
@@ -497,7 +498,18 @@ export default async function handler(
           simple_companions: { include: { category: true } },
           services: { include: { operator: true } },
           invoices: true,
-          Receipt: { include: { service_allocations: true } },
+          Receipt: {
+            include: {
+              service_allocations: true,
+              payments: {
+                select: {
+                  amount: true,
+                  payment_currency: true,
+                  fee_amount: true,
+                },
+              },
+            },
+          },
         },
       });
       const public_id =
@@ -512,6 +524,11 @@ export default async function handler(
         booking
           ? {
               ...booking,
+              Receipt: await withReceiptCredits(
+                prisma,
+                authAgencyId,
+                booking.Receipt,
+              ),
               public_id,
             }
           : booking,

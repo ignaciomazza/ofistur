@@ -577,6 +577,203 @@ describe.runIf(!!url)(
       });
     }
 
+    it.each(["individual", "lote"])(
+      "no informa cobros de cuenta corriente de cliente sin descontarlos (%s)",
+      async (scope) => {
+        const { method } = await cashFixture();
+        await db.financePaymentMethod.update({
+          where: { id_method: method.id_method },
+          data: { name: "Crédito/corriente cliente" },
+        });
+        const installment = await createTestInstallment(2, 100);
+        const where = { id_agency: agencyId };
+        if (scope === "lote") {
+          const bulk = (await import("@/pages/api/groups/[id]/bulk/collect"))
+            .default;
+          const out = response();
+          await bulk(
+            request("POST", {
+              request_key: randomUUID(),
+              issue_date: todayDateKeyInBuenosAires(),
+              paymentIds: [installment.id_travel_group_client_payment],
+              payment_method_id: method.id_method,
+            }),
+            out.http,
+          );
+          expect(out.res.body).toMatchObject({
+            code: "GROUP_RECEIPT_CLIENT_CREDIT_UNSUPPORTED",
+          });
+          expect(out.res.statusCode).toBe(400);
+        } else {
+          const attempt = await callReceipt(
+            "POST",
+            receiptBody([900000000 + inventoryId], {
+              payments: [
+                {
+                  amount: 100,
+                  payment_currency: "USD",
+                  payment_method_id: method.id_method,
+                },
+              ],
+            }),
+          );
+          expect(attempt.statusCode).toBe(400);
+        }
+        expect(await db.travelGroupReceipt.count({ where })).toBe(0);
+        expect(await db.creditEntry.count({ where })).toBe(0);
+        expect(
+          await db.travelGroupClientPayment.count({
+            where: { ...where, status: "PAGADA" },
+          }),
+        ).toBe(0);
+      },
+    );
+
+    it("impide el excedente en grupales, permite ampliar la venta y cobrar sólo la diferencia", async () => {
+      const update = (
+        await import("@/pages/api/groups/[id]/passengers/single-update")
+      ).default;
+      const setSale = async (usd: number) => {
+        const out = response();
+        await update(
+          request("POST", {
+            passengerIds: [passengerId],
+            metadata: {
+              use_sale_total_override: true,
+              sale_totals: { USD: usd },
+            },
+          }),
+          out.http,
+        );
+        expect(out.res.statusCode).toBe(200);
+      };
+      const pay = (amount: number) =>
+        callReceipt(
+          "POST",
+          receiptBody([], {
+            amount,
+            allow_client_credit_excess: true,
+            client_credit_client_id: clientId,
+            payments: [{ amount, payment_currency: "USD" }],
+          }),
+        );
+      await setSale(100);
+      expect((await pay(120)).statusCode).toBe(400);
+      expect((await pay(100)).statusCode).toBe(201);
+      await setSale(120);
+      expect((await pay(21)).statusCode).toBe(400);
+      expect((await pay(20)).statusCode).toBe(201);
+      expect((await pay(1)).statusCode).toBe(400);
+      expect(
+        await db.creditEntry.count({ where: { id_agency: agencyId } }),
+      ).toBe(0);
+    });
+
+    it("valida la moneda acreditada incluso cuando el pasajero aún debe en otra moneda", async () => {
+      const { refs } = await receiptFixture();
+      await db.travelGroupInventory.update({
+        where: { id_travel_group_inventory: refs[1] - 900000000 },
+        data: { currency: "ARS" },
+      });
+      await db.travelGroupClientPayment.updateMany({
+        where: { id_agency: agencyId, service_ref: String(refs[1]) },
+        data: { currency: "ARS", amount: 163080 },
+      });
+      const pay = (ids: number[], amount: number, cc: string) =>
+        callReceipt(
+          "POST",
+          receiptBody(ids, {
+            amount,
+            amountCurrency: cc,
+            payments: [{ amount, payment_currency: cc }],
+          }),
+        );
+      expect((await pay(refs, 121, "USD")).statusCode).toBe(400);
+      expect((await pay([refs[0]], 121, "USD")).statusCode).toBe(201);
+      expect((await pay([refs[0]], 80, "ARS")).statusCode).toBe(400);
+      expect((await pay([refs[1]], 163080, "ARS")).statusCode).toBe(201);
+    });
+
+    it("mantiene el precio pactado independiente de las imputaciones y descarta totales vacíos", async () => {
+      const update = (
+        await import("@/pages/api/groups/[id]/passengers/single-update")
+      ).default;
+      const setTotal = async (sale_totals: Record<string, number>) => {
+        const out = response();
+        await update(
+          request("POST", {
+            passengerIds: [passengerId],
+            metadata: { use_sale_total_override: true, sale_totals },
+          }),
+          out.http,
+        );
+        return out.res.statusCode;
+      };
+      expect(await setTotal({})).toBe(400);
+      expect(await setTotal({ USD: 200 })).toBe(200);
+      const ref = 900000000 + inventoryId;
+      const first = await callReceipt(
+        "POST",
+        receiptBody([ref], {
+          serviceAllocations: [
+            { service_id: ref, amount_service: 40, service_currency: "USD" },
+          ],
+        }),
+      );
+      expect(first.statusCode).toBe(201);
+      expect((await callReceipt("POST", receiptBody([]))).statusCode).toBe(201);
+      expect((await callReceipt("POST", receiptBody([ref]))).statusCode).toBe(
+        400,
+      );
+    });
+
+    it("el PDF individualiza la única imputación aunque estén seleccionados ambos servicios", async () => {
+      const { refs } = await receiptFixture();
+      const output = await callReceipt(
+        "POST",
+        receiptBody(refs, {
+          serviceAllocations: [
+            {
+              service_id: refs[1],
+              amount_service: 40,
+              service_currency: "USD",
+            },
+          ],
+        }),
+      );
+      expect(output.statusCode).toBe(201);
+      const row = await db.travelGroupReceipt.findFirstOrThrow({
+        where: { id_agency: agencyId },
+      });
+      expect(row.service_refs).toHaveLength(2);
+      const pdf = (
+        await import("@/pages/api/groups/[id]/finance/receipts/[receiptId]/pdf")
+      ).default;
+      const render = async () =>
+        pdfPageDigests(
+          await renderPdf(pdf, row.id_travel_group_receipt, undefined, {
+            id: String(groupId),
+            receiptId: String(row.id_travel_group_receipt),
+          }),
+        );
+      vi.stubGlobal("React", (await import("react")).default);
+      try {
+        const original = await render();
+        await db.travelGroupInventory.update({
+          where: { id_travel_group_inventory: inventoryId },
+          data: { label: "EXCLUIDO" },
+        });
+        expect(await render()).toEqual(original);
+        await db.travelGroupInventory.update({
+          where: { id_travel_group_inventory: refs[1] - 900000000 },
+          data: { label: "INCLUIDO" },
+        });
+        expect(await render()).not.toEqual(original);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
     it("recovers a cash receipt under contention and preserves a later same-amount collection and cancellation", async () => {
       const { method, account } = await cashFixture();
       await createTestInstallment(2, 20);
@@ -1707,6 +1904,7 @@ describe.runIf(!!url)(
       handler: typeof invoicePdf,
       id: number,
       path?: string,
+      query?: NextApiRequest["query"],
     ) {
       const chunks: Buffer[] = [];
       const output = Object.assign(
@@ -1730,7 +1928,7 @@ describe.runIf(!!url)(
         output.once("error", reject);
       });
       const req = request("GET");
-      req.query = { id: String(id) };
+      req.query = query ?? { id: String(id) };
       await handler(req, output as unknown as NextApiResponse);
       await finished;
       expect(output.statusCode).toBe(200);
@@ -2244,6 +2442,7 @@ describe.runIf(!!url)(
           ],
         },
       });
+      // Las cuotas previas deben quedar fuera del mes de la plantilla.
       const paid = await db.travelGroupClientPayment.create({
         data: {
           id_agency: agencyId,
@@ -2254,7 +2453,7 @@ describe.runIf(!!url)(
           concept: "Cuota pagada",
           amount: 10,
           currency: "USD",
-          due_date: new Date(),
+          due_date: new Date("2026-11-10T03:00:00Z"),
           status: "PAGADA",
           metadata: { record_type: "PAYMENT_INSTALLMENT" },
         },
@@ -2269,7 +2468,7 @@ describe.runIf(!!url)(
           concept: "Cuota anterior",
           amount: 20,
           currency: "USD",
-          due_date: new Date(),
+          due_date: new Date("2026-11-20T03:00:00Z"),
           metadata: { record_type: "PAYMENT_INSTALLMENT" },
         },
       });
@@ -2393,6 +2592,12 @@ describe.runIf(!!url)(
         extendedProps: { groupId: number; kind: string };
       }>;
       expect(calendarRows).toHaveLength(2);
+      expect(calendarRows.map((event) => event.id).sort()).toEqual(
+        rows
+          .slice(-2)
+          .map((row) => `group-plan-${row.id_travel_group_client_payment}`)
+          .sort(),
+      );
       expect(
         calendarRows.every(
           (event) =>

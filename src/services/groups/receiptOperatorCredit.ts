@@ -1,3 +1,7 @@
+import {
+  isClientCreditMethodName,
+  VIRTUAL_CLIENT_CREDIT_METHOD_ID,
+} from "@/utils/receipts/creditMethods";
 import { Prisma } from "@prisma/client";
 import { getFinanceSectionGrants } from "@/lib/accessControl";
 import { getNextAgencyCounter } from "@/lib/agencyCounters";
@@ -47,6 +51,16 @@ function invalidCredit(message: string): never {
   });
 }
 
+// Un medio de pago de pasajero sin una cuenta para debitar no puede saldar cuotas.
+export function rejectUnpostedClientCredit(): never {
+  throw new GroupFinanceRequestError({
+    status: 400,
+    code: "GROUP_RECEIPT_CLIENT_CREDIT_UNSUPPORTED",
+    message:
+      "Grupales no puede descontar saldo de la cuenta del pasajero. Elegí el medio de cobro real.",
+  });
+}
+
 export async function resolveReceiptOperatorCredit(
   tx: Prisma.TransactionClient,
   args: {
@@ -54,6 +68,7 @@ export async function resolveReceiptOperatorCredit(
     payments: GroupReceiptStoredPaymentLine[];
     paymentMethod: string | null;
     previousPayments?: GroupReceiptStoredPaymentLine[];
+    preservePaymentDetails?: boolean;
     historical?: {
       payments: GroupReceiptStoredPaymentLine[];
       paymentMethod: string | null;
@@ -62,16 +77,31 @@ export async function resolveReceiptOperatorCredit(
   },
 ) {
   const methods = await tx.financePaymentMethod.findMany({
-    where: {
-      id_agency: args.agencyId,
-      name: { equals: OPERATOR_CREDIT_METHOD, mode: "insensitive" },
-    },
-    select: { id_method: true },
+    where: { id_agency: args.agencyId },
+    select: { id_method: true, name: true },
   });
   const methodIds = new Set([
     VIRTUAL_OPERATOR_CREDIT_METHOD_ID,
-    ...methods.map((m) => m.id_method),
+    ...methods
+      .filter((m) => isOperatorCreditMethodName(m.name))
+      .map((m) => m.id_method),
   ]);
+  const clientMethodIds = new Set([
+    VIRTUAL_CLIENT_CREDIT_METHOD_ID,
+    ...methods
+      .filter((m) => isClientCreditMethodName(m.name))
+      .map((m) => m.id_method),
+  ]);
+  if (
+    !args.preservePaymentDetails &&
+    (isClientCreditMethodName(args.paymentMethod ?? "") ||
+      args.payments.some(
+        (p) =>
+          clientMethodIds.has(p.payment_method_id ?? 0) ||
+          isClientCreditMethodName(p.payment_method ?? ""),
+      ))
+  )
+    rejectUnpostedClientCredit();
   const previousCreditMethodIds = new Set(
     args.previousPayments
       ?.filter((p) => isOperatorCreditMethodName(p.payment_method))

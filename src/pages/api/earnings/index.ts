@@ -1,3 +1,6 @@
+import { withReceiptCredits } from "@/lib/receipts/excess";
+import { reconcileCustomer } from "@/utils/receipts/serviceScope";
+import { receiptCustomerAmounts } from "@/utils/receipts/paidByCurrency";
 // src/pages/api/earnings/index.ts
 import type { NextApiRequest, NextApiResponse } from "next";
 import prisma from "@/lib/prisma";
@@ -270,10 +273,16 @@ export default async function handler(
       select: { transfer_fee_pct: true },
     });
     const agencyFeePct =
-      agency?.transfer_fee_pct != null ? Number(agency.transfer_fee_pct) : 0.024;
+      agency?.transfer_fee_pct != null
+        ? Number(agency.transfer_fee_pct)
+        : 0.024;
     const calcConfig = await prisma.serviceCalcConfig.findUnique({
       where: { id_agency: auth.id_agency },
-      select: { use_booking_sale_total: true, billing_adjustments: true },
+      select: {
+        use_booking_sale_total: true,
+        billing_breakdown_mode: true,
+        billing_adjustments: true,
+      },
     });
     const inheritedUseBookingSaleTotal = Boolean(
       calcConfig?.use_booking_sale_total,
@@ -612,9 +621,6 @@ export default async function handler(
 
     const servicesByBooking = new Map<number, (typeof services)[number][]>();
     const serviceById = new Map<number, (typeof services)[number]>();
-    const serviceIdsByBooking = new Map<number, number[]>();
-    const serviceIdSetByBooking = new Map<number, Set<number>>();
-
     services.forEach((svc) => {
       const bid = svc.booking_id;
       if (!allowedBookingIds.has(bid)) return;
@@ -622,14 +628,6 @@ export default async function handler(
       list.push(svc);
       servicesByBooking.set(bid, list);
       serviceById.set(svc.id_service, svc);
-    });
-
-    servicesByBooking.forEach((bookingServices, bid) => {
-      const ids = Array.from(
-        new Set(bookingServices.map((svc) => svc.id_service)),
-      ).sort((a, b) => a - b);
-      serviceIdsByBooking.set(bid, ids);
-      serviceIdSetByBooking.set(bid, new Set(ids));
     });
 
     const paidByService = new Map<number, number>();
@@ -641,16 +639,6 @@ export default async function handler(
       number,
       Record<string, { seller: number; leader: number; agency: number }>
     >();
-    const addPaidByService = (serviceId: number, amount: number) => {
-      if (!Number.isFinite(serviceId) || serviceId <= 0) return;
-      if (!Number.isFinite(amount) || Math.abs(amount) <= PENDING_TOLERANCE) {
-        return;
-      }
-      paidByService.set(
-        serviceId,
-        round2((paidByService.get(serviceId) || 0) + amount),
-      );
-    };
     const addServiceCommission = (
       serviceId: number,
       seller: number,
@@ -696,27 +684,6 @@ export default async function handler(
       );
       const fallbackInterest = Math.max(Number(svc.card_interest || 0), 0);
       return round2(Math.max(sale + (splitInterest > 0 ? splitInterest : fallbackInterest), 0));
-    };
-    const distributeByServiceWeight = (serviceIds: number[], total: number) => {
-      if (serviceIds.length === 0) return;
-      if (!Number.isFinite(total) || Math.abs(total) <= PENDING_TOLERANCE) return;
-
-      const weights = serviceIds.map((sid) => {
-        const svc = serviceById.get(sid);
-        if (!svc) return 0;
-        return Math.max(getServiceDue(svc), 0);
-      });
-      const totalWeight = weights.reduce((sum, weight) => sum + weight, 0);
-      let remaining = round2(total);
-
-      serviceIds.forEach((sid, idx) => {
-        const isLast = idx === serviceIds.length - 1;
-        const ratio =
-          totalWeight > 0 ? weights[idx] / totalWeight : 1 / serviceIds.length;
-        const amount = isLast ? remaining : round2(total * ratio);
-        if (!isLast) remaining = round2(remaining - amount);
-        addPaidByService(sid, amount);
-      });
     };
     const distributeCommissionByServiceWeight = (
       serviceIds: number[],
@@ -795,9 +762,10 @@ export default async function handler(
     if (Number.isFinite(parsedAccountId) && parsedAccountId > 0) {
       receiptWhere.account_id = parsedAccountId;
     }
-    const allReceipts = await prisma.receipt.findMany({
+    const rawReceipts = await prisma.receipt.findMany({
       where: receiptWhere,
       select: {
+        id_receipt: true,
         bookingId_booking: true,
         amount: true,
         amount_currency: true,
@@ -816,6 +784,9 @@ export default async function handler(
           select: {
             service_id: true,
             amount_service: true,
+            service_currency: true,
+            payment_currency: true,
+            amount_payment: true,
           },
         },
         payment_method: true,
@@ -825,96 +796,28 @@ export default async function handler(
       },
     });
 
+    const allReceipts = await withReceiptCredits(
+      prisma,
+      auth.id_agency,
+      rawReceipts,
+    );
     const receiptsMap = new Map<number, Record<string, number>>();
     const receiptsByBookingMethod = new Map<
       number,
       { methodLabel: string; currency: string; amount: number }[]
     >();
 
+    const customerReceipts = new Map<number, typeof allReceipts>();
     for (const r of allReceipts) {
       const bid = r.bookingId_booking;
       if (bid == null) continue; // evita TS2345 y casos sin booking
       const methodLabel =
         (r.payment_method || "").trim() ||
         (r.payment_method_id ? `Metodo #${r.payment_method_id}` : "Sin metodo");
-      const amountCurrency = String(r.amount_currency || "").trim().toUpperCase();
-      const baseCurrency = String(r.base_currency || "").trim().toUpperCase();
-      const amountValue = Number(r.amount || 0) || 0;
-      const feeValue = Number(r.payment_fee_amount || 0) || 0;
-      const baseValue = Number(r.base_amount || 0) || 0;
-      const paymentLines = Array.isArray(r.payments) ? r.payments : [];
-      const paidByCurrency: Record<string, number> = {};
-      const addPaidCurrency = (currencyCodeRaw: string, amountRaw: number) => {
-        const currencyCode = String(currencyCodeRaw || "")
-          .trim()
-          .toUpperCase();
-        if (!currencyCode) return;
-        if (!Number.isFinite(amountRaw) || Math.abs(amountRaw) <= PENDING_TOLERANCE)
-          return;
-        paidByCurrency[currencyCode] = round2(
-          (paidByCurrency[currencyCode] || 0) + amountRaw,
-        );
-      };
-
-      if (baseCurrency && Math.abs(baseValue) > PENDING_TOLERANCE) {
-        const lineTotalsByCurrency: Record<string, number> = {};
-        let lineFeeTotal = 0;
-        for (const line of paymentLines) {
-          const lineCurrency = String(line?.payment_currency || amountCurrency || "")
-            .trim()
-            .toUpperCase();
-          if (!lineCurrency) continue;
-          const lineAmount = Number(line?.amount || 0) || 0;
-          const lineFee = Number(line?.fee_amount || 0) || 0;
-          lineFeeTotal += lineFee;
-          const total = lineAmount + lineFee;
-          if (Math.abs(total) <= PENDING_TOLERANCE) continue;
-          lineTotalsByCurrency[lineCurrency] = round2(
-            (lineTotalsByCurrency[lineCurrency] || 0) + total,
-          );
-        }
-        const feeRemainder = feeValue - lineFeeTotal;
-        const hasDirectBasePaymentLine =
-          Math.abs(lineTotalsByCurrency[baseCurrency] || 0) > PENDING_TOLERANCE;
-
-        addPaidCurrency(
-          baseCurrency,
-          baseValue + (baseCurrency === amountCurrency ? feeValue : 0),
-        );
-
-        if (hasDirectBasePaymentLine) {
-          for (const [lineCurrency, total] of Object.entries(lineTotalsByCurrency)) {
-            if (lineCurrency === baseCurrency) continue;
-            addPaidCurrency(lineCurrency, total);
-          }
-          if (
-            Math.abs(feeRemainder) > PENDING_TOLERANCE &&
-            amountCurrency &&
-            amountCurrency !== baseCurrency
-          ) {
-            addPaidCurrency(amountCurrency, feeRemainder);
-          }
-        }
-      } else if (paymentLines.length > 0) {
-        let lineFeeTotal = 0;
-        for (const line of paymentLines) {
-          const lineCurrency = String(line?.payment_currency || amountCurrency || "")
-            .trim()
-            .toUpperCase();
-          if (!lineCurrency) continue;
-          const lineAmount = Number(line?.amount || 0) || 0;
-          const lineFee = Number(line?.fee_amount || 0) || 0;
-          lineFeeTotal += lineFee;
-          addPaidCurrency(lineCurrency, lineAmount + lineFee);
-        }
-        const feeRemainder = feeValue - lineFeeTotal;
-        if (Math.abs(feeRemainder) > PENDING_TOLERANCE && amountCurrency) {
-          addPaidCurrency(amountCurrency, feeRemainder);
-        }
-      } else if (amountCurrency) {
-        addPaidCurrency(amountCurrency, amountValue + feeValue);
-      }
-
+      const paidByCurrency = receiptCustomerAmounts(
+        r,
+        !(bookingSaleModeByBooking.get(bid) ?? inheritedUseBookingSaleTotal),
+      );
       const prev = receiptsMap.get(bid) || {};
       const list = receiptsByBookingMethod.get(bid) || [];
       for (const [cur, val] of Object.entries(paidByCurrency)) {
@@ -925,49 +828,26 @@ export default async function handler(
       receiptsMap.set(bid, prev);
       receiptsByBookingMethod.set(bid, list);
 
-      const bookingServiceIds = serviceIdsByBooking.get(bid) || [];
-      const bookingServiceIdSet = serviceIdSetByBooking.get(bid);
-      if (bookingServiceIds.length === 0 || !bookingServiceIdSet) continue;
+      const bucket = customerReceipts.get(bid) ?? [];
+      bucket.push(r);
+      customerReceipts.set(bid, bucket);
+    }
 
-      const allocations = Array.isArray(r.service_allocations)
-        ? r.service_allocations
-        : [];
-      let appliedAllocation = false;
-      if (allocations.length > 0) {
-        for (const alloc of allocations) {
-          const serviceId = Number(alloc.service_id);
-          if (!bookingServiceIdSet.has(serviceId)) continue;
-          const amount = Number(alloc.amount_service || 0);
-          if (Math.abs(amount) <= PENDING_TOLERANCE) continue;
-          addPaidByService(serviceId, amount);
-          appliedAllocation = true;
-        }
-        if (appliedAllocation) continue;
-      }
-
-      const scopedServiceIds = Array.from(
-        new Set(
-          (Array.isArray(r.serviceIds) ? r.serviceIds : [])
-            .map((id) => Number(id))
-            .filter(
-              (id) => Number.isFinite(id) && bookingServiceIdSet.has(id),
-            ),
-        ),
-      );
-      const effectiveScopedServiceIds =
-        scopedServiceIds.length > 0 ? scopedServiceIds : bookingServiceIds;
-
-      for (const [currencyCode, totalPaid] of Object.entries(paidByCurrency)) {
-        const amountServiceIds = effectiveScopedServiceIds.filter((serviceId) => {
-          const serviceCurrency = String(
-            serviceById.get(serviceId)?.currency || "",
-          )
-            .trim()
-            .toUpperCase();
-          return serviceCurrency === currencyCode;
-        });
-        if (amountServiceIds.length === 0) continue;
-        distributeByServiceWeight(amountServiceIds, totalPaid);
+    // El detalle de cobros sigue la misma imputación que Saldos. Mantener
+    // separados los pesos y las reglas que calculan las comisiones.
+    const customerSales = new Map<number, number>();
+    for (const [bid, bookingServices] of servicesByBooking) {
+      const { rows } = reconcileCustomer({
+        services: bookingServices,
+        receipts: customerReceipts.get(bid) ?? [],
+        bookingSaleMode:
+          bookingSaleModeByBooking.get(bid) ?? inheritedUseBookingSaleTotal,
+        bookingSaleTotals: saleTotalsByBooking.get(bid),
+        manual: calcConfig?.billing_breakdown_mode === "manual",
+      });
+      for (const row of rows) {
+        customerSales.set(row.id, row.sale);
+        paidByService.set(row.id, row.paid);
       }
     }
 
@@ -1437,13 +1317,18 @@ export default async function handler(
             return aAgency - bAgency || a.id_service - b.id_service;
           })
           .map((svc) => {
-            const currency = String(svc.currency || "").trim().toUpperCase();
-            const sale = getServiceDue(svc);
+            const currency = String(svc.currency || "")
+              .trim()
+              .toUpperCase();
+            const sale =
+              customerSales.get(svc.id_service) ?? getServiceDue(svc);
             const paid = round2(
               Math.max(Number(paidByService.get(svc.id_service) || 0), 0),
             );
             const pending = round2(Math.max(sale - paid, 0));
-            const serviceCommissions = serviceCommissionById.get(svc.id_service) || {
+            const serviceCommissions = serviceCommissionById.get(
+              svc.id_service,
+            ) || {
               seller: 0,
               leader: 0,
               agency: 0,

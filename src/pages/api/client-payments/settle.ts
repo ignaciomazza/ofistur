@@ -1,9 +1,12 @@
 import type { NextApiRequest, NextApiResponse } from "next";
-import prisma, { Prisma } from "@/lib/prisma";
+import prisma from "@/lib/prisma";
+import { writeReceipt } from "@/lib/receipts/write";
+import {
+  settleInstallments,
+  maySettleInstallments,
+} from "@/lib/receipts/settlement";
 import { jwtVerify, type JWTPayload } from "jose";
 import { getFinanceSectionGrants } from "@/lib/accessControl";
-import { canAccessFinanceSection } from "@/utils/permissions";
-import { ensurePlanFeatureAccess } from "@/lib/planAccess.server";
 import {
   toDateKeyInBuenosAiresLegacySafe,
   todayDateKeyInBuenosAires,
@@ -35,14 +38,6 @@ type SettleBody = {
   receiptId?: unknown;
   reason?: unknown;
 };
-
-const RO_SETTLE = new Set([
-  "vendedor",
-  "administrativo",
-  "gerente",
-  "desarrollador",
-  "lider",
-]);
 
 const JWT_SECRET = process.env.JWT_SECRET;
 if (!JWT_SECRET) throw new Error("JWT_SECRET no configurado");
@@ -181,20 +176,15 @@ export default async function handler(
   }
 
   const role = String(auth.role || "").toLowerCase();
-  if (!RO_SETTLE.has(role)) {
-    return res.status(403).json({ error: "Sin permisos" });
-  }
-
-  const plan = await ensurePlanFeatureAccess(auth.id_agency, "payment_plans");
-  if (!plan.allowed) {
-    return res.status(403).json({ error: "Plan insuficiente" });
-  }
-
   const financeGrants = await getFinanceSectionGrants(
     auth.id_agency,
     auth.id_user,
   );
-  const canFinance = canAccessFinanceSection(role, financeGrants, "payment_plans");
+  const canFinance = await maySettleInstallments(
+    auth.id_agency,
+    role,
+    financeGrants,
+  );
   if (!canFinance) {
     return res.status(403).json({ error: "Sin permisos" });
   }
@@ -215,166 +205,15 @@ export default async function handler(
       return res.status(400).json({ error: "receiptId inválido" });
     }
 
-    const payments = await prisma.clientPayment.findMany({
-      where: {
-        id_payment: { in: paymentIds },
-        id_agency: auth.id_agency,
-      },
-      include: {
-        booking: {
-          select: {
-            id_booking: true,
-            agency_booking_id: true,
-            details: true,
-            status: true,
-          },
-        },
-        client: {
-          select: {
-            id_client: true,
-            agency_client_id: true,
-            first_name: true,
-            last_name: true,
-          },
-        },
-        service: {
-          select: {
-            id_service: true,
-            agency_service_id: true,
-            description: true,
-            type: true,
-          },
-        },
-      },
-    });
-
-    if (payments.length !== paymentIds.length) {
-      return res.status(404).json({ error: "Alguna cuota no existe" });
-    }
-
-    const first = payments[0];
-    const bookingId = first.booking_id;
-    const clientId = first.client_id;
-    const currency = String(first.currency || "").toUpperCase();
-
-    for (const payment of payments) {
-      const status = normalizePersistedStatus(payment.status);
-      if (status !== "PENDIENTE") {
-        return res.status(400).json({
-          error: "Solo podés liquidar cuotas en estado PENDIENTE.",
-        });
-      }
-      if (payment.booking_id !== bookingId) {
-        return res.status(400).json({
-          error: "Todas las cuotas deben pertenecer a la misma reserva.",
-        });
-      }
-      if (payment.client_id !== clientId) {
-        return res.status(400).json({
-          error: "Todas las cuotas deben pertenecer al mismo pax.",
-        });
-      }
-      if (String(payment.currency || "").toUpperCase() !== currency) {
-        return res.status(400).json({
-          error: "Todas las cuotas seleccionadas deben tener la misma moneda.",
-        });
-      }
-    }
-
-    const receipt = await prisma.receipt.findUnique({
-      where: { id_receipt: receiptId },
-      select: {
-        id_receipt: true,
-        id_agency: true,
-        bookingId_booking: true,
-        amount: true,
-        amount_currency: true,
-        issue_date: true,
-        clientIds: true,
-        booking: { select: { id_agency: true } },
-      },
-    });
-
-    if (!receipt) {
-      return res.status(404).json({ error: "Recibo no encontrado" });
-    }
-
-    const receiptAgency = receipt.booking?.id_agency ?? receipt.id_agency;
-    if (receiptAgency !== auth.id_agency) {
-      return res.status(403).json({ error: "Recibo fuera de tu agencia" });
-    }
-
-    if (receipt.bookingId_booking !== bookingId) {
-      return res.status(400).json({
-        error: "El recibo debe estar asociado a la misma reserva de las cuotas.",
-      });
-    }
-
-    if (
-      Array.isArray(receipt.clientIds) &&
-      receipt.clientIds.length > 0 &&
-      !receipt.clientIds.includes(clientId)
-    ) {
-      return res.status(400).json({
-        error: "El recibo no está asociado al pax de las cuotas seleccionadas.",
-      });
-    }
-
-    const receiptCurrency = String(receipt.amount_currency || "").toUpperCase();
-    if (receiptCurrency !== currency) {
-      return res.status(400).json({
-        error:
-          "La moneda del recibo debe coincidir con la moneda de las cuotas seleccionadas.",
-      });
-    }
-
-    const totalInstallments = payments.reduce(
-      (acc, p) => acc.plus(new Prisma.Decimal(p.amount)),
-      new Prisma.Decimal(0),
-    );
-    const receiptAmount = new Prisma.Decimal(receipt.amount);
-    const diff = totalInstallments.minus(receiptAmount).abs();
-
-    if (diff.greaterThan(new Prisma.Decimal("0.009"))) {
-      return res.status(400).json({
-        error:
-          "El monto del recibo debe coincidir con la suma de las cuotas seleccionadas (sin sobrepagos).",
-      });
-    }
-
-    const note =
-      reason ??
-      `Pago registrado con recibo N° ${receipt.id_receipt} para ${payments.length} cuota(s)`;
-
-    const settled = await prisma.$transaction(async (tx) => {
-      await tx.clientPayment.updateMany({
-        where: { id_payment: { in: paymentIds } },
-        data: {
-          status: "PAGADA",
-          receipt_id: receipt.id_receipt,
-          paid_at: receipt.issue_date ?? new Date(),
-          paid_by: auth.id_user,
-          status_reason: note,
-        },
-      });
-
-      await tx.clientPaymentAudit.createMany({
-        data: paymentIds.map((id_payment) => ({
-          client_payment_id: id_payment,
-          id_agency: auth.id_agency,
-          action: "STATUS_CHANGE",
-          from_status: "PENDIENTE",
-          to_status: "PAGADA",
-          reason: note,
-          changed_by: auth.id_user,
-          data: {
-            receipt_id: receipt.id_receipt,
-            mode: paymentIds.length > 1 ? "bulk" : "single",
-          },
-        })),
-      });
-
-      return tx.clientPayment.findMany({
+    return await writeReceipt(res, auth.id_agency, async (tx, res) => {
+      const { currency, totalInstallments } = await settleInstallments(
+        tx,
+        auth,
+        receiptId,
+        paymentIds,
+        reason,
+      );
+      const settled = await tx.clientPayment.findMany({
         where: { id_payment: { in: paymentIds } },
         include: {
           booking: {
@@ -412,13 +251,13 @@ export default async function handler(
           },
         },
       });
-    });
 
-    return res.status(200).json({
-      payments: settled.map((payment) => mapPaymentWithDerived(payment)),
-      receipt_id: receipt.id_receipt,
-      total: totalInstallments,
-      currency,
+      return res.status(200).json({
+        payments: settled.map((payment) => mapPaymentWithDerived(payment)),
+        receipt_id: receiptId,
+        total: totalInstallments,
+        currency,
+      });
     });
   } catch (error) {
     console.error("[client-payments/settle][POST]", error);

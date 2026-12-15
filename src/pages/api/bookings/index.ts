@@ -1,3 +1,5 @@
+import { receiptCreditProjection } from "@/lib/receipts/excess";
+import { reconcileCustomer } from "@/utils/receipts/serviceScope";
 // src/pages/api/bookings/index.ts
 import { NextApiRequest, NextApiResponse } from "next";
 import prisma, { Prisma } from "@/lib/prisma";
@@ -18,7 +20,9 @@ import {
   resolveBookingVisibilityMode,
 } from "@/lib/bookingVisibility";
 import { rankBookingsBySimilarity } from "@/utils/bookingSearch";
-import { normalizeRole } from "@/utils/permissions";
+import { canAccessFinanceSection, normalizeRole } from "@/utils/permissions";
+import { getFinanceSectionGrants } from "@/lib/accessControl";
+import { loadOperatorPaidByService } from "@/lib/operatorPayments/bookingBalances";
 import { jwtVerify } from "jose";
 import type { JWTPayload } from "jose";
 
@@ -300,15 +304,35 @@ const BOOKING_SEARCH_CANDIDATE_SELECT = {
   },
 } satisfies Prisma.BookingSelect;
 
+const BALANCE_RECEIPTS = {
+  include: {
+    service_allocations: {
+      select: {
+        service_id: true,
+        service_currency: true,
+        amount_payment: true,
+        payment_currency: true,
+        fx_rate: true,
+        amount_service: true,
+      },
+    },
+    payments: {
+      select: { amount: true, payment_currency: true, fee_amount: true },
+    },
+  },
+} satisfies Prisma.ReceiptFindManyArgs;
+
 function buildBookingSelectWithoutGroupColumns(
   includeOperatorDues: boolean,
 ): Prisma.BookingSelect {
   return {
     ...BOOKING_SELECT_WITHOUT_GROUP_COLUMNS,
+    Receipt: BALANCE_RECEIPTS,
     ...(includeOperatorDues
       ? {
           OperatorDue: {
             select: {
+              service_id: true,
               amount: true,
               currency: true,
               status: true,
@@ -320,14 +344,20 @@ function buildBookingSelectWithoutGroupColumns(
 }
 
 type BookingListRow = {
+  use_booking_sale_total_override?: boolean | null;
   id_booking: number;
   agency_booking_id: number | null;
   id_agency: number;
   services: Array<{
+    id_service: number;
+    id_operator: number;
+    currency: string;
+    cost_price: number;
     sale_price: number;
     totalCommissionWithoutVAT: number | null;
   }>;
   Receipt: Array<{
+    id_receipt: number;
     amount: number;
     base_amount: Prisma.Decimal | number | null;
     base_currency: string | null;
@@ -553,11 +583,22 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
       simple_companions: { include: { category: true } },
       services: { include: { operator: true } },
       invoices: true,
-      Receipt: true,
+      Receipt: BALANCE_RECEIPTS,
     };
     if (includeOperatorDues) {
+      if (
+        !canAccessFinanceSection(role, [], "balances") &&
+        !canAccessFinanceSection(
+          role,
+          await getFinanceSectionGrants(authAgencyId, authUserId),
+          "balances",
+        )
+      ) {
+        return res.status(403).json({ error: "Sin acceso a Saldos" });
+      }
       include.OperatorDue = {
         select: {
+          service_id: true,
           amount: true,
           currency: true,
           status: true,
@@ -565,19 +606,43 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
       };
     }
 
-    const enhanceBookings = (list: BookingListRow[]) =>
-      list.map((b) => {
-        const totalSale = b.services.reduce((sum, s) => sum + s.sale_price, 0);
+    const enhanceBookings = async (list: BookingListRow[]) => {
+      const config = await prisma.serviceCalcConfig.findUnique({
+        where: { id_agency: authAgencyId },
+        select: { billing_breakdown_mode: true, use_booking_sale_total: true },
+      });
+      const paid = includeOperatorDues
+        ? await loadOperatorPaidByService(authAgencyId, list)
+        : null;
+      const project = await receiptCreditProjection(
+        prisma,
+        authAgencyId,
+        list.flatMap((b) => b.Receipt),
+      );
+      return list.map((b) => {
+        const receipts = b.Receipt.map(project);
+        const {
+          sales,
+          paid: collected,
+          remaining: balances,
+        } = reconcileCustomer({
+          services: b.services,
+          receipts,
+          bookingSaleMode:
+            b.use_booking_sale_total_override ??
+            config?.use_booking_sale_total ??
+            !b.services.length,
+          bookingSaleTotals: b.sale_totals,
+          manual: config?.billing_breakdown_mode === "manual",
+        });
+        // Los campos escalares heredados sólo son válidos en una moneda.
+        const codes = Object.keys(balances);
+        const totalSale = codes.length > 1 ? null : (sales[codes[0]] ?? 0);
+        const debt = codes.length > 1 ? null : (balances[codes[0]] ?? 0);
         const totalCommission = b.services.reduce(
           (sum, s) => sum + (s.totalCommissionWithoutVAT ?? 0),
           0,
         );
-        const totalReceipts = b.Receipt.reduce((sum, r) => {
-          const hasBase = r.base_amount != null && r.base_currency;
-          const val = hasBase ? Number(r.base_amount) : r.amount;
-          return sum + (Number.isFinite(val) ? val : 0);
-        }, 0);
-        const debt = totalSale - totalReceipts;
         const public_id =
           b.agency_booking_id != null
             ? encodePublicId({
@@ -586,8 +651,26 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
                 i: b.agency_booking_id,
               })
             : null;
-        return { ...b, totalSale, totalCommission, debt, public_id };
+        const services = paid
+          ? b.services.map((s) => ({
+              ...s,
+              operator_paid: paid.get(s.id_service) ?? 0,
+            }))
+          : b.services;
+        return {
+          ...b,
+          Receipt: receipts,
+          services,
+          totalSale,
+          totalCommission,
+          debt,
+          public_id,
+          sale_by_currency: sales,
+          paid_by_currency: collected,
+          debt_by_currency: balances,
+        };
       });
+    };
 
     if (q) {
       const searchWhereBase: Prisma.BookingWhereInput = where;
@@ -661,7 +744,7 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
       const orderedRows = pagedIds
         .map((id) => byId.get(id))
         .filter((row): row is BookingListRow => Boolean(row));
-      const enhanced = enhanceBookings(orderedRows);
+      const enhanced = await enhanceBookings(orderedRows);
       return res.status(200).json({ items: enhanced, nextCursor });
     }
 
@@ -738,7 +821,7 @@ async function handleGet(req: NextApiRequest, res: NextApiResponse) {
     const sliced = hasMore ? rows.slice(0, take) : rows;
     const nextCursor = hasMore ? sliced[sliced.length - 1].id_booking : null;
 
-    const enhanced = enhanceBookings(sliced);
+    const enhanced = await enhanceBookings(sliced);
 
     return res.status(200).json({ items: enhanced, nextCursor });
   } catch (error) {

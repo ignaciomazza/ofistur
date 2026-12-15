@@ -2,6 +2,9 @@
 
 "use client";
 
+import { transferredToClient } from "@/utils/receipts/paidByCurrency";
+import { displayedReceiptServiceIds } from "@/utils/receipts/serviceScope";
+
 import { useCallback, useMemo, useState } from "react";
 import { Receipt, Booking, Service } from "@/types";
 import { toast } from "react-toastify";
@@ -296,7 +299,7 @@ export default function ReceiptCard({
   }, [servicesPool]);
 
   const serviceDetails = useMemo(() => {
-    const ids = receipt.serviceIds ?? [];
+    const ids = displayedReceiptServiceIds(receipt);
     if (!ids.length) return [];
     return ids.map((id) => {
       const svc = serviceMap.get(id);
@@ -315,10 +318,10 @@ export default function ReceiptCard({
         hasMeta,
       };
     });
-  }, [receipt.serviceIds, serviceMap]);
+  }, [receipt, serviceMap]);
 
   const serviceNumbers = useMemo(() => {
-    const ids = receipt.serviceIds ?? [];
+    const ids = displayedReceiptServiceIds(receipt);
     if (!ids.length) return [];
     const labels = ids
       .map((id) =>
@@ -326,7 +329,7 @@ export default function ReceiptCard({
       )
       .filter((id) => id && id !== "0");
     return Array.from(new Set(labels));
-  }, [receipt.serviceIds, serviceMap]);
+  }, [receipt, serviceMap]);
 
   const serviceDescriptions = useMemo(
     () => serviceDetails.map((svc) => svc.description).filter(Boolean),
@@ -512,6 +515,11 @@ export default function ReceiptCard({
       }
 
       type DuplicatePaymentPayload = {
+        credit_account_id?: number;
+        client_credit_mode?: string;
+        client_id?: number;
+        operator_id?: number;
+        fee_label?: string;
         amount: number;
         payment_method_id: number;
         account_id: number | undefined;
@@ -519,7 +527,6 @@ export default function ReceiptCard({
         fee_mode: "FIXED" | "PERCENT" | undefined;
         fee_value?: number;
         fee_amount?: number;
-        fee_label?: string;
       };
 
       const sourcePayments = Array.isArray(source.payments)
@@ -537,11 +544,28 @@ export default function ReceiptCard({
           const accountId = Number(payment.account_id ?? NaN);
           const feeValue = toFiniteNumber(payment.fee_value);
           const feeAmount = toFiniteNumber(payment.fee_amount);
-          const feeModeRaw = String(payment.fee_mode ?? "").trim().toUpperCase();
+          const feeModeRaw = String(payment.fee_mode ?? "")
+            .trim()
+            .toUpperCase();
 
           return {
             amount: paymentAmount,
             payment_method_id: Math.trunc(paymentMethodId),
+            ...(payment.credit_account_id
+              ? {
+                  credit_account_id: Number(payment.credit_account_id),
+                  client_id: payment.client_id
+                    ? Number(payment.client_id)
+                    : undefined,
+                  operator_id: payment.operator_id
+                    ? Number(payment.operator_id)
+                    : undefined,
+                  client_credit_mode:
+                    payment.client_credit_mode === "CREDIT"
+                      ? "CREDIT"
+                      : "DEBIT",
+                }
+              : {}),
             account_id:
               Number.isFinite(accountId) && accountId > 0
                 ? Math.trunc(accountId)
@@ -562,10 +586,16 @@ export default function ReceiptCard({
           };
         })
         .filter(
-          (
-            payment,
-          ): payment is DuplicatePaymentPayload => payment !== null,
+          (payment): payment is DuplicatePaymentPayload => payment !== null,
         );
+
+      if (
+        normalizedPayments.some((p) => p.credit_account_id) &&
+        !window.confirm(
+          "Duplicar este recibo también va a generar otro movimiento en cuenta corriente. ¿Continuar?",
+        )
+      )
+        return;
 
       const canReusePayments =
         sourcePayments.length > 0 &&
@@ -586,6 +616,15 @@ export default function ReceiptCard({
               return {
                 service_id: Math.trunc(serviceId),
                 amount_service: amountService,
+                ...(alloc.payment_currency
+                  ? { payment_currency: String(alloc.payment_currency) }
+                  : {}),
+                ...(Number(alloc.amount_payment) > 0
+                  ? { amount_payment: Number(alloc.amount_payment) }
+                  : {}),
+                ...(Number(alloc.fx_rate) > 0
+                  ? { fx_rate: Number(alloc.fx_rate) }
+                  : {}),
                 ...(serviceCurrency
                   ? { service_currency: serviceCurrency }
                   : {}),
@@ -608,6 +647,7 @@ export default function ReceiptCard({
           : receipt.issue_date,
       );
       const payload: Record<string, unknown> = {
+        request_key: crypto.randomUUID(),
         concept,
         currency: source.currency ?? receipt.currency ?? amountCurrency,
         amountString,
@@ -838,6 +878,14 @@ export default function ReceiptCard({
           </Chip>
         </div>
       </header>
+
+      {(receipt.credit_excess_by_currency ||
+        receipt.credit_added_by_currency) && (
+        <p className="mb-3 text-sm">
+          Se acreditaron {formatCurrencyBreakdown(transferredToClient(receipt))}{" "}
+          en cuenta corriente al emitir el recibo.
+        </p>
+      )}
 
       {/* Totales / info principal */}
       <section className="mb-4 grid grid-cols-1 gap-3 sm:grid-cols-2">

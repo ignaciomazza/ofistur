@@ -1,7 +1,20 @@
 "use client";
+import {
+  isClientCreditMethodName,
+  VIRTUAL_CLIENT_CREDIT_METHOD_ID,
+} from "@/utils/receipts/creditMethods";
+import {
+  addGroupReceiptToPaidByCurrency,
+  buildGroupSalesByCurrency,
+} from "@/lib/groups/groupReceiptDebtValidation";
+import { encodeInventoryServiceId } from "@/lib/groups/inventoryServiceRefs";
 import ReceiptServiceAllocationSection from "@/components/receipts/receipt-form/ReceiptServiceAllocationSection";
 import { useManualServiceAllocations } from "@/hooks/receipts/useManualServiceAllocations";
-import { OPERATOR_CREDIT_METHOD as CREDIT_METHOD, VIRTUAL_OPERATOR_CREDIT_METHOD_ID as VIRTUAL_CREDIT_METHOD_ID, isOperatorCreditMethodName } from "@/lib/groups/groupReceiptMetadata";
+import {
+  OPERATOR_CREDIT_METHOD as CREDIT_METHOD,
+  VIRTUAL_OPERATOR_CREDIT_METHOD_ID as VIRTUAL_CREDIT_METHOD_ID,
+  isOperatorCreditMethodName,
+} from "@/lib/groups/groupReceiptMetadata";
 import { validateGroupReceiptServiceAllocations } from "@/lib/groups/receiptServiceAllocations";
 import { buildServiceAllocationAvailabilityByCurrency } from "@/utils/receipts/serviceAllocationBudget";
 
@@ -155,88 +168,6 @@ const normalizeCurrencyCodeLoose = (raw: string | null | undefined): string => {
   return map[s] || s;
 };
 
-const toNumberLoose = (value: unknown): number => {
-  if (typeof value === "number") return Number.isFinite(value) ? value : 0;
-  if (typeof value === "string") {
-    const parsed = parseAmountInput(value);
-    if (parsed != null && Number.isFinite(parsed)) return parsed;
-    const numeric = Number(value.replace(",", "."));
-    return Number.isFinite(numeric) ? numeric : 0;
-  }
-  const numeric = Number(value);
-  return Number.isFinite(numeric) ? numeric : 0;
-};
-
-const addReceiptToPaidByCurrency = (
-  target: Record<string, number>,
-  receipt: ReceiptForDebt,
-) => {
-  const amountCurrency = normalizeCurrencyCodeLoose(
-    receipt.amount_currency || "ARS",
-  );
-  const amountValue = toNumberLoose(receipt.amount ?? 0);
-  const feeValue = toNumberLoose(receipt.payment_fee_amount ?? 0);
-  const baseValue = toNumberLoose(receipt.base_amount ?? 0);
-  const baseCurrency = receipt.base_currency
-    ? normalizeCurrencyCodeLoose(receipt.base_currency)
-    : null;
-  const paymentLines = Array.isArray(receipt.payments) ? receipt.payments : [];
-
-  if (baseCurrency && Math.abs(baseValue) > DEBT_TOLERANCE) {
-    const lineFeeTotal = paymentLines.reduce(
-      (sum, line) => sum + toNumberLoose(line?.fee_amount ?? 0),
-      0,
-    );
-    const feeRemainder = feeValue - lineFeeTotal;
-    const feeInBase =
-      (paymentLines.length > 0
-        ? paymentLines.reduce((sum, line) => {
-            const lineCurrency = normalizeCurrencyCodeLoose(
-              line?.payment_currency || amountCurrency,
-            );
-            if (lineCurrency !== baseCurrency) return sum;
-            return sum + toNumberLoose(line?.fee_amount ?? 0);
-          }, 0)
-        : amountCurrency === baseCurrency
-          ? feeValue
-          : 0) +
-      (Math.abs(feeRemainder) > DEBT_TOLERANCE &&
-      amountCurrency === baseCurrency
-        ? feeRemainder
-        : 0);
-    const credited = baseValue + feeInBase;
-    if (Math.abs(credited) <= DEBT_TOLERANCE) return;
-    target[baseCurrency] = round2((target[baseCurrency] || 0) + credited);
-    return;
-  }
-
-  if (paymentLines.length > 0) {
-    let lineFeeTotal = 0;
-    for (const line of paymentLines) {
-      const lineCurrency = normalizeCurrencyCodeLoose(
-        line?.payment_currency || amountCurrency,
-      );
-      const lineAmount = toNumberLoose(line?.amount ?? 0);
-      const lineFee = toNumberLoose(line?.fee_amount ?? 0);
-      lineFeeTotal += lineFee;
-      const credited = lineAmount + lineFee;
-      if (Math.abs(credited) <= DEBT_TOLERANCE) continue;
-      target[lineCurrency] = round2((target[lineCurrency] || 0) + credited);
-    }
-    const feeRemainder = feeValue - lineFeeTotal;
-    if (Math.abs(feeRemainder) > DEBT_TOLERANCE) {
-      target[amountCurrency] = round2(
-        (target[amountCurrency] || 0) + feeRemainder,
-      );
-    }
-    return;
-  }
-
-  const credited = amountValue + feeValue;
-  if (Math.abs(credited) <= DEBT_TOLERANCE) return;
-  target[amountCurrency] = round2((target[amountCurrency] || 0) + credited);
-};
-
 const calcPaymentLineFee = (line: {
   amount: string;
   fee_mode: "NONE" | ReceiptPaymentFeeMode;
@@ -282,6 +213,8 @@ export interface ReceiptFormProps {
   token: string | null;
   groupId?: string;
   groupPassengerId?: number | null;
+  passengerSaleTotals?: Record<string, number>;
+  assignedInventoryIds?: number[];
   requireServiceSelection?: boolean;
 
   editingReceiptId?: number | null;
@@ -367,6 +300,8 @@ export default function GroupReceiptForm({
   token,
   groupId,
   groupPassengerId = null,
+  passengerSaleTotals,
+  assignedInventoryIds,
   requireServiceSelection = true,
   editingReceiptId = null,
   isFormVisible,
@@ -426,23 +361,47 @@ export default function GroupReceiptForm({
   const accountsTyped: FinanceAccount[] = accounts;
   const currenciesTyped: FinanceCurrency[] = currencies;
 
-  const creditMethodId = paymentMethodsTyped.find((method) =>
-    isOperatorCreditMethodName(method.name),
-  )?.id_method ?? VIRTUAL_CREDIT_METHOD_ID;
-  const savedCreditMethodIds = useMemo(() => new Set(initialPayments.flatMap((line) =>
-    line.credit_account_id && line.payment_method_id != null ? [line.payment_method_id] : [],
-  )), [initialPayments]);
-  const isCreditMethod = useCallback((methodId: number | null) =>
-    methodId === VIRTUAL_CREDIT_METHOD_ID || methodId === creditMethodId ||
-    (methodId != null && savedCreditMethodIds.has(methodId)), [creditMethodId, savedCreditMethodIds]);
+  const creditMethodId =
+    paymentMethodsTyped.find((method) =>
+      isOperatorCreditMethodName(method.name),
+    )?.id_method ?? VIRTUAL_CREDIT_METHOD_ID;
+  const savedCreditMethodIds = useMemo(
+    () =>
+      new Set(
+        initialPayments.flatMap((line) =>
+          line.credit_account_id && line.payment_method_id != null
+            ? [line.payment_method_id]
+            : [],
+        ),
+      ),
+    [initialPayments],
+  );
+  const isCreditMethod = useCallback(
+    (methodId: number | null) =>
+      methodId === VIRTUAL_CREDIT_METHOD_ID ||
+      methodId === creditMethodId ||
+      (methodId != null && savedCreditMethodIds.has(methodId)),
+    [creditMethodId, savedCreditMethodIds],
+  );
   const paymentMethodsUi = useMemo(() => {
-    const methods = paymentMethodsTyped.filter((method) =>
-      !isCreditMethod(method.id_method) || (method.id_method === creditMethodId &&
-        (operatorCreditEnabled || initialPayments.some((line) => line.payment_method_id === method.id_method))),
+    const methods = paymentMethodsTyped.filter(
+      (method) =>
+        !isClientCreditMethodName(method.name) &&
+        method.id_method !== VIRTUAL_CLIENT_CREDIT_METHOD_ID &&
+        (!isCreditMethod(method.id_method) ||
+          (method.id_method === creditMethodId &&
+            (operatorCreditEnabled ||
+              initialPayments.some(
+                (line) => line.payment_method_id === method.id_method,
+              )))),
     );
-    const retainedCreditMethodIds = new Set([...savedCreditMethodIds].filter((id) => id !== creditMethodId));
+    const retainedCreditMethodIds = new Set(
+      [...savedCreditMethodIds].filter((id) => id !== creditMethodId),
+    );
     if (
-      initialPayments.some((line) => line.payment_method_id === VIRTUAL_CREDIT_METHOD_ID) ||
+      initialPayments.some(
+        (line) => line.payment_method_id === VIRTUAL_CREDIT_METHOD_ID,
+      ) ||
       (operatorCreditEnabled && creditMethodId === VIRTUAL_CREDIT_METHOD_ID)
     ) {
       retainedCreditMethodIds.add(VIRTUAL_CREDIT_METHOD_ID);
@@ -506,11 +465,30 @@ export default function GroupReceiptForm({
     [services],
   );
 
+  const hasPassengerTotal =
+    !!passengerSaleTotals && Object.keys(passengerSaleTotals).length > 0;
+  const assignedServiceIds = useMemo(
+    () =>
+      (assignedInventoryIds ?? [])
+        .map(encodeInventoryServiceId)
+        .filter((id) => allContextServiceIds.includes(id)),
+    [assignedInventoryIds, allContextServiceIds],
+  );
   const serviceIdsForContext = useMemo(() => {
     if (mode !== "context" || !selectedContextId) return selectedServiceIds;
     if (selectedServiceIds.length > 0) return selectedServiceIds;
-    return allContextServiceIds;
-  }, [mode, selectedContextId, selectedServiceIds, allContextServiceIds]);
+    if (hasPassengerTotal) return [];
+    return assignedServiceIds.length
+      ? assignedServiceIds
+      : allContextServiceIds;
+  }, [
+    mode,
+    selectedContextId,
+    selectedServiceIds,
+    hasPassengerTotal,
+    assignedServiceIds,
+    allContextServiceIds,
+  ]);
 
   const userSelectedServices = useMemo(
     () => services.filter((s) => selectedServiceIds.includes(s.id_service)),
@@ -538,9 +516,9 @@ export default function GroupReceiptForm({
   }, [contextOptions, selectedContextId]);
 
   const lockedCurrency = useMemo(() => {
-    if (!userSelectedServices.length) return null;
+    if (hasPassengerTotal || !userSelectedServices.length) return null;
     return userSelectedServices[0].currency;
-  }, [userSelectedServices]);
+  }, [userSelectedServices, hasPassengerTotal]);
 
   useEffect(() => {
     if (userSelectedServices.length <= 1) return;
@@ -601,7 +579,7 @@ export default function GroupReceiptForm({
   const defaultCurrency: CurrencyCode = freeCurrency;
 
   const suggestions = useMemo(() => {
-    if (!selectedServices.length) return null;
+    if (hasPassengerTotal || !selectedServices.length) return null;
     const currenciesInSelection = new Set(
       selectedServices.map((s) =>
         normalizeCurrencyCodeLoose(s.currency || "ARS"),
@@ -624,7 +602,7 @@ export default function GroupReceiptForm({
       fee: fee > 0 ? fee : null,
       total: total > 0 ? total : null,
     };
-  }, [selectedServices]);
+  }, [selectedServices, hasPassengerTotal]);
 
   /* ===== Payments (múltiples líneas) ===== */
   const [paymentLines, setPaymentLines] = useState<PaymentDraft[]>(() => {
@@ -1383,11 +1361,15 @@ export default function GroupReceiptForm({
           );
           return !Number.isFinite(receiptId) || receiptId !== editingReceiptId;
         });
-        if (alive) setContextReceipts(list);
+        if (alive) {
+          setContextReceipts(list);
+          setContextReceiptsLoaded(true);
+        }
       } catch {
-        if (alive) setContextReceipts([]);
-      } finally {
-        if (alive) setContextReceiptsLoaded(true);
+        if (alive) {
+          setContextReceipts([]);
+          setContextReceiptsLoaded(false);
+        }
       }
     })();
 
@@ -1404,184 +1386,90 @@ export default function GroupReceiptForm({
     token,
   ]);
 
-  const relevantReceipts = useMemo(() => {
-    if (!contextReceipts.length || !serviceIdsForContext.length) return [];
-    const svcSet = new Set(serviceIdsForContext);
-    return contextReceipts.filter((r) => {
-      const ids = Array.isArray(r.serviceIds) ? r.serviceIds : [];
-      if (!ids.length) return true;
-      return ids.some((id) => svcSet.has(id));
+  // La atribución a operadores no determina si el pasajero puede cobrar/pagar.
+  // El alcance es el pasajero completo, incluso cuando se elige un solo servicio.
+  const salesByCurrency = useMemo(() => {
+    if (hasPassengerTotal && passengerSaleTotals) return passengerSaleTotals;
+    return buildGroupSalesByCurrency({
+      selectedServiceIds: assignedServiceIds.length
+        ? assignedServiceIds
+        : serviceIdsForContext,
+      servicesById: new Map(
+        services.map((s) => [
+          s.id_service,
+          {
+            id_service: s.id_service,
+            currency: s.currency ?? "ARS",
+            sale_price: toNum(s.sale_price),
+            card_interest: toNum(s.card_interest),
+            taxableCardInterest: toNum(s.taxableCardInterest),
+            vatOnCardInterest: toNum(s.vatOnCardInterest),
+          },
+        ]),
+      ),
     });
-  }, [contextReceipts, serviceIdsForContext]);
-
-  const serviceById = useMemo(() => {
-    const out = new Map<number, ServiceLite>();
-    services.forEach((service) => {
-      out.set(service.id_service, service);
-    });
-    return out;
-  }, [services]);
-
-  const serviceDisabledReasons = useMemo(() => {
-    if (!contextReceiptsLoaded || mode !== "context" || services.length === 0) {
-      return {} as Record<number, string>;
-    }
-
-    const paidByServiceId: Record<number, number> = {};
-    contextReceipts.forEach((receipt) => {
-      if (receipt.service_allocations?.length) {
-        for (const allocation of receipt.service_allocations) {
-          const service = serviceById.get(allocation.service_id);
-          if (
-            !service ||
-            normalizeCurrencyCodeLoose(service.currency) !==
-              normalizeCurrencyCodeLoose(allocation.service_currency)
-          )
-            continue;
-          paidByServiceId[allocation.service_id] =
-            (paidByServiceId[allocation.service_id] || 0) +
-            Number(allocation.amount_service);
-        }
-        return;
-      }
-      if (receipt.service_allocations_enabled) return;
-      const refs = Array.isArray(receipt.serviceIds)
-        ? Array.from(
-            new Set(
-              receipt.serviceIds
-                .map((value) => Number(value))
-                .filter((value) => Number.isFinite(value) && value > 0),
-            ),
-          )
-        : [];
-      if (refs.length !== 1) return;
-      const serviceId = refs[0];
-      const service = serviceById.get(serviceId);
-      if (!service) return;
-
-      const serviceCurrency = normalizeCurrencyCodeLoose(
-        service.currency || "ARS",
-      );
-      const baseCur = receipt.base_currency
-        ? normalizeCurrencyCodeLoose(String(receipt.base_currency))
-        : null;
-      const baseVal = toNum(receipt.base_amount ?? 0);
-      const amountCur = receipt.amount_currency
-        ? normalizeCurrencyCodeLoose(String(receipt.amount_currency))
-        : null;
-      const amountVal = toNum(receipt.amount ?? 0);
-      const feeVal = toNum(receipt.payment_fee_amount ?? 0);
-
-      let credited = 0;
-      if (baseCur && baseCur === serviceCurrency && baseVal > 0) {
-        credited = baseVal + (amountCur === baseCur ? feeVal : 0);
-      } else if (amountCur === serviceCurrency) {
-        credited = amountVal + feeVal;
-      }
-      if (credited <= 0) return;
-      paidByServiceId[serviceId] = (paidByServiceId[serviceId] || 0) + credited;
-    });
-
-    const reasons: Record<number, string> = {};
-    services.forEach((service) => {
-      const sale = toNum(service.sale_price);
-      const split =
-        toNum(service.taxableCardInterest) + toNum(service.vatOnCardInterest);
-      const interest = split > 0 ? split : toNum(service.card_interest);
-      const total = sale + interest;
-      if (total <= 0) return;
-
-      const paid = paidByServiceId[service.id_service] || 0;
-      const remaining = total - paid;
-      if (remaining <= DEBT_TOLERANCE) {
-        reasons[service.id_service] = "Servicio saldado";
-      }
-    });
-
-    return reasons;
   }, [
-    contextReceiptsLoaded,
-    mode,
+    assignedServiceIds,
+    serviceIdsForContext,
     services,
-    contextReceipts,
-    serviceById,
+    hasPassengerTotal,
+    passengerSaleTotals,
     toNum,
   ]);
 
-  const salesByCurrency = useMemo(() => {
-    return selectedServices.reduce<Record<string, number>>((acc, s) => {
-      const cur = normalizeCurrencyCodeLoose(s.currency || "ARS");
-      const sale = toNum(s.sale_price);
-      const split = toNum(s.taxableCardInterest) + toNum(s.vatOnCardInterest);
-      const interest = split > 0 ? split : toNum(s.card_interest);
-      const total = sale + interest;
-      if (total) acc[cur] = (acc[cur] || 0) + total;
-      return acc;
-    }, {});
-  }, [selectedServices, toNum]);
-
   const paidByCurrency = useMemo(() => {
-    return relevantReceipts.reduce<Record<string, number>>((acc, receipt) => {
-      addReceiptToPaidByCurrency(acc, receipt);
-      return acc;
-    }, {});
-  }, [relevantReceipts]);
+    const paid: Record<string, number> = {};
+    for (const receipt of contextReceipts) {
+      addGroupReceiptToPaidByCurrency(paid, {
+        service_refs: receipt.serviceIds ?? [],
+        amount: receipt.amount,
+        amount_currency: receipt.amount_currency ?? null,
+        payment_fee_amount: receipt.payment_fee_amount,
+        base_amount: receipt.base_amount,
+        base_currency: receipt.base_currency ?? null,
+        payments: receipt.payments,
+      });
+    }
+    return paid;
+  }, [contextReceipts]);
+
+  const allocationReceiptBudget = useMemo(
+    () => ({
+      amount: paymentLines.reduce(
+        (sum, line) => sum + (parseAmountInput(line.amount) || 0),
+        0,
+      ),
+      amount_currency: effectiveCurrency,
+      payment_fee_amount: Object.values(paymentLineFeeByKey).reduce(
+        (sum, fee) => sum + fee,
+        0,
+      ),
+      base_amount: conversionEnabled ? parseAmountInput(baseAmount) : null,
+      base_currency: conversionEnabled ? baseCurrency : null,
+      payments: paymentLines.map((line) => ({
+        amount: parseAmountInput(line.amount) || 0,
+        payment_currency: line.payment_currency,
+        fee_amount: paymentLineFeeByKey[line.key] || 0,
+      })),
+    }),
+    [
+      paymentLines,
+      effectiveCurrency,
+      paymentLineFeeByKey,
+      conversionEnabled,
+      baseAmount,
+      baseCurrency,
+    ],
+  );
 
   const currentPaidByCurrency = useMemo(() => {
-    const acc: Record<string, number> = {};
-    const baseVal = parseAmountInput(baseAmount);
-    const baseCur = baseCurrency
-      ? normalizeCurrencyCodeLoose(baseCurrency)
-      : null;
-
-    if (conversionEnabled && baseCur && baseVal != null && baseVal > 0) {
-      const feeInBaseCurrency = paymentsFeeByCurrency[baseCur] || 0;
-      const val = round2(baseVal + feeInBaseCurrency);
-      if (val > 0) acc[baseCur] = val;
-      return acc;
-    }
-
-    for (const line of paymentLines) {
-      const amountVal = parseAmountInput(line.amount) ?? 0;
-      if (amountVal <= 0) continue;
-      const lineCurrency = normalizeCurrencyCodeLoose(
-        line.payment_currency || effectiveCurrency || "ARS",
-      );
-      const lineFee = paymentLineFeeByKey[line.key] ?? calcPaymentLineFee(line);
-      const totalLine = amountVal + Math.max(0, lineFee);
-      if (totalLine <= 0) continue;
-      acc[lineCurrency] = round2((acc[lineCurrency] || 0) + totalLine);
-    }
-
-    return acc;
-  }, [
-    baseAmount,
-    baseCurrency,
-    conversionEnabled,
-    paymentLines,
-    paymentLineFeeByKey,
-    paymentsFeeByCurrency,
-    effectiveCurrency,
-  ]);
-
-  const allocationReceiptBudget = {
-    amount: paymentLines.reduce(
-      (sum, line) => sum + (parseAmountInput(line.amount) || 0),
-      0,
-    ),
-    amount_currency: effectiveCurrency,
-    payment_fee_amount: Object.values(paymentLineFeeByKey).reduce(
-      (sum, fee) => sum + fee,
-      0,
-    ),
-    base_amount: conversionEnabled ? parseAmountInput(baseAmount) : null,
-    base_currency: conversionEnabled ? baseCurrency : null,
-    payments: paymentLines.map((line) => ({
-      amount: parseAmountInput(line.amount) || 0,
-      payment_currency: line.payment_currency,
-      fee_amount: paymentLineFeeByKey[line.key] || 0,
-    })),
-  };
+    const result: Record<string, number> = {};
+    addGroupReceiptToPaidByCurrency(result, {
+      ...allocationReceiptBudget,
+      service_refs: [],
+    });
+    return result;
+  }, [allocationReceiptBudget]);
   const paymentAvailableForAllocationByCurrency =
     buildServiceAllocationAvailabilityByCurrency(allocationReceiptBudget);
 
@@ -1602,7 +1490,11 @@ export default function GroupReceiptForm({
   }, [salesByCurrency, paidByCurrency, currentPaidByCurrency]);
 
   const debtSuffix = useMemo(() => {
-    if (!serviceIdsForContext.length || !contextReceiptsLoaded) return "";
+    if (
+      (!hasPassengerTotal && !serviceIdsForContext.length) ||
+      !contextReceiptsLoaded
+    )
+      return "";
     const parts = Object.entries(debtByCurrency)
       .filter(([, v]) => v > 0.01)
       .map(([cur, v]) => formatDebtLabel(v, cur));
@@ -1611,6 +1503,7 @@ export default function GroupReceiptForm({
     return `-ADEUDA ${parts.join(" y ")}`;
   }, [
     serviceIdsForContext,
+    hasPassengerTotal,
     contextReceiptsLoaded,
     debtByCurrency,
     formatDebtLabel,
@@ -1619,7 +1512,8 @@ export default function GroupReceiptForm({
   const paymentDescriptionAuto = useMemo(() => {
     if (!paymentSummary.trim()) return "";
     const hasContextSelection =
-      !!selectedContextId && serviceIdsForContext.length > 0;
+      !!selectedContextId &&
+      (hasPassengerTotal || serviceIdsForContext.length > 0);
     if (hasContextSelection && !contextReceiptsLoaded) return paymentSummary;
     const suffix = hasContextSelection ? debtSuffix.trim() : "";
     return suffix ? `${paymentSummary} ${suffix}` : paymentSummary;
@@ -1627,6 +1521,7 @@ export default function GroupReceiptForm({
     paymentSummary,
     selectedContextId,
     serviceIdsForContext,
+    hasPassengerTotal,
     contextReceiptsLoaded,
     debtSuffix,
   ]);
@@ -1741,6 +1636,14 @@ export default function GroupReceiptForm({
         e.services = "Selecciona al menos un servicio.";
     }
 
+    if (
+      !hasPassengerTotal &&
+      new Set(
+        selectedServices.map((s) => normalizeCurrencyCodeLoose(s.currency)),
+      ).size > 1
+    ) {
+      e.services = "Elegí servicios de una sola moneda para este recibo.";
+    }
     if (!paymentLines.length) {
       e.payments = "Cargá al menos una línea de pago.";
     } else {
@@ -1833,9 +1736,14 @@ export default function GroupReceiptForm({
     }
 
     const overpaidCurrencies = Object.entries(debtByCurrency)
-      .filter(([, value]) => value < -DEBT_TOLERANCE)
+      .filter(
+        ([code, value]) =>
+          value < -DEBT_TOLERANCE &&
+          (currentPaidByCurrency[code] || 0) > DEBT_TOLERANCE,
+      )
       .map(([currency]) => currency);
-    if (overpaidCurrencies.length > 0) {
+    // Las ediciones históricas que no aumentan lo cobrado se validan con el original en servidor.
+    if (!editingReceiptId && overpaidCurrencies.length > 0) {
       e.amount = `El cobro excede el saldo pendiente en ${overpaidCurrencies.join(", ")}.`;
     }
 
@@ -2204,7 +2112,7 @@ export default function GroupReceiptForm({
                 selectedServiceIds={selectedServiceIds}
                 effectiveServiceIds={serviceIdsForContext}
                 toggleService={toggleService}
-                serviceDisabledReasons={serviceDisabledReasons}
+                serviceDisabledReasons={{}}
                 lockedCurrency={lockedCurrency}
                 effectiveCurrency={effectiveCurrency}
                 errors={errors}

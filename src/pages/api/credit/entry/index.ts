@@ -1,3 +1,4 @@
+import { managedReference, EXCESS_SUFFIX } from "@/lib/receipts/excess";
 // src/pages/api/credit/entry/index.ts
 import { NextApiRequest, NextApiResponse } from "next";
 import prisma, { Prisma } from "@/lib/prisma";
@@ -153,10 +154,7 @@ export default async function handler(
     return res.status(401).json({ error: "No autenticado o token inválido." });
   }
 
-  const planAccess = await ensurePlanFeatureAccess(
-    auth.id_agency,
-    "credits",
-  );
+  const planAccess = await ensurePlanFeatureAccess(auth.id_agency, "credits");
   if (!planAccess.allowed) {
     return res.status(403).json({ error: "Plan insuficiente" });
   }
@@ -252,7 +250,10 @@ export default async function handler(
         ...(cursor ? { cursor: { id_entry: cursor }, skip: 1 } : {}),
         include: {
           travelGroupOperatorPayment: {
-            select: { travel_group_id: true, agency_travel_group_operator_payment_id: true },
+            select: {
+              travel_group_id: true,
+              agency_travel_group_operator_payment_id: true,
+            },
           },
           account: {
             select: {
@@ -311,6 +312,41 @@ export default async function handler(
       const doc_type = b.doc_type ? String(b.doc_type) : "manual";
       const value_date = b.value_date ? toLocalDate(b.value_date) : undefined;
 
+      // Las pestañas abiertas antes de la actualización aún envían la segunda
+      // petición del formulario. El recibo nuevo ya registró estos movimientos.
+      if (b.receipt_id && b.reference === "REC-" + Number(b.receipt_id)) {
+        const suffix = concept.endsWith(EXCESS_SUFFIX) ? "-EXCESS" : "-LINE-";
+        const existing = await prisma.creditEntry.findFirst({
+          where: {
+            id_agency: auth.id_agency,
+            receipt_id: Number(b.receipt_id),
+            OR: [
+              { reference: { startsWith: b.reference + suffix } },
+              ...(managedReference(Number(b.receipt_id), b.reference, concept)
+                ? [{ reference: b.reference, concept, amount: amountAbs }]
+                : []),
+            ],
+            currency,
+            doc_type,
+            ...(b.account_id ? { account_id: Number(b.account_id) } : {}),
+            ...(b.client_id
+              ? { account: { client_id: Number(b.client_id) } }
+              : {}),
+          },
+        });
+        if (existing) return res.status(200).json(existing);
+      }
+      if (
+        b.receipt_id &&
+        managedReference(Number(b.receipt_id), b.reference, concept)
+      ) {
+        return res
+          .status(409)
+          .json({
+            error:
+              "El crédito del recibo se registra desde el comprobante de origen.",
+          });
+      }
       let accountId = b.account_id ? Number(b.account_id) : undefined;
 
       // Buscar/crear cuenta si vino sujeto+moneda

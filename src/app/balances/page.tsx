@@ -34,7 +34,15 @@ import DetailedBalancesPanel from "@/components/balances/DetailedBalancesPanel";
 import OperationOriginSelect from "@/components/finance/OperationOriginSelect";
 import GroupFinancialReport from "@/components/groups/finance/GroupFinancialReport";
 import type { OperationOrigin } from "@/lib/operationOrigin";
-import { buildServiceFinancialRows } from "@/app/balances/serviceRows";
+import {
+  buildServiceFinancialRows,
+  normalizeCurrency as normCurrency,
+} from "./serviceRows";
+import {
+  unpaidCost,
+  calculateBookingAmounts,
+  type BookingFinancialInput,
+} from "./bookingAmounts";
 
 /* ================= Tipos ================= */
 
@@ -59,6 +67,7 @@ type ServiceForBalance = {
   currency: CurrencyCode;
   card_interest?: number | null;
   cost_price?: number | null;
+  operator_paid?: number;
 
   tax_21?: number | null;
   tax_105?: number | null;
@@ -84,23 +93,7 @@ type ServiceForBalance = {
   } | null;
 };
 
-type ReceiptForBalance = {
-  amount: number;
-  amount_currency: CurrencyCode;
-  base_amount?: number | string | null;
-  base_currency?: CurrencyCode | null;
-  counter_amount?: number | string | null;
-  counter_currency?: CurrencyCode | null;
-  payment_fee_amount?: number | string | null;
-  payment_fee_currency?: CurrencyCode | string | null;
-};
-type OperatorDueForBalance = {
-  amount: number | string;
-  currency: CurrencyCode | string;
-  status?: string | null;
-};
-
-interface Booking {
+interface Booking extends BookingFinancialInput {
   id_booking: number;
   agency_booking_id?: number | null;
   public_id?: string | null;
@@ -108,7 +101,6 @@ interface Booking {
   operatorStatus: string;
   status?: string;
   creation_date: string;
-  sale_totals?: Record<string, number> | null;
   departure_date?: string | null;
   return_date?: string | null;
   titular: {
@@ -117,8 +109,6 @@ interface Booking {
   };
   user?: UserLite | null;
   services: ServiceForBalance[];
-  Receipt: ReceiptForBalance[];
-  OperatorDue?: OperatorDueForBalance[];
 }
 
 type BookingsAPI = {
@@ -179,10 +169,20 @@ type NormalizedBooking = Booking & {
   _ownerFull: string;
   _saleNoInt: Record<CurrencyCode, number>;
   _cost: Record<CurrencyCode, number>;
+  _useBookingSaleTotal: boolean;
+  _customerByService: ReturnType<
+    typeof calculateBookingAmounts
+  >["customerByService"];
+  _operatorDebtByService: Record<CurrencyCode, number>[];
+  _scheduledByService: Record<CurrencyCode, number>[];
+  _excludedCurrencies: string[];
   _saleWithInt: Record<CurrencyCode, number>;
   _paid: Record<CurrencyCode, number>;
   _debt: Record<CurrencyCode, number>;
+  _operatorPaid: Record<CurrencyCode, number>;
   _operatorDebt: Record<CurrencyCode, number>;
+  _unpaidCost: Record<CurrencyCode, number>;
+  _scheduled: Record<CurrencyCode, number>;
   _saleLabel: string;
   _paidLabel: string;
   _debtLabel: string;
@@ -207,7 +207,10 @@ type NormalizedServiceRow = {
   _cost: Record<CurrencyCode, number>;
   _paid: Record<CurrencyCode, number>;
   _debt: Record<CurrencyCode, number>;
+  _operatorPaid: Record<CurrencyCode, number>;
   _operatorDebt: Record<CurrencyCode, number>;
+  _unpaidCost: Record<CurrencyCode, number>;
+  _scheduled: Record<CurrencyCode, number>;
   _saleLabel: string;
   _paidLabel: string;
   _debtLabel: string;
@@ -234,6 +237,7 @@ type BalanceKpis = {
   sale: Record<CurrencyCode, number>;
   paid: Record<CurrencyCode, number>;
   debt: Record<CurrencyCode, number>;
+  operatorPaid: Record<CurrencyCode, number>;
   operatorDebt: Record<CurrencyCode, number>;
 };
 
@@ -274,7 +278,10 @@ type VisibleKey =
   | "cost_total"
   | "paid_total"
   | "debt_total"
+  | "operator_paid"
   | "operator_debt"
+  | "unpaid_cost"
+  | "scheduled"
   | "tax_iva21"
   | "tax_iva105"
   | "tax_iva21_comm"
@@ -316,7 +323,10 @@ const ALL_COLUMNS: ColumnDef[] = [
   { key: "cost_total", label: "Costo" },
   { key: "paid_total", label: "Cobrado" },
   { key: "debt_total", label: "Deuda" },
+  { key: "operator_paid", label: "Pagado a operadores" },
   { key: "operator_debt", label: "Deuda operadores" },
+  { key: "unpaid_cost", label: "Costo menos pagos" },
+  { key: "scheduled", label: "Vencimientos pendientes" },
   { key: "tax_iva21", label: "IVA 21%" },
   { key: "tax_iva105", label: "IVA 10,5%" },
   { key: "tax_iva21_comm", label: "IVA 21% com." },
@@ -358,7 +368,10 @@ type NumericColumnKey =
   | "cost_total"
   | "paid_total"
   | "debt_total"
+  | "operator_paid"
   | "operator_debt"
+  | "unpaid_cost"
+  | "scheduled"
   | TaxColumnKey;
 
 const TAX_FIELD_BY_COLUMN: Record<TaxColumnKey, keyof TaxBucket> = {
@@ -385,7 +398,10 @@ const NUMERIC_COLUMN_KEYS: NumericColumnKey[] = [
   "cost_total",
   "paid_total",
   "debt_total",
+  "operator_paid",
   "operator_debt",
+  "unpaid_cost",
+  "scheduled",
   "tax_iva21",
   "tax_iva105",
   "tax_iva21_comm",
@@ -417,19 +433,6 @@ const toNum = (v: number | string | null | undefined) => {
     typeof v === "string" ? parseFloat(v) : typeof v === "number" ? v : NaN;
   return Number.isFinite(n) ? n : 0;
 };
-const normCurrency = (raw: string | null | undefined): CurrencyCode => {
-  const s = (raw || "").trim().toUpperCase();
-  if (s === "USD" || s === "U$D" || s === "U$S" || s === "US$") return "USD";
-  return "ARS";
-};
-const normalizeDueStatus = (status?: string | null) => {
-  const normalized = (status || "").trim().toUpperCase();
-  if (normalized === "PAGO" || normalized === "PAGADA") return "PAGADA";
-  if (normalized === "CANCELADA" || normalized === "CANCELADO")
-    return "CANCELADA";
-  return "PENDIENTE";
-};
-
 const TAKE = 120;
 
 const CLIENT_STATUSES = ["Pendiente", "Pago", "Facturado"];
@@ -592,130 +595,9 @@ export default function BalancesPage() {
     [],
   );
 
-  const normalizeSaleTotals = useCallback((input: Booking["sale_totals"]) => {
-    if (!input || typeof input !== "object") {
-      return { ARS: 0, USD: 0 } as Record<CurrencyCode, number>;
-    }
-    const out: Record<CurrencyCode, number> = { ARS: 0, USD: 0 };
-    for (const [keyRaw, val] of Object.entries(input)) {
-      const key = normCurrency(String(keyRaw || ""));
-      if (key !== "ARS" && key !== "USD") continue;
-      const n =
-        typeof val === "number" ? val : Number(String(val).replace(",", "."));
-      if (Number.isFinite(n) && n >= 0) out[key] = n;
-    }
-    return out;
-  }, []);
-
-  /* ---------- Helpers económico-contables ---------- */
-  const sumByCurrency = useCallback(
-    (services: Booking["services"], withInterest: boolean) => {
-      return services.reduce<Record<CurrencyCode, number>>(
-        (acc, s) => {
-          const cur = normCurrency(s.currency);
-          const split =
-            toNum(s.taxableCardInterest) + toNum(s.vatOnCardInterest);
-          const interest = split > 0 ? split : toNum(s.card_interest ?? 0);
-          const extra = withInterest ? interest : 0;
-          acc[cur] = (acc[cur] || 0) + toNum(s.sale_price) + extra;
-          return acc;
-        },
-        { ARS: 0, USD: 0 },
-      );
-    },
-    [],
-  );
-
-  const sumCostByCurrency = useCallback((services: Booking["services"]) => {
-    return services.reduce<Record<CurrencyCode, number>>(
-      (acc, s) => {
-        const cur = normCurrency(s.currency);
-        acc[cur] = (acc[cur] || 0) + toNum(s.cost_price);
-        return acc;
-      },
-      { ARS: 0, USD: 0 },
-    );
-  }, []);
-
-  const sumReceiptsByCurrency = useCallback((receipts: Booking["Receipt"]) => {
-    return receipts.reduce<Record<CurrencyCode, number>>(
-      (acc, r) => {
-        const baseCur = r.base_currency ? normCurrency(r.base_currency) : null;
-        const baseVal = toNum(r.base_amount ?? 0);
-
-        const amountCur = r.amount_currency
-          ? normCurrency(r.amount_currency)
-          : null;
-
-        const feeCurRaw = r.payment_fee_currency;
-        const feeCur =
-          feeCurRaw && String(feeCurRaw).trim() !== ""
-            ? normCurrency(feeCurRaw)
-            : (amountCur ?? baseCur);
-
-        const amountVal = toNum(r.amount ?? 0);
-        const feeVal = toNum(r.payment_fee_amount ?? 0);
-
-        if (baseCur) {
-          const val = baseVal + (feeCur === baseCur ? feeVal : 0);
-          if (val) acc[baseCur] = (acc[baseCur] || 0) + val;
-        } else if (amountCur) {
-          const val = amountVal + (feeCur === amountCur ? feeVal : 0);
-          if (val) acc[amountCur] = (acc[amountCur] || 0) + val;
-        } else if (feeCur) {
-          const val = feeVal;
-          if (val) acc[feeCur] = (acc[feeCur] || 0) + val;
-        }
-        return acc;
-      },
-      { ARS: 0, USD: 0 },
-    );
-  }, []);
-
-  const sumOperatorDuesByCurrency = useCallback(
-    (dues: Booking["OperatorDue"]) => {
-      return (dues ?? []).reduce<Record<CurrencyCode, number>>(
-        (acc, d) => {
-          if (normalizeDueStatus(d?.status) !== "PENDIENTE") return acc;
-          const cur = normCurrency(d?.currency);
-          const val = toNum(d?.amount ?? 0);
-          if (val) acc[cur] = (acc[cur] || 0) + val;
-          return acc;
-        },
-        { ARS: 0, USD: 0 },
-      );
-    },
-    [],
-  );
-
   const computeBookingAmounts = useCallback(
-    (b: Booking) => {
-      const saleNoInt = useBookingSaleTotal
-        ? normalizeSaleTotals(b.sale_totals)
-        : sumByCurrency(b.services, false);
-      const cost = sumCostByCurrency(b.services);
-      const saleWithInt = useBookingSaleTotal
-        ? saleNoInt
-        : sumByCurrency(b.services, true);
-      const paid = sumReceiptsByCurrency(b.Receipt);
-      const saleForDebt = calcMode === "manual" ? saleNoInt : saleWithInt;
-      const debt: Record<CurrencyCode, number> = {
-        ARS: (saleForDebt.ARS || 0) - (paid.ARS || 0),
-        USD: (saleForDebt.USD || 0) - (paid.USD || 0),
-      };
-      const operatorDebt = sumOperatorDuesByCurrency(b.OperatorDue);
-
-      return { saleNoInt, cost, saleWithInt, paid, debt, operatorDebt };
-    },
-    [
-      calcMode,
-      normalizeSaleTotals,
-      sumCostByCurrency,
-      sumByCurrency,
-      sumOperatorDuesByCurrency,
-      sumReceiptsByCurrency,
-      useBookingSaleTotal,
-    ],
+    (b: Booking) => calculateBookingAmounts(b, useBookingSaleTotal, calcMode),
+    [useBookingSaleTotal, calcMode],
   );
 
   const sumTaxesByCurrency = useCallback(
@@ -726,7 +608,8 @@ export default function BalancesPage() {
       };
 
       services.forEach((s) => {
-        const cur = s.currency === "USD" ? "USD" : "ARS";
+        const cur = normCurrency(s.currency);
+        if (!cur) return;
         const bucket = acc[cur];
 
         const iva21 = toNum(s.tax_21);
@@ -803,6 +686,7 @@ export default function BalancesPage() {
 
       b.services.forEach((s) => {
         const cur = normCurrency(s.currency);
+        if (!cur) return;
         costTotals[cur] = (costTotals[cur] || 0) + toNum(s.cost_price);
         taxTotals[cur] = (taxTotals[cur] || 0) + toNum(s.other_taxes);
         grossIncomeTaxTotals[cur] =
@@ -843,8 +727,21 @@ export default function BalancesPage() {
           ? `${b.user?.first_name || ""} ${b.user?.last_name || ""}`.trim()
           : "";
 
-      const { saleNoInt, cost, saleWithInt, paid, debt, operatorDebt } =
-        computeBookingAmounts(b);
+      const {
+        saleNoInt,
+        cost,
+        saleWithInt,
+        paid,
+        debt,
+        operatorPaid,
+        operatorDebt,
+        scheduled,
+        scheduledByService,
+        excludedCurrencies,
+        operatorDebtByService,
+        customerByService,
+        useBookingSaleTotal: bookingSaleMode,
+      } = computeBookingAmounts(b);
 
       const saleLabel = [
         saleNoInt.ARS ? fmtARS(saleNoInt.ARS) : "",
@@ -877,7 +774,7 @@ export default function BalancesPage() {
         toDateKeyInBuenosAiresLegacySafe(b.return_date ?? null) ?? "";
 
       const taxByCurrency = sumTaxesByCurrency(b.services);
-      if (useBookingSaleTotal) {
+      if (bookingSaleMode) {
         const commNetByCur = computeBookingCommissionBaseByCurrency(
           b,
           saleNoInt,
@@ -896,7 +793,15 @@ export default function BalancesPage() {
         _saleWithInt: saleWithInt,
         _paid: paid,
         _debt: debt,
+        _useBookingSaleTotal: bookingSaleMode,
+        _customerByService: customerByService,
+        _operatorDebtByService: operatorDebtByService,
+        _operatorPaid: operatorPaid,
         _operatorDebt: operatorDebt,
+        _unpaidCost: unpaidCost(cost, operatorPaid),
+        _scheduled: scheduled,
+        _scheduledByService: scheduledByService,
+        _excludedCurrencies: excludedCurrencies,
         _saleLabel: saleLabel || "—",
         _paidLabel: paidLabel || "—",
         _debtLabel: debtLabel || "—",
@@ -916,7 +821,6 @@ export default function BalancesPage() {
       computeBookingAmounts,
       sumTaxesByCurrency,
       computeBookingCommissionBaseByCurrency,
-      useBookingSaleTotal,
     ],
   );
 
@@ -936,7 +840,9 @@ export default function BalancesPage() {
         bookingOperatorDebt: booking._operatorDebt,
         bookingTaxByCurrency: booking._taxByCurrency,
         transferFeePct,
-        useBookingSaleTotal,
+        useBookingSaleTotal: booking._useBookingSaleTotal,
+        customerByService: booking._customerByService,
+        operatorDebtByService: booking._operatorDebtByService,
       });
 
       const toMoneyLabel = (values: Record<CurrencyCode, number>): string => {
@@ -990,7 +896,13 @@ export default function BalancesPage() {
           _cost: service.cost,
           _paid: service.paid,
           _debt: service.debt,
+          _operatorPaid: service.operatorPaid,
           _operatorDebt: service.operatorDebt,
+          _unpaidCost: unpaidCost(service.cost, service.operatorPaid),
+          _scheduled: booking._scheduledByService[service.serviceIndex] ?? {
+            ARS: 0,
+            USD: 0,
+          },
           _saleLabel: toMoneyLabel(service.saleNoInt),
           _paidLabel: toMoneyLabel(service.paid),
           _debtLabel: toMoneyLabel(service.debt),
@@ -1011,7 +923,7 @@ export default function BalancesPage() {
         };
       });
     },
-    [fmtARS, fmtUSD, transferFeePct, useBookingSaleTotal],
+    [fmtARS, fmtUSD, transferFeePct],
   );
 
   const normalizedServices = useMemo<NormalizedServiceRow[]>(
@@ -1255,7 +1167,10 @@ export default function BalancesPage() {
           "cost_total",
           "paid_total",
           "debt_total",
+          "operator_paid",
           "operator_debt",
+          "unpaid_cost",
+          "scheduled",
         ],
       },
       {
@@ -1322,7 +1237,10 @@ export default function BalancesPage() {
     | "cost_total"
     | "paid_total"
     | "debt_total"
+    | "operator_paid"
     | "operator_debt"
+    | "unpaid_cost"
+    | "scheduled"
     | "tax_iva21"
     | "tax_iva105"
     | "tax_iva21_comm"
@@ -1459,6 +1377,18 @@ export default function BalancesPage() {
         case "debt_total":
           va = (a._debt.ARS || 0) * 1e6 + (a._debt.USD || 0);
           vb = (b._debt.ARS || 0) * 1e6 + (b._debt.USD || 0);
+          break;
+        case "operator_paid":
+          va = (a._operatorPaid.ARS || 0) * 1e6 + (a._operatorPaid.USD || 0);
+          vb = (b._operatorPaid.ARS || 0) * 1e6 + (b._operatorPaid.USD || 0);
+          break;
+        case "unpaid_cost":
+          va = a._unpaidCost.ARS * 1e6 + a._unpaidCost.USD;
+          vb = b._unpaidCost.ARS * 1e6 + b._unpaidCost.USD;
+          break;
+        case "scheduled":
+          va = a._scheduled.ARS * 1e6 + a._scheduled.USD;
+          vb = b._scheduled.ARS * 1e6 + b._scheduled.USD;
           break;
         case "operator_debt":
           va = (a._operatorDebt.ARS || 0) * 1e6 + (a._operatorDebt.USD || 0);
@@ -1650,6 +1580,7 @@ export default function BalancesPage() {
       sale: { ARS: 0, USD: 0 },
       paid: { ARS: 0, USD: 0 },
       debt: { ARS: 0, USD: 0 },
+      operatorPaid: { ARS: 0, USD: 0 },
       operatorDebt: { ARS: 0, USD: 0 },
     });
     const bookingKpis = createKpis();
@@ -1678,7 +1609,9 @@ export default function BalancesPage() {
           bookingKpis.paid.USD += amounts.paid.USD || 0;
           bookingKpis.debt.ARS += amounts.debt.ARS || 0;
           bookingKpis.debt.USD += amounts.debt.USD || 0;
+          bookingKpis.operatorPaid.ARS += amounts.operatorPaid.ARS || 0;
           bookingKpis.operatorDebt.ARS += amounts.operatorDebt.ARS || 0;
+          bookingKpis.operatorPaid.USD += amounts.operatorPaid.USD || 0;
           bookingKpis.operatorDebt.USD += amounts.operatorDebt.USD || 0;
 
           const serviceRows = buildServiceFinancialRows({
@@ -1688,9 +1621,13 @@ export default function BalancesPage() {
             bookingDebt: amounts.debt,
             bookingOperatorDebt: amounts.operatorDebt,
             transferFeePct,
-            useBookingSaleTotal,
+            useBookingSaleTotal: amounts.useBookingSaleTotal,
+            customerByService: amounts.customerByService,
+            operatorDebtByService: amounts.operatorDebtByService,
           });
-          serviceKpis.count += serviceRows.length;
+          serviceKpis.count += serviceRows.filter(
+            (row) => row.id_service != null,
+          ).length;
           for (const row of serviceRows) {
             serviceKpis.sale.ARS += row.saleNoInt.ARS || 0;
             serviceKpis.sale.USD += row.saleNoInt.USD || 0;
@@ -1698,7 +1635,9 @@ export default function BalancesPage() {
             serviceKpis.paid.USD += row.paid.USD || 0;
             serviceKpis.debt.ARS += row.debt.ARS || 0;
             serviceKpis.debt.USD += row.debt.USD || 0;
+            serviceKpis.operatorPaid.ARS += row.operatorPaid.ARS || 0;
             serviceKpis.operatorDebt.ARS += row.operatorDebt.ARS || 0;
+            serviceKpis.operatorPaid.USD += row.operatorPaid.USD || 0;
             serviceKpis.operatorDebt.USD += row.operatorDebt.USD || 0;
           }
         }
@@ -1721,14 +1660,7 @@ export default function BalancesPage() {
     } finally {
       if (!controller.signal.aborted) setFullKpisLoading(false);
     }
-  }, [
-    buildQS,
-    calcMode,
-    computeBookingAmounts,
-    token,
-    transferFeePct,
-    useBookingSaleTotal,
-  ]);
+  }, [buildQS, calcMode, computeBookingAmounts, token, transferFeePct]);
 
   const handleSearch = () => {
     setCursor(null);
@@ -1803,6 +1735,9 @@ export default function BalancesPage() {
       if (key === "cost_total") return b._cost;
       if (key === "paid_total") return b._paid;
       if (key === "debt_total") return b._debt;
+      if (key === "operator_paid") return b._operatorPaid;
+      if (key === "scheduled") return b._scheduled;
+      if (key === "unpaid_cost") return b._unpaidCost;
       if (key === "operator_debt") return b._operatorDebt;
 
       const taxField = TAX_FIELD_BY_COLUMN[key as TaxColumnKey];
@@ -1887,6 +1822,12 @@ export default function BalancesPage() {
 
   const downloadCSV = async () => {
     if (exportingCsv) return;
+    if (!calcMode) {
+      toast.error(
+        "Esperá a que se cargue la configuración de la agencia para exportar.",
+      );
+      return;
+    }
     setExportingCsv(true);
     try {
       const textColumns = visibleCols.filter(
@@ -1907,6 +1848,7 @@ export default function BalancesPage() {
       // Full-scan con paginado
       let next: number | null = null;
       const fullRows: BalanceRow[] = [];
+      const excluded = new Set<string>();
       const fallbackQuery = buildQS(undefined);
       fallbackQuery.delete("cursor");
       fallbackQuery.delete("take");
@@ -1929,6 +1871,9 @@ export default function BalancesPage() {
         const pageNorm: NormalizedBooking[] = json.items.map((b) =>
           normalizeBooking(b),
         );
+        pageNorm.forEach((row) =>
+          row._excludedCurrencies.forEach((c) => excluded.add(c)),
+        );
         const pageRows: BalanceRow[] =
           viewMode === "booking"
             ? pageNorm
@@ -1939,6 +1884,12 @@ export default function BalancesPage() {
         if (next === null) break;
       }
 
+      if (excluded.size)
+        toast.warn(
+          "El archivo solo incluye ARS y USD. Quedaron fuera los importes en " +
+            [...excluded].join(", ") +
+            ".",
+        );
       const orderedRows = sortRowsByCurrentSort(fullRows);
       const rows: string[] = [];
       for (const row of orderedRows) {
@@ -2073,7 +2024,24 @@ export default function BalancesPage() {
               Saldos / Reservas
             </h1>
             <p className="text-sm opacity-70">
-              Visualizá ventas, cobros, deuda e impuestos por {modeLabel}.
+              Visualizá ventas, cobros, deuda e impuestos por {modeLabel} en ARS
+              y USD.
+            </p>
+            {normalized.some((b) => b._excludedCurrencies.length > 0) && (
+              <p role="status" className="text-sm font-medium">
+                Quedan fuera de los totales y del archivo los importes en{" "}
+                {[
+                  ...new Set(normalized.flatMap((b) => b._excludedCurrencies)),
+                ].join(", ")}
+                .
+              </p>
+            )}
+            <p className="text-xs opacity-75">
+              La deuda del operador usa los vencimientos cuando existen. Para
+              comparar con el costo, elegí «Costo menos pagos».
+              {viewMode === "service" &&
+                normalized.some((b) => b._useBookingSaleTotal) &&
+                " En paquetes, el reparto por servicio es estimativo."}
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
@@ -2129,6 +2097,14 @@ export default function BalancesPage() {
                     ]
                       .filter(Boolean)
                       .join(" y ") || "—"
+                  : kpiPlaceholder
+              }
+            />
+            <ChipKPI
+              label="Pagado a operadores"
+              value={
+                kpisForHeader
+                  ? formatCurrencyTotals(kpisForHeader.operatorPaid)
                   : kpiPlaceholder
               }
             />
@@ -2601,6 +2577,29 @@ export default function BalancesPage() {
                             className={`px-4 ${rowPad} text-center`}
                           >
                             {b._debtLabel}
+                          </td>
+                        );
+                      case "operator_paid":
+                        return (
+                          <td
+                            key={col.key}
+                            className={`px-4 ${rowPad} text-center`}
+                          >
+                            {formatCurrencyTotals(b._operatorPaid)}
+                          </td>
+                        );
+                      case "unpaid_cost":
+                      case "scheduled":
+                        return (
+                          <td
+                            key={col.key}
+                            className={`px-4 ${rowPad} text-center`}
+                          >
+                            {formatCurrencyTotals(
+                              col.key === "scheduled"
+                                ? b._scheduled
+                                : b._unpaidCost,
+                            )}
                           </td>
                         );
                       case "operator_debt":

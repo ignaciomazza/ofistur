@@ -1,6 +1,6 @@
 // src/pages/api/receipts/[id]/pdf.tsx
 import type { NextApiRequest, NextApiResponse } from "next";
-import { PrismaClient, Prisma } from "@prisma/client";
+import prisma, { Prisma } from "@/lib/prisma";
 import fs from "fs";
 import path from "path";
 import { renderToStream } from "@react-pdf/renderer";
@@ -15,6 +15,7 @@ import { decodePublicId } from "@/lib/publicIds";
 import { jwtVerify, type JWTPayload } from "jose";
 import { hasSchemaColumn } from "@/lib/schemaColumns";
 import { decodeReceiptPdfItemsPayload } from "@/utils/receipts/pdfItemsPayload";
+import { selectReceiptPdfServices } from "@/utils/receipts/serviceScope";
 import {
   DEFAULT_RECEIPT_ADJUSTMENT_LABEL,
   normalizeReceiptAdjustmentLabel,
@@ -334,7 +335,6 @@ async function fetchLogoFromUrl(
   }
 }
 
-const prisma = new PrismaClient();
 
 export default async function handler(
   req: NextApiRequest,
@@ -390,6 +390,9 @@ export default async function handler(
           ],
         },
     include: {
+      service_allocations: {
+        select: { service_id: true, amount_service: true },
+      },
       ...(schemaFlags.hasPaymentLines
         ? { payments: { select: buildReceiptPaymentSelect(schemaFlags) } }
         : {}),
@@ -459,8 +462,10 @@ export default async function handler(
 
   // 3) Servicios seleccionados (si hay booking)
   const bookingServices = receipt.booking?.services ?? [];
-  const selectedServices = bookingServices.filter((s) =>
-    (receipt.serviceIds ?? []).includes(s.id_service),
+  const selectedServices = selectReceiptPdfServices(
+    bookingServices,
+    receipt.serviceIds ?? [],
+    receipt.service_allocations,
   );
   const pdfItemsPayload = decodeReceiptPdfItemsPayload(
     receipt.currency || receipt.amount_currency,

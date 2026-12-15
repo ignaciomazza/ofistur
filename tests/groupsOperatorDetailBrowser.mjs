@@ -325,7 +325,7 @@ try {
   const paymentsTab = await page.waitForFunction(() =>
     Array.from(document.querySelectorAll("nav button")).find(
       (button) =>
-        button.innerText.trim() === "Pagos" && button.getClientRects().length,
+        button.innerText.trim() === "Pagos a operadores" && button.getClientRects().length,
     ),
   );
   const [groupRequest] = await Promise.all([
@@ -669,7 +669,7 @@ try {
   await page.waitForFunction(() =>
     Array.from(document.querySelectorAll("nav button")).some(
       (button) =>
-        button.textContent.trim() === "Grupal" &&
+        button.textContent.trim() === "Pasajeros y servicios" &&
         button.getAttribute("aria-pressed") === "true" &&
         button.getClientRects().length,
     ),

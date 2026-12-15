@@ -223,7 +223,9 @@ export async function validateGroupReceiptDebtForPassenger(
   ];
   return validateGroupReceiptDebt({
     selectedServiceIds: effectiveServiceIds,
-    debtServiceIds,
+    debtServiceIds: assignedServiceIds.length
+      ? assignedServiceIds
+      : debtServiceIds,
     services,
     existingReceipts: existingReceipts.map((receipt) => ({
       ...receipt,

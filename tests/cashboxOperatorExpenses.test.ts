@@ -78,7 +78,7 @@ const prismaMock = {
     findMany: vi.fn(async () => []),
   },
   receipt: {
-    findMany: vi.fn(async () => []),
+    findMany: vi.fn(async (): Promise<unknown[]> => []),
   },
   otherIncome: {
     findMany: vi.fn(async () => []),
@@ -177,6 +177,7 @@ describe("cashbox operator expenses", () => {
   beforeEach(() => {
     process.env.JWT_SECRET = "test-secret";
     investmentFindManyCalls = 0;
+    prismaMock.receipt.findMany.mockReset().mockResolvedValue([]);
     prismaMock.investment.findMany
       .mockReset()
       .mockImplementation(
@@ -250,6 +251,58 @@ describe("cashbox operator expenses", () => {
         operatorName: "Operador Grupal",
       }),
     );
+  });
+
+  it("mantiene el ingreso original, suma sólo la parte externa de un cobro mixto y evita volver a sumar crédito", async () => {
+    const { default: handler } = await import("@/pages/api/cashbox");
+    const receipt = {
+      issue_date: new Date("2026-04-11T15:00:00Z"),
+      amount_currency: "USD",
+      amount: 120,
+      booking: null,
+      clientIds: [],
+    };
+    const cash = {
+      amount: 120,
+      payment_currency: "USD",
+      payment_method_id: 1,
+      account_id: 8,
+    };
+    const credit = {
+      amount: 20,
+      payment_currency: "USD",
+      payment_method_id: 999000001,
+      credit_account_id: 65,
+      client_id: 10,
+      client_credit_mode: "DEBIT",
+    };
+    prismaMock.receipt.findMany.mockResolvedValue([
+      { ...receipt, id_receipt: 12, payments: [cash] },
+      { ...receipt, id_receipt: 13, amount: 20, payments: [credit] },
+      {
+        ...receipt,
+        id_receipt: 14,
+        amount: 35,
+        payments: [credit, { ...cash, amount: 15 }],
+      },
+    ]);
+    const res = createResponse();
+    await handler(
+      {
+        method: "GET",
+        query: { year: "2026", month: "4" },
+        cookies: { token: "token" },
+        headers: {},
+      } as never,
+      res as never,
+    );
+    const { data } = res.body as {
+      data: { movements: Array<{ id: string; amount: number }> };
+    };
+    const external = data.movements.filter((m) => m.id.startsWith("receipt:"));
+    expect(external.map((m) => m.amount).sort((a, b) => a - b)).toEqual([
+      15, 120,
+    ]);
   });
 
   it("includes split travel group receipts in the main cashbox", async () => {

@@ -8,6 +8,24 @@ import {
 } from "@/lib/groups/groupReceiptPaymentSettlement";
 
 describe("group receipt payment settlement", () => {
+  it("no duplica el ajuste de cabecera al liquidar cuotas con la misma moneda base", () => {
+    const base = {
+      amount: 100,
+      amountCurrency: "USD",
+      baseAmount: 100,
+      baseCurrency: "USD",
+      paymentFeeAmount: 5,
+    };
+    for (const payments of [
+      [],
+      [{ amount: 100, payment_currency: "USD", fee_amount: 5 }],
+    ]) {
+      expect(buildGroupReceiptSettlementBuckets({ ...base, payments })).toEqual(
+        [{ currency: "USD", amount: 105 }],
+      );
+    }
+  });
+
   it("settles client payments in the receipt base currency when converted", () => {
     expect(
       buildGroupReceiptSettlementBuckets({

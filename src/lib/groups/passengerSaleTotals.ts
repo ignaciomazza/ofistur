@@ -1,4 +1,4 @@
-import { normalizeCurrencyCode } from "@/lib/groups/financeShared";
+import { normalizeCurrencyCode } from "@/lib/groups/currency";
 
 const SALE_TOTAL_TOLERANCE = 0.01;
 
@@ -58,5 +58,10 @@ export function readPassengerSaleConfig(metadata: unknown): {
   const useSaleTotalOverride = Boolean(
     payload?.use_sale_total_override ?? metadata.use_sale_total_override,
   );
-  return { useSaleTotalOverride, saleTotals };
+  // Un borrador vacío no reemplaza la venta asignada del pasajero.
+  return {
+    useSaleTotalOverride:
+      useSaleTotalOverride && Object.keys(saleTotals).length > 0,
+    saleTotals,
+  };
 }

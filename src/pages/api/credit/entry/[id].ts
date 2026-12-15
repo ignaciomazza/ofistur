@@ -1,3 +1,4 @@
+import { managedReference } from "@/lib/receipts/excess";
 import { NextApiRequest, NextApiResponse } from "next";
 import prisma, { Prisma } from "@/lib/prisma";
 import { jwtVerify, JWTPayload } from "jose";
@@ -178,14 +179,34 @@ export default async function handler(
   if (existing.id_agency !== auth.id_agency) {
     return res.status(403).json({ error: "No autorizado para esta agencia." });
   }
-  if (existing.travel_group_receipt_id && (req.method === "PUT" || req.method === "DELETE")) {
+  if (
+    req.method === "PUT" &&
+    existing.receipt_id &&
+    managedReference(existing.receipt_id, existing.reference, existing.concept)
+  ) {
+    return res
+      .status(409)
+      .json({
+        error:
+          "Editá el recibo de origen para modificar este movimiento de cuenta corriente.",
+      });
+  }
+  if (
+    existing.travel_group_receipt_id &&
+    (req.method === "PUT" || req.method === "DELETE")
+  ) {
     return res.status(409).json({
-      error: "Editá o eliminá el recibo desde la grupal para modificar este movimiento.",
+      error:
+        "Editá o eliminá el recibo desde la grupal para modificar este movimiento.",
     });
   }
-  if (existing.travel_group_operator_payment_id && (req.method === "PUT" || req.method === "DELETE")) {
+  if (
+    existing.travel_group_operator_payment_id &&
+    (req.method === "PUT" || req.method === "DELETE")
+  ) {
     return res.status(409).json({
-      error: "Editá o eliminá el pago desde la grupal para modificar este movimiento.",
+      error:
+        "Editá o eliminá el pago desde la grupal para modificar este movimiento.",
     });
   }
 
@@ -206,10 +227,17 @@ export default async function handler(
           booking: { select: { id_booking: true, details: true } },
           receipt: { select: { id_receipt: true, receipt_number: true } },
           travelGroupReceipt: {
-            select: { travel_group_id: true, travel_group_passenger_id: true, agency_travel_group_receipt_id: true },
+            select: {
+              travel_group_id: true,
+              travel_group_passenger_id: true,
+              agency_travel_group_receipt_id: true,
+            },
           },
           travelGroupOperatorPayment: {
-            select: { travel_group_id: true, agency_travel_group_operator_payment_id: true },
+            select: {
+              travel_group_id: true,
+              agency_travel_group_operator_payment_id: true,
+            },
           },
           investment: { select: { id_investment: true, description: true } },
           operatorDue: { select: { id_due: true, concept: true } },
@@ -285,6 +313,21 @@ export default async function handler(
         data.reference = ref || null;
       }
 
+      if (
+        existing.receipt_id &&
+        managedReference(
+          existing.receipt_id,
+          data.reference === undefined ? existing.reference : data.reference,
+          data.concept ?? existing.concept,
+        )
+      ) {
+        return res
+          .status(409)
+          .json({
+            error:
+              "Esta referencia corresponde a un movimiento automático del recibo.",
+          });
+      }
       if (Object.keys(data).length === 0) {
         return res
           .status(400)

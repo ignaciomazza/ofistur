@@ -659,10 +659,10 @@ try {
     await page.$eval("h1 + p", (element) => element.textContent),
     /resultados son coincidencias de búsqueda/i,
   );
-  assert.equal(await page.$(`tbody a[href="${groupPath}"]`), null);
+  assert.equal(await page.$(`tbody a[href="${groupPath}"], tbody a[href^="${groupPath}?"]`), null);
   assert.ok(
     await page.$(
-      `tbody a[href="/groups/${fixture.otherGroup.id_travel_group}"]`,
+      `tbody a[href="/groups/${fixture.otherGroup.id_travel_group}?section=billing"]`,
     ),
   );
   assert.ok(await page.$('tbody a[href^="/bookings/services/"]'));

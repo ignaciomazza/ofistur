@@ -80,6 +80,8 @@ type UserLite = {
 };
 
 type Booking = {
+  debt_by_currency?: Record<string, number>;
+  use_booking_sale_total_override?: boolean | null;
   id_booking: number;
   agency_booking_id?: number | null;
   public_id?: string | null;
@@ -809,10 +811,19 @@ export default function DashboardShortcuts() {
 
             const withDebt = items
               .map((b) => {
-                const saleNoInt = calcCfg.useBookingSaleTotal
+                if (b.debt_by_currency)
+                  return {
+                    booking: b,
+                    debtARS: b.debt_by_currency.ARS ?? 0,
+                    debtUSD: b.debt_by_currency.USD ?? 0,
+                  };
+                const packageSale =
+                  b.use_booking_sale_total_override ??
+                  calcCfg.useBookingSaleTotal;
+                const saleNoInt = packageSale
                   ? normalizeSaleTotals(b.sale_totals)
                   : sumServices(b.services, false);
-                const saleWithInt = calcCfg.useBookingSaleTotal
+                const saleWithInt = packageSale
                   ? saleNoInt
                   : sumServices(b.services, true);
                 const paid = sumReceipts(b.Receipt);

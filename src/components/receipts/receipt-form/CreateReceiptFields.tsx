@@ -20,14 +20,10 @@ import { formatMoneyInput, shouldPreferDotDecimal } from "@/utils/moneyInput";
 import { RECEIPT_ADJUSTMENT_LABELS } from "@/utils/receipts/paymentAdjustments";
 import { Field, Section, inputBase } from "./primitives";
 
-type CreditAccountOption = {
-  id_credit_account: number;
-  name: string;
-  currency?: string;
-  enabled?: boolean;
-  operator_id?: number;
-  client_id?: number;
-};
+import {
+  creditAccountQuery,
+  type CreditAccountOption,
+} from "@/utils/receipts/creditMethods";
 
 type PaymentDraft = {
   key: string;
@@ -58,9 +54,8 @@ type IconProps = React.SVGProps<SVGSVGElement>;
 export default function CreateReceiptFields(props: {
   token: string | null;
 
-  // ✅ id del método crédito (real si existe, o virtual 0)
-  creditMethodId: number;
-  clientCreditMethodId: number;
+  isOperatorCreditPayment: (id: number | null) => boolean;
+  isClientCreditPayment: (id: number | null) => boolean;
 
   // pasajeros
   clientsCount: number;
@@ -122,10 +117,7 @@ export default function CreateReceiptFields(props: {
     key: string,
     creditAccountId: number | null,
   ) => void;
-  creditAccountsByOperator: Record<number, CreditAccountOption[]>;
-  creditAccountsByClient: Record<number, CreditAccountOption[]>;
-  loadingCreditAccountsByOperator: Record<number, boolean>;
-  loadingCreditAccountsByClient: Record<number, boolean>;
+  creditOptions: Record<string, CreditAccountOption[]>;
 
   operators: { id_operator: number; name: string }[];
 
@@ -180,8 +172,8 @@ export default function CreateReceiptFields(props: {
 }) {
   const {
     token,
-    creditMethodId,
-    clientCreditMethodId,
+    isOperatorCreditPayment,
+    isClientCreditPayment,
 
     clientsCount,
     clientIds,
@@ -227,10 +219,7 @@ export default function CreateReceiptFields(props: {
     setPaymentLineClientCreditMode,
 
     setPaymentLineCreditAccount,
-    creditAccountsByOperator,
-    creditAccountsByClient,
-    loadingCreditAccountsByOperator,
-    loadingCreditAccountsByClient,
+    creditOptions,
 
     operators,
 
@@ -347,30 +336,16 @@ export default function CreateReceiptFields(props: {
               (m) => m.id_method === line.payment_method_id,
             );
 
-            const isOperatorCredit =
-              line.payment_method_id != null &&
-              Number(line.payment_method_id) === Number(creditMethodId);
-            const isClientCredit =
-              line.payment_method_id != null &&
-              Number(line.payment_method_id) === Number(clientCreditMethodId);
-
+            const isOperatorCredit = isOperatorCreditPayment(
+              line.payment_method_id,
+            );
+            const isClientCredit = isClientCreditPayment(
+              line.payment_method_id,
+            );
             const requiresAcc = !!method?.requires_account;
-
-            const creditAccounts =
-              isOperatorCredit && line.operator_id != null
-                ? creditAccountsByOperator[line.operator_id] || []
-                : isClientCredit && line.client_id != null
-                  ? creditAccountsByClient[line.client_id] || []
-                  : [];
-            const loadingCredit = isOperatorCredit
-              ? line.operator_id != null
-                ? !!loadingCreditAccountsByOperator[line.operator_id]
-                : false
-              : isClientCredit
-                ? line.client_id != null
-                  ? !!loadingCreditAccountsByClient[line.client_id]
-                  : false
-                : false;
+            const query = creditAccountQuery(line);
+            const creditAccounts = creditOptions[query] ?? [];
+            const loadingCredit = !!query && !creditOptions[query];
             const filteredAccountsForLine = getFilteredAccountsByCurrency(
               line.payment_currency || effectiveCurrency,
             );
@@ -624,6 +599,20 @@ export default function CreateReceiptFields(props: {
                                 </button>
                               </div>
 
+                              {selectedCreditAccount && (
+                                <p className="mt-1 text-xs">
+                                  {line.client_credit_mode === "CREDIT"
+                                    ? "Agregar"
+                                    : "Descontar"}{" "}
+                                  · {selectedCreditAccount.name}
+                                  {selectedCreditAccount.balance != null &&
+                                    " · Saldo " +
+                                      formatNum(
+                                        selectedCreditAccount.balance,
+                                        lineCurrencyForCredit,
+                                      )}
+                                </p>
+                              )}
                               {openConfig && (
                                 <>
                                   <div>
@@ -695,6 +684,11 @@ export default function CreateReceiptFields(props: {
                                         Agregar
                                       </button>
                                     </div>
+                                    <p className="mt-1 text-xs">
+                                      {line.client_credit_mode === "CREDIT"
+                                        ? "Aumenta el saldo del pasajero. Este importe queda fuera del pago de la reserva."
+                                        : "Usa saldo del pasajero para pagar. Verificá el disponible en la cuenta."}
+                                    </p>
                                   </div>
 
                                   <div>

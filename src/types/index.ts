@@ -349,6 +349,8 @@ export interface Invoice {
 }
 
 export interface Receipt {
+  credit_excess_by_currency?: Record<string, number>;
+  credit_added_by_currency?: Record<string, number>;
   id_receipt: number;
   agency_receipt_id?: number | null;
   public_id?: string | null;

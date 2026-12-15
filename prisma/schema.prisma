@@ -12,6 +12,7 @@ generator client {
 }
 
 model Agency {
+  receiptWriteRequests ReceiptWriteRequest[]
   id_agency                    Int                            @id @default(autoincrement())
   name                         String
   legal_name                   String
@@ -1120,7 +1121,23 @@ model Receipt {
   @@index([verified_by])
 }
 
+// Mantener las claves tras borrar el recibo para no recrearlo al reintentar.
+model ReceiptWriteRequest {
+  id_agency    Int
+  request_key  String
+  request_hash String
+  receipt_id   Int
+  created_at   DateTime @default(now())
+  agency       Agency @relation(fields: [id_agency], references: [id_agency], onDelete: Cascade)
+
+  @@id([id_agency, request_key])
+}
+
 model ReceiptPayment {
+  credit_account_id Int?
+  client_id         Int?
+  operator_id       Int?
+  client_credit_mode String?
   id_receipt_payment Int     @id @default(autoincrement())
   receipt_id         Int
   amount             Decimal @db.Decimal(18, 2)
@@ -1139,6 +1156,9 @@ model ReceiptPayment {
 }
 
 model ReceiptServiceAllocation {
+  amount_payment   Decimal? @db.Decimal(18, 2)
+  payment_currency String?
+  fx_rate          Decimal? @db.Decimal(18, 6)
   id_receipt_service_allocation Int      @id @default(autoincrement())
   receipt_id                    Int
   service_id                    Int

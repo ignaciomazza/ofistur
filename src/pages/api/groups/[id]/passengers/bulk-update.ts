@@ -1,3 +1,4 @@
+import { readPassengerSaleConfig } from "@/lib/groups/passengerSaleTotals";
 import type { NextApiRequest, NextApiResponse } from "next";
 import prisma, { Prisma } from "@/lib/prisma";
 import {
@@ -244,6 +245,37 @@ export default async function handler(
       code: "GROUP_PASSENGER_METADATA_INVALID",
       solution: "Enviá un objeto JSON válido en metadata.",
     });
+  }
+
+  if (
+    metadataInput &&
+    typeof metadataInput === "object" &&
+    !Array.isArray(metadataInput) &&
+    ("sale_totals" in metadataInput ||
+      "use_sale_total_override" in metadataInput)
+  ) {
+    for (const passenger of passengers) {
+      const prev = readPassengerSaleConfig(passenger.metadata);
+      const next = {
+        use_sale_total_override: prev.useSaleTotalOverride,
+        sale_totals: prev.saleTotals,
+        ...metadataInput,
+      };
+      if (
+        next.use_sale_total_override &&
+        !readPassengerSaleConfig(next).useSaleTotalOverride
+      )
+        return groupApiError(
+          res,
+          400,
+          "Falta el precio acordado del pasajero.",
+          {
+            code: "GROUP_PASSENGER_TOTAL_REQUIRED",
+            solution:
+              "Cargá un importe positivo o desactivá la venta total para usar los servicios asignados.",
+          },
+        );
+    }
   }
 
   const projectedByScope = new Map<

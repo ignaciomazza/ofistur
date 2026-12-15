@@ -1,5 +1,8 @@
+import { withReceiptCredits } from "@/lib/receipts/excess";
+import { loadOperatorPaidByService } from "@/lib/operatorPayments/bookingBalances";
 // src/pages/api/services/index.ts
 import { NextApiRequest, NextApiResponse } from "next";
+import { reconcileCustomer } from "@/utils/receipts/serviceScope";
 import prisma from "@/lib/prisma";
 import { getNextAgencyCounter } from "@/lib/agencyCounters";
 import { Prisma } from "@prisma/client";
@@ -282,115 +285,20 @@ export default async function handler(
           return res.status(200).json({ services: [], total: 0 });
         }
 
-        const paidByService = new Map<number, number>();
-        const addPaid = (serviceId: number, amount: number) => {
-          paidByService.set(
-            serviceId,
-            round2((paidByService.get(serviceId) || 0) + amount),
-          );
-        };
-
-        const allocationSums = await prisma.investmentServiceAllocation.groupBy({
-          by: ["service_id"],
-          where: {
-            service_id: { in: serviceIds },
-            investment: {
-              id_agency: auth.id_agency,
-              operator_id: parsedOperatorId,
-            },
-          },
-          _sum: { amount_service: true },
-        });
-
-        allocationSums.forEach((row) => {
-          addPaid(row.service_id, Number(row._sum.amount_service || 0));
-        });
-
-        const legacyInvestments = await prisma.investment.findMany({
-          where: {
-            id_agency: auth.id_agency,
-            operator_id: parsedOperatorId,
-            serviceIds: { hasSome: serviceIds },
-            allocations: { none: {} },
-          },
-          select: {
-            id_investment: true,
-            amount: true,
-            currency: true,
-            serviceIds: true,
-          },
-        });
-
-        const allLegacyServiceIds = Array.from(
-          new Set(
-            legacyInvestments.flatMap((inv) =>
-              (inv.serviceIds || [])
-                .map((sid) => Number(sid))
-                .filter((sid) => Number.isFinite(sid) && sid > 0),
-            ),
-          ),
-        );
-
-        const legacyServices =
-          allLegacyServiceIds.length > 0
-            ? await prisma.service.findMany({
-                where: {
-                  id_service: { in: allLegacyServiceIds },
-                  id_agency: auth.id_agency,
-                  id_operator: parsedOperatorId,
-                },
-                select: {
-                  id_service: true,
-                  currency: true,
-                  cost_price: true,
-                },
-              })
-            : [];
-        const legacyServiceMap = new Map(
-          legacyServices.map((svc) => [svc.id_service, svc]),
-        );
-        const requestedServiceIdSet = new Set(serviceIds);
-
-        for (const inv of legacyInvestments) {
-          const invAmount = Number(inv.amount || 0);
-          const invCurrency = String(inv.currency || "").toUpperCase();
-          const invServiceIds = Array.from(
-            new Set(
-              (inv.serviceIds || [])
-                .map((sid) => Number(sid))
-                .filter((sid) => Number.isFinite(sid) && sid > 0),
-            ),
-          );
-          if (invServiceIds.length === 0) continue;
-
-          const eligibleIds = invServiceIds.filter((sid) =>
-            legacyServiceMap.has(sid),
-          );
-          if (eligibleIds.length === 0) continue;
-
-          const sameCurrency = eligibleIds.every((sid) => {
-            const svc = legacyServiceMap.get(sid);
-            return (svc?.currency || "").toUpperCase() === invCurrency;
-          });
-          if (!sameCurrency) continue;
-
-          const weights = eligibleIds.map((sid) =>
-            Math.max(Number(legacyServiceMap.get(sid)?.cost_price || 0), 0),
-          );
-          const totalWeight = weights.reduce((sum, w) => sum + w, 0);
-
-          let remaining = round2(invAmount);
-          eligibleIds.forEach((sid, idx) => {
-            const isLast = idx === eligibleIds.length - 1;
-            const ratio =
-              totalWeight > 0 ? weights[idx] / totalWeight : 1 / eligibleIds.length;
-            const allocated = isLast
-              ? remaining
-              : round2(invAmount * ratio);
-            if (!isLast) remaining = round2(remaining - allocated);
-            if (requestedServiceIdSet.has(sid)) addPaid(sid, allocated);
-          });
+        const byBooking = new Map<number, typeof services>();
+        for (const service of services) {
+          const rows = byBooking.get(service.booking_id) ?? [];
+          rows.push(service);
+          byBooking.set(service.booking_id, rows);
         }
+        const paidByService = await loadOperatorPaidByService(
+          auth.id_agency,
+          Array.from(byBooking, ([id_booking, services]) => ({
+            id_booking,
+            services,
+          })),
+          true,
+        );
 
         const responseServices = (services as PendingServiceLite[])
           .map((svc) => {
@@ -445,244 +353,83 @@ export default async function handler(
         include: { booking: true, operator: true },
       });
 
-      const serviceById = new Map(services.map((svc) => [svc.id_service, svc]));
-      const serviceIds = services.map((svc) => svc.id_service);
-      const paidByService = new Map<number, number>();
-
-      const addPaid = (serviceId: number, amount: number) => {
-        if (!Number.isFinite(serviceId) || serviceId <= 0) return;
-        if (!Number.isFinite(amount) || Math.abs(amount) <= PENDING_TOLERANCE) return;
-        paidByService.set(
-          serviceId,
-          round2((paidByService.get(serviceId) || 0) + amount),
-        );
+      const config = await prisma.serviceCalcConfig.findUnique({
+        where: { id_agency: auth.id_agency },
+        select: { billing_breakdown_mode: true, use_booking_sale_total: true },
+      });
+      const bookingDetails = services[0]?.booking;
+      const receiptWhere: Prisma.ReceiptWhereInput = {
+        bookingId_booking: Number(bookingId),
+        OR: [
+          { id_agency: auth.id_agency },
+          { booking: { id_agency: auth.id_agency } },
+        ],
       };
-
-      const distributeByWeight = (targetServiceIds: number[], total: number) => {
-        if (!targetServiceIds.length) return;
-        if (!Number.isFinite(total) || Math.abs(total) <= PENDING_TOLERANCE) return;
-
-        const weights = targetServiceIds.map((sid) => {
-          const service = serviceById.get(sid);
-          if (!service) return 0;
-          const sale = Math.max(toNullableNumber(service.sale_price) || 0, 0);
-          const splitInterest = Math.max(
-            (toNullableNumber(service.taxableCardInterest) || 0) +
-              (toNullableNumber(service.vatOnCardInterest) || 0),
-            0,
-          );
-          const fallbackInterest = Math.max(
-            toNullableNumber(service.card_interest) || 0,
-            0,
-          );
-          const interest = splitInterest > 0 ? splitInterest : fallbackInterest;
-          return Math.max(sale + interest, 0);
-        });
-        const totalWeight = weights.reduce((sum, weight) => sum + weight, 0);
-        let remaining = round2(total);
-
-        targetServiceIds.forEach((sid, idx) => {
-          const isLast = idx === targetServiceIds.length - 1;
-          const ratio =
-            totalWeight > 0 ? weights[idx] / totalWeight : 1 / targetServiceIds.length;
-          const amount = isLast ? remaining : round2(total * ratio);
-          if (!isLast) remaining = round2(remaining - amount);
-          addPaid(sid, amount);
-        });
-      };
-
-      if (serviceIds.length > 0) {
-        const receiptWhere: Prisma.ReceiptWhereInput = {
-          bookingId_booking: Number(bookingId),
-          OR: [
-            { id_agency: auth.id_agency },
-            { booking: { id_agency: auth.id_agency } },
-          ],
-        };
-        if (parsedPaymentMethodId) {
-          receiptWhere.payment_method_id = parsedPaymentMethodId;
-        }
-        if (parsedAccountId) {
-          receiptWhere.account_id = parsedAccountId;
-        }
-
-        const receipts = await prisma.receipt.findMany({
-          where: receiptWhere,
-          select: {
-            amount: true,
-            amount_currency: true,
-            payment_fee_amount: true,
-            base_amount: true,
-            base_currency: true,
-            payments: {
-              select: {
-                amount: true,
-                payment_currency: true,
-                fee_amount: true,
-              },
-            },
-            serviceIds: true,
-            service_allocations: {
-              select: {
-                service_id: true,
-                amount_service: true,
-              },
-            },
-          },
-        });
-
-        for (const receipt of receipts) {
-          const allocations = Array.isArray(receipt.service_allocations)
-            ? receipt.service_allocations
-            : [];
-
-          let appliedAllocation = false;
-          if (allocations.length > 0) {
-            for (const alloc of allocations) {
-              const serviceId = Number(alloc.service_id);
-              if (!serviceById.has(serviceId)) continue;
-              const amount = toNullableNumber(alloc.amount_service) || 0;
-              if (Math.abs(amount) <= PENDING_TOLERANCE) continue;
-              addPaid(serviceId, amount);
-              appliedAllocation = true;
-            }
-            if (appliedAllocation) continue;
-          }
-
-          const scopedServiceIds = Array.from(
-            new Set(
-              (Array.isArray(receipt.serviceIds) ? receipt.serviceIds : [])
-                .map((id) => Number(id))
-                .filter((id) => Number.isFinite(id) && serviceById.has(id)),
-            ),
-          );
-          const effectiveScopedServiceIds =
-            scopedServiceIds.length > 0 ? scopedServiceIds : serviceIds;
-
-          const amountCurrency = String(receipt.amount_currency || "")
-            .trim()
-            .toUpperCase();
-          const baseCurrency = String(receipt.base_currency || "")
-            .trim()
-            .toUpperCase();
-          const amountValue = toNullableNumber(receipt.amount) || 0;
-          const feeValue = toNullableNumber(receipt.payment_fee_amount) || 0;
-          const baseValue = toNullableNumber(receipt.base_amount) || 0;
-          const paymentLines = Array.isArray(receipt.payments)
-            ? receipt.payments
-            : [];
-          const paidByCurrency: Record<string, number> = {};
-
-          const addPaidCurrency = (currencyCodeRaw: string, amountRaw: number) => {
-            const currencyCode = String(currencyCodeRaw || "")
-              .trim()
-              .toUpperCase();
-            if (!currencyCode) return;
-            if (!Number.isFinite(amountRaw) || Math.abs(amountRaw) <= PENDING_TOLERANCE)
-              return;
-            paidByCurrency[currencyCode] = round2(
-              (paidByCurrency[currencyCode] || 0) + amountRaw,
-            );
-          };
-
-          if (baseCurrency && Math.abs(baseValue) > PENDING_TOLERANCE) {
-            const lineTotalsByCurrency: Record<string, number> = {};
-            let lineFeeTotal = 0;
-            for (const line of paymentLines) {
-              const lineCurrency = String(
-                line?.payment_currency || amountCurrency || "",
-              )
-                .trim()
-                .toUpperCase();
-              if (!lineCurrency) continue;
-              const lineAmount = toNullableNumber(line?.amount) || 0;
-              const lineFee = toNullableNumber(line?.fee_amount) || 0;
-              lineFeeTotal += lineFee;
-              const total = lineAmount + lineFee;
-              if (Math.abs(total) <= PENDING_TOLERANCE) continue;
-              lineTotalsByCurrency[lineCurrency] = round2(
-                (lineTotalsByCurrency[lineCurrency] || 0) + total,
-              );
-            }
-            const feeRemainder = feeValue - lineFeeTotal;
-            const hasDirectBasePaymentLine =
-              Math.abs(lineTotalsByCurrency[baseCurrency] || 0) > PENDING_TOLERANCE;
-
-            addPaidCurrency(
-              baseCurrency,
-              baseValue + (baseCurrency === amountCurrency ? feeValue : 0),
-            );
-
-            if (hasDirectBasePaymentLine) {
-              for (const [lineCurrency, total] of Object.entries(
-                lineTotalsByCurrency,
-              )) {
-                if (lineCurrency === baseCurrency) continue;
-                addPaidCurrency(lineCurrency, total);
-              }
-              if (
-                Math.abs(feeRemainder) > PENDING_TOLERANCE &&
-                amountCurrency &&
-                amountCurrency !== baseCurrency
-              ) {
-                addPaidCurrency(amountCurrency, feeRemainder);
-              }
-            }
-          } else if (paymentLines.length > 0) {
-            let lineFeeTotal = 0;
-            for (const line of paymentLines) {
-              const lineCurrency = String(
-                line?.payment_currency || amountCurrency || "",
-              )
-                .trim()
-                .toUpperCase();
-              if (!lineCurrency) continue;
-              const lineAmount = toNullableNumber(line?.amount) || 0;
-              const lineFee = toNullableNumber(line?.fee_amount) || 0;
-              lineFeeTotal += lineFee;
-              addPaidCurrency(lineCurrency, lineAmount + lineFee);
-            }
-            const feeRemainder = feeValue - lineFeeTotal;
-            if (Math.abs(feeRemainder) > PENDING_TOLERANCE && amountCurrency) {
-              addPaidCurrency(amountCurrency, feeRemainder);
-            }
-          } else if (amountCurrency) {
-            addPaidCurrency(amountCurrency, amountValue + feeValue);
-          }
-
-          for (const [currencyCode, totalPaid] of Object.entries(paidByCurrency)) {
-            const currencyServiceIds = effectiveScopedServiceIds.filter((serviceId) => {
-              const serviceCurrency = String(
-                serviceById.get(serviceId)?.currency || "",
-              )
-                .trim()
-                .toUpperCase();
-              return serviceCurrency === currencyCode;
-            });
-            if (currencyServiceIds.length === 0) continue;
-            distributeByWeight(currencyServiceIds, totalPaid);
-          }
-        }
+      if (parsedPaymentMethodId) {
+        receiptWhere.payment_method_id = parsedPaymentMethodId;
+      }
+      if (parsedAccountId) {
+        receiptWhere.account_id = parsedAccountId;
       }
 
-      const servicesWithPending = services.map((service) => {
-        const sale = Math.max(toNullableNumber(service.sale_price) || 0, 0);
-        const splitInterest = Math.max(
-          (toNullableNumber(service.taxableCardInterest) || 0) +
-            (toNullableNumber(service.vatOnCardInterest) || 0),
-          0,
-        );
-        const fallbackInterest = Math.max(
-          toNullableNumber(service.card_interest) || 0,
-          0,
-        );
-        const interest = splitInterest > 0 ? splitInterest : fallbackInterest;
-        const due = round2(Math.max(sale + interest, 0));
-        const paid = round2(Math.max(paidByService.get(service.id_service) || 0, 0));
-        const pending = round2(Math.max(due - paid, 0));
+      const rawReceipts = await prisma.receipt.findMany({
+        where: receiptWhere,
+        select: {
+          id_receipt: true,
+          amount: true,
+          amount_currency: true,
+          payment_fee_amount: true,
+          base_amount: true,
+          base_currency: true,
+          payments: {
+            select: {
+              amount: true,
+              payment_currency: true,
+              fee_amount: true,
+            },
+          },
+          serviceIds: true,
+          service_allocations: {
+            select: {
+              service_id: true,
+              service_currency: true,
+              amount_payment: true,
+              payment_currency: true,
+              fx_rate: true,
+              amount_service: true,
+            },
+          },
+        },
+      });
 
+      const receipts = await withReceiptCredits(
+        prisma,
+        auth.id_agency,
+        rawReceipts,
+      );
+      const bookingSaleMode =
+        bookingDetails?.use_booking_sale_total_override ??
+        config?.use_booking_sale_total ??
+        false;
+      const { rows, remaining, unallocated } = reconcileCustomer({
+        services,
+        receipts,
+        bookingSaleMode,
+        bookingSaleTotals: bookingDetails?.sale_totals,
+        manual: config?.billing_breakdown_mode === "manual",
+      });
+      const servicesWithPending = services.map((service, index) => {
+        const { sale: due, paid, currency } = rows[index];
+        const localBalance = round2(due - paid);
+        const pending = Math.max(
+          0,
+          Math.min(localBalance, remaining[currency] ?? 0),
+        );
         return {
           ...service,
+          pending_is_estimate: bookingSaleMode || !!unallocated[currency],
+          unapplied_by_currency: unallocated,
+          booking_pending_by_currency: bookingSaleMode ? remaining : undefined,
           paid_amount: paid,
           pending_amount: pending,
           overpaid_amount: round2(Math.max(paid - due, 0)),

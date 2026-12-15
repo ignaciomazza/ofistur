@@ -1,6 +1,8 @@
 // src/app/receipts/page.tsx
 "use client";
 
+import { displayedReceiptServiceIds } from "@/utils/receipts/serviceScope";
+
 import React, {
   useCallback,
   useEffect,
@@ -152,6 +154,10 @@ type ReceiptRow = {
   payments?: {
     amount: number;
     payment_method_id: number | null;
+    operator_id?: number | null;
+    client_id?: number | null;
+    client_credit_mode?: "DEBIT" | "CREDIT";
+    credit_account_id?: number | null;
     account_id: number | null;
     payment_currency?: string | null;
     fee_mode?: "FIXED" | "PERCENT" | null;
@@ -170,6 +176,9 @@ type ReceiptRow = {
     service_id: number;
     amount_service: number | string;
     service_currency?: string | null;
+    amount_payment?: number | string | null;
+    payment_currency?: string | null;
+    fx_rate?: number | string | null;
   }> | null;
   clientIds?: number[] | null;
   clientLabels?: string[] | null;
@@ -806,7 +815,7 @@ export default function ReceiptsPage() {
       const services = servicesByBooking[bookingId] || [];
       if (!services.length) return [] as string[];
       const byId = new Map(services.map((s) => [s.id_service, s]));
-      const ids = Array.isArray(r.serviceIds) ? r.serviceIds : [];
+      const ids = displayedReceiptServiceIds(r);
       if (!ids.length) return [] as string[];
 
       return ids.map((id) => {
@@ -1060,7 +1069,7 @@ export default function ReceiptsPage() {
               { value: r._convLabel },
               { value: r.concept || "" },
               {
-                value: formatCsvNumber(r.serviceIds?.length ?? 0, {
+                value: formatCsvNumber(displayedReceiptServiceIds(r).length, {
                   minimumFractionDigits: 0,
                   maximumFractionDigits: 0,
                 }),
@@ -1139,7 +1148,7 @@ export default function ReceiptsPage() {
               { value: r._convLabel },
               { value: r.concept || "" },
               {
-                value: formatCsvNumber(r.serviceIds?.length ?? 0, {
+                value: formatCsvNumber(displayedReceiptServiceIds(r).length, {
                   minimumFractionDigits: 0,
                   maximumFractionDigits: 0,
                 }),
@@ -1594,10 +1603,10 @@ export default function ReceiptsPage() {
           payment_method_text:
             p.payment_method_text ?? row.payment_method ?? null,
           account_text: p.account_text ?? row.account ?? null,
-          operator_id: null,
-          client_id: null,
-          client_credit_mode: "DEBIT",
-          credit_account_id: null,
+          operator_id: p.operator_id ?? null,
+          client_id: p.client_id ?? null,
+          client_credit_mode: p.client_credit_mode ?? "DEBIT",
+          credit_account_id: p.credit_account_id ?? null,
         }));
       }
 
@@ -1800,6 +1809,11 @@ export default function ReceiptsPage() {
         ? source.payments
         : [];
       type DuplicatePaymentPayload = {
+        credit_account_id?: number;
+        client_credit_mode?: string;
+        client_id?: number;
+        operator_id?: number;
+        fee_label?: string;
         amount: number;
         payment_method_id: number;
         account_id: number | undefined;
@@ -1823,6 +1837,21 @@ export default function ReceiptsPage() {
           return {
             amount: paymentAmount,
             payment_method_id: Math.trunc(paymentMethodId),
+            ...(payment.credit_account_id
+              ? {
+                  credit_account_id: Number(payment.credit_account_id),
+                  client_id: payment.client_id
+                    ? Number(payment.client_id)
+                    : undefined,
+                  operator_id: payment.operator_id
+                    ? Number(payment.operator_id)
+                    : undefined,
+                  client_credit_mode:
+                    payment.client_credit_mode === "CREDIT"
+                      ? "CREDIT"
+                      : "DEBIT",
+                }
+              : {}),
             account_id:
               Number.isFinite(accountId) && accountId > 0
                 ? Math.trunc(accountId)
@@ -1835,11 +1864,20 @@ export default function ReceiptsPage() {
                 : undefined,
             ...(Number.isFinite(feeValue) ? { fee_value: feeValue } : {}),
             ...(Number.isFinite(feeAmount) ? { fee_amount: feeAmount } : {}),
+            ...(payment.fee_label ? { fee_label: payment.fee_label } : {}),
           };
         })
         .filter(
           (payment): payment is DuplicatePaymentPayload => payment !== null,
         );
+
+      if (
+        normalizedPayments.some((p) => p.credit_account_id) &&
+        !window.confirm(
+          "Duplicar este recibo también va a generar otro movimiento en cuenta corriente. ¿Continuar?",
+        )
+      )
+        return;
 
       const canReusePayments =
         sourcePayments.length > 0 &&
@@ -1859,6 +1897,15 @@ export default function ReceiptsPage() {
               return {
                 service_id: Math.trunc(serviceId),
                 amount_service: amountService,
+                ...(alloc.payment_currency
+                  ? { payment_currency: String(alloc.payment_currency) }
+                  : {}),
+                ...(Number(alloc.amount_payment) > 0
+                  ? { amount_payment: Number(alloc.amount_payment) }
+                  : {}),
+                ...(Number(alloc.fx_rate) > 0
+                  ? { fx_rate: Number(alloc.fx_rate) }
+                  : {}),
                 ...(serviceCurrency
                   ? { service_currency: serviceCurrency }
                   : {}),
@@ -1877,6 +1924,7 @@ export default function ReceiptsPage() {
 
       const issueDate = toInputDate(source.issue_date ?? row.issue_date);
       const payload: Record<string, unknown> = {
+        request_key: crypto.randomUUID(),
         concept,
         currency: source.currency ?? row.currency ?? amountCurrency,
         amountString,

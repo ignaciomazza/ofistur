@@ -1,3 +1,7 @@
+import {
+  isClientCreditMethodName,
+  VIRTUAL_CLIENT_CREDIT_METHOD_ID,
+} from "@/utils/receipts/creditMethods";
 // src/pages/api/cashbox/index.ts
 import { NextApiRequest, NextApiResponse } from "next";
 import prisma, { Prisma } from "@/lib/prisma";
@@ -650,6 +654,16 @@ async function getMonthlyMovements(
       ],
     },
     include: {
+      payments: {
+        select: {
+          amount: true,
+          payment_currency: true,
+          payment_method_id: true,
+          account_id: true,
+          client_id: true,
+          credit_account_id: true,
+        },
+      },
       booking: {
         select: {
           id_booking: true,
@@ -679,7 +693,7 @@ async function getMonthlyMovements(
     return enabled !== false;
   });
 
-  const receiptMovements: CashboxMovement[] = receipts.map((r) => {
+  const receiptMovements = receipts.flatMap((r): CashboxMovement[] => {
     const booking = r.booking;
     const titular = booking?.titular;
 
@@ -732,7 +746,7 @@ async function getMonthlyMovements(
         r.currency ??
         "ARS");
 
-    return {
+    const base: CashboxMovement = {
       id: `receipt:${r.id_receipt}`,
       date: toCashboxDateIso(r.issue_date),
       type: "income",
@@ -753,6 +767,33 @@ async function getMonthlyMovements(
         r.account ||
         null,
     };
+    // Usar crédito del pasajero cancela deuda, pero no mueve caja.
+    // Si hay otros medios, conservar su cuenta y moneda reales.
+    const isClientCredit = (methodId: number | null) =>
+      methodId === VIRTUAL_CLIENT_CREDIT_METHOD_ID ||
+      isClientCreditMethodName(methodNameById?.get(methodId ?? 0) ?? "");
+    const lines = r.payments ?? [];
+    if (!lines.length)
+      return isClientCredit(r.payment_method_id) ||
+        isClientCreditMethodName(r.payment_method ?? "")
+        ? []
+        : [base];
+    const external = lines.filter(
+      (p) =>
+        !(p.client_id && p.credit_account_id) &&
+        !isClientCredit(p.payment_method_id),
+    );
+    if (external.length === lines.length) return [base];
+    return external.map((line, i) => ({
+      ...base,
+      id: external.length === 1 ? base.id : base.id + ":payment:" + (i + 1),
+      amount: decimalToNumber(line.amount),
+      currency: line.payment_currency || currency,
+      paymentMethod: methodNameById?.get(line.payment_method_id) ?? null,
+      account: line.account_id
+        ? (accountNameById?.get(line.account_id) ?? null)
+        : null,
+    }));
   });
 
   const groupReceipts = await prisma.travelGroupReceipt.findMany({

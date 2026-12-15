@@ -90,6 +90,7 @@ export type ReceiptPaymentLine = {
 
 /** Payload que espera tu API al crear/editar recibos */
 export type ReceiptPayload = {
+  request_key?: string;
   booking?: { id_booking: number };
   serviceIds?: number[];
   serviceAllocations?: ReceiptServiceAllocationLine[];
@@ -108,10 +109,10 @@ export type ReceiptPayload = {
   account?: string;
   currency?: string;
 
-  base_amount?: number;
-  base_currency?: string;
-  counter_amount?: number;
-  counter_currency?: string;
+  base_amount?: number | null;
+  base_currency?: string | null;
+  counter_amount?: number | null;
+  counter_currency?: string | null;
 
   payment_method_id?: number;
   account_id?: number;

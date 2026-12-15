@@ -1,18 +1,14 @@
 // Same budget rules used by the ordinary receipt adjustment.
-const normalizeCurrency = (value: unknown): string => {
-  const code = String(value ?? "")
-    .trim()
-    .toUpperCase();
-  if (!code) return "ARS";
-  if (["US$", "U$S", "U$D", "DOL"].includes(code)) return "USD";
-  if (["$", "AR$"].includes(code)) return "ARS";
-  return code;
-};
+import {
+  depositsForApplication,
+  receiptCurrency as normalizeCurrency,
+} from "./paidByCurrency";
 const DEBT_TOLERANCE = 0.01;
 const toNum = (value: unknown) => Number(value ?? 0);
 const round2 = (value: number) =>
   Math.round((value + Number.EPSILON) * 100) / 100;
 export type ServiceAllocationReceiptBudget = {
+  credit_added_by_currency?: Record<string, number>;
   amount: unknown;
   amount_currency: string;
   payment_fee_amount?: unknown;
@@ -25,6 +21,34 @@ export type ServiceAllocationReceiptBudget = {
   }>;
 };
 export function buildServiceAllocationAvailabilityByCurrency(
+  receipt: ServiceAllocationReceiptBudget,
+) {
+  const available = allocationBudget(receipt);
+  if (receipt.credit_added_by_currency) {
+    const converted = depositsForApplication({
+      amount: toNum(receipt.amount),
+      amount_currency: receipt.amount_currency,
+      base_currency: receipt.base_currency,
+      base_amount: toNum(receipt.base_amount),
+      credit_added_by_currency: receipt.credit_added_by_currency,
+      payments: receipt.payments?.map((p) => ({
+        ...p,
+        amount: toNum(p.amount),
+        fee_amount: toNum(p.fee_amount),
+      })),
+    });
+    for (const [code, value] of Object.entries({
+      ...receipt.credit_added_by_currency,
+      ...converted,
+    })) {
+      if (available[code] > 0)
+        available[code] = Math.max(0, round2(available[code] - value));
+    }
+  }
+  return available;
+}
+
+function allocationBudget(
   receipt: ServiceAllocationReceiptBudget,
 ): Record<string, number> {
   const out: Record<string, number> = {};
@@ -52,7 +76,8 @@ export function buildServiceAllocationAvailabilityByCurrency(
       out[lineCurrency] = round2((out[lineCurrency] || 0) + credited);
     }
 
-    const feeRemainder = feeValue - lineFeeTotal;
+    const feeRemainder =
+      receipt.payment_fee_amount == null ? 0 : feeValue - lineFeeTotal;
     if (Math.abs(feeRemainder) > DEBT_TOLERANCE) {
       out[amountCurrency] = round2((out[amountCurrency] || 0) + feeRemainder);
     }

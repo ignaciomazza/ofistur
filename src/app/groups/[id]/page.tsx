@@ -780,15 +780,29 @@ const SECTION_FILTERS: ReadonlyArray<{
   tone: "sky" | "emerald" | "amber";
 }> = [
   { id: "RESUMEN", slug: "summary", label: "Resumen", tone: "sky" },
-  { id: "GRUPAL", slug: "group", label: "Grupal", tone: "emerald" },
+  { id: "GRUPAL", slug: "group", label: "Pasajeros y servicios", tone: "emerald" },
   { id: "COBROS", slug: "collections", label: "Cobros", tone: "sky" },
-  { id: "PAGOS", slug: "payments", label: "Pagos", tone: "amber" },
+  { id: "PAGOS", slug: "payments", label: "Pagos a operadores", tone: "amber" },
   { id: "FACTURACION", slug: "billing", label: "Facturación", tone: "emerald" },
 ] as const;
 
 function groupLinkId(value: string | null | undefined) {
   const id = Number(value);
   return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
+const emptyInvoiceAmounts = {
+  manualTotalsEnabled: false,
+  manualTotal: "",
+  manualBase21: "",
+  manualIva21: "",
+  manualBase10_5: "",
+  manualIva10_5: "",
+  manualExempt: "",
+};
+
+function includesInventoryService(services: string[]) {
+  return services.some((id) => decodeInventoryServiceId(Number(id)) != null);
 }
 
 const createEmptyInvoiceFormData = (): InvoiceFormData => ({
@@ -800,13 +814,7 @@ const createEmptyInvoiceFormData = (): InvoiceFormData => ({
   description10_5: [],
   descriptionNonComputable: [],
   invoiceDate: "",
-  manualTotalsEnabled: false,
-  manualTotal: "",
-  manualBase21: "",
-  manualIva21: "",
-  manualBase10_5: "",
-  manualIva10_5: "",
-  manualExempt: "",
+  ...emptyInvoiceAmounts,
   distributionMode: "percentage",
   distributionValues: [],
   paxDocTypes: [],
@@ -2523,6 +2531,27 @@ function GroupDetail() {
     [passengers],
   );
 
+  const passengerSelector = passengerSelectionOptions.length === 1 ? (
+    <p className="text-sm">Pasajero <strong>{passengerSelectionOptions[0].label}</strong></p>
+  ) : passengerSelectionOptions.length > 1 && (
+    <label className="flex w-full flex-col gap-1 text-sm font-medium sm:max-w-sm">
+      Pasajero
+      <select
+        value={activePassengerId ?? ""}
+        onChange={(event) => setActivePassengerId(Number(event.target.value))}
+        disabled={
+          loading || submitting || Boolean(collectReceiptAttempts.busyKey) ||
+          invoiceAttempt.submitting || creditNoteAttempt.submitting
+        }
+        className={FIELD_INPUT_CLASS}
+      >
+        {passengerSelectionOptions.map(({ id, label }) => (
+          <option key={id} value={id}>{label}</option>
+        ))}
+      </select>
+    </label>
+  );
+
   const handleToggleExpandedPassengerRow = useCallback(
     (passenger: PassengerItem) => {
       const passengerId = passenger.id_travel_group_passenger;
@@ -3230,6 +3259,16 @@ function GroupDetail() {
     key: keyof InvoiceFormData,
     value: InvoiceFormData[keyof InvoiceFormData],
   ) => {
+    if (key === "services" && Array.isArray(value)) {
+      const services = value.map(String);
+      setFinanceInvoiceFormData((prev) => ({
+        ...prev,
+        ...emptyInvoiceAmounts,
+        services,
+        manualTotalsEnabled: includesInventoryService(services),
+      }));
+      return;
+    }
     setFinanceInvoiceFormData((prev) => ({ ...prev, [key]: value }));
   };
 
@@ -3510,18 +3549,6 @@ function GroupDetail() {
       return;
     }
 
-    const exchangeRateInput = financeInvoiceFormData.exchangeRate?.trim();
-    const exchangeRate = exchangeRateInput
-      ? Number(exchangeRateInput.replace(",", "."))
-      : undefined;
-    if (
-      exchangeRate !== undefined &&
-      (!Number.isFinite(exchangeRate) || exchangeRate <= 0)
-    ) {
-      toast.error("Ingresá una cotización válida.");
-      return;
-    }
-
     const selectedServiceIds = financeInvoiceFormData.services
       .map((raw) => Number(raw))
       .filter((id) => Number.isFinite(id) && id > 0);
@@ -3540,6 +3567,20 @@ function GroupDetail() {
       (!selectedCurrencies.has("ARS") && !selectedCurrencies.has("USD"))
     ) {
       toast.error("Seleccioná servicios de una sola moneda en pesos o dólares.");
+      return;
+    }
+
+    const exchangeRateInput = selectedCurrencies.has("USD")
+      ? financeInvoiceFormData.exchangeRate?.trim()
+      : undefined;
+    const exchangeRate = exchangeRateInput
+      ? Number(exchangeRateInput.replace(",", "."))
+      : undefined;
+    if (
+      exchangeRate !== undefined &&
+      (!Number.isFinite(exchangeRate) || exchangeRate <= 0)
+    ) {
+      toast.error("Ingresá una cotización válida.");
       return;
     }
 
@@ -3819,7 +3860,7 @@ function GroupDetail() {
     sectionFilter === "FACTURACION" && financePermissions?.billing;
   const currentInvoiceOutcome = invoiceOutcomes[invoiceOutcomeKey];
   const financeDataMatchesPassenger = financeDataScope === invoiceOutcomeKey;
-  const showDepartureSelector = sortedDepartures.length > 0;
+  const singleDeparture = sortedDepartures.length === 1 ? sortedDepartures[0] : null;
   const showDepartureSection =
     !isSingleDepartureMode ||
     sortedDepartures.length === 0 ||
@@ -4389,6 +4430,10 @@ function GroupDetail() {
     const saleTotals = normalizePassengerSaleTotalsInput(
       expandedPassengerSaleDraft.saleTotals,
     );
+    if (expandedPassengerSaleDraft.useSaleTotalOverride && !Object.values(saleTotals).some(value=>Number(value)>0.01)) {
+      toast.error("Cargá un precio positivo o desactivá la venta total para usar los servicios asignados.");
+      return;
+    }
     try {
       setSubmitting(true);
       setError(null);
@@ -4893,8 +4938,15 @@ function GroupDetail() {
               ))}
             </div>
 
-            {showDepartureSelector ? (
+            {singleDeparture && (
+              <p className="min-w-0 text-sm">
+                <span className="font-medium">Salida</span>{" "}
+                {singleDeparture.name} · {formatDate(singleDeparture.departure_date)}
+              </p>
+            )}
+            {sortedDepartures.length > 1 && (
               <label className="relative flex w-fit items-center rounded-xl border border-sky-300/80 bg-sky-50/70 px-2.5 py-1 text-[11px] font-medium dark:border-sky-500/60 dark:bg-sky-900/20">
+                <span className="mr-2">Salida</span>
                 <select
                   aria-label="Salida activa de la grupal"
                   value={
@@ -4922,7 +4974,7 @@ function GroupDetail() {
                   ))}
                 </select>
               </label>
-            ) : null}
+            )}
           </div>
         </nav>
 
@@ -6254,13 +6306,14 @@ function GroupDetail() {
                   }}
                 />
               ) : null}
+              {passengerSelector}
               {passengers.length === 0 ? (
                 <p className={FLAT_NOTE_CLASS}>
                   Todavía no hay pasajeros vinculados para gestionar cobros.
                 </p>
               ) : !selectedCollectPassenger ? (
                 <p className={FLAT_NOTE_CLASS}>
-                  Seleccioná un pasajero activo en la tabla para continuar.
+                  Elegí un pasajero.
                 </p>
               ) : !selectedCollectClientId ? (
                 <p className={FLAT_NOTE_CLASS}>
@@ -6274,32 +6327,6 @@ function GroupDetail() {
                 </p>
               ) : (
                 <div className="flex flex-col gap-5">
-                  <div className="w-fit rounded-2xl border border-emerald-300/80 bg-emerald-50/30 px-3 py-2 text-xs text-emerald-700 dark:border-emerald-500/70 dark:bg-emerald-900/20 dark:text-emerald-300">
-                    <label className="flex flex-wrap items-center gap-2">
-                      <span className="font-medium">Pasajero activo:</span>
-                      <select
-                        value={
-                          selectedCollectPassenger.id_travel_group_passenger
-                        }
-                        onChange={(e) => {
-                          const nextId = Number(e.target.value);
-                          if (!Number.isFinite(nextId) || nextId <= 0) return;
-                          setActivePassengerId(nextId);
-                        }}
-                        className="min-w-[220px] rounded-xl border border-emerald-300/80 bg-white/90 px-2 py-1 text-xs font-semibold text-emerald-900 outline-none transition focus:border-emerald-500 dark:border-emerald-500/60 dark:bg-emerald-950/30 dark:text-emerald-100"
-                      >
-                        {passengerSelectionOptions.map((option) => (
-                          <option
-                            key={`collect-passenger-active-${option.id}`}
-                            value={option.id}
-                          >
-                            {option.label}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  </div>
-
                   {collectLoadingError ? (
                     <p className={FLAT_WARN_CLASS}>{collectLoadingError}</p>
                   ) : null}
@@ -6368,6 +6395,9 @@ function GroupDetail() {
                             selectedCollectPassenger.id_travel_group_passenger
                           }
                           requireServiceSelection={false}
+                          passengerSaleTotals={selectedCollectPassenger.use_sale_total_override
+                            ? selectedCollectPassenger.sale_totals : undefined}
+                          assignedInventoryIds={selectedCollectPassenger.assigned_inventory_ids}
                           editingReceiptId={
                             editingCollectReceipt?.id_receipt ?? null
                           }
@@ -6689,6 +6719,7 @@ function GroupDetail() {
         {showFacturacionPanel ? (
           <section id="panel-facturacion" className="">
             <div className="mt-4 space-y-4">
+              {passengerSelector}
               {group && (
                 <a
                   href={`/invoices?${new URLSearchParams({
@@ -6782,8 +6813,7 @@ function GroupDetail() {
                 </p>
               ) : !selectedFinancePassenger ? (
                 <p className={FLAT_NOTE_CLASS}>
-                  Seleccioná un pasajero activo en la tabla para ver
-                  facturación.
+                  Elegí un pasajero.
                 </p>
               ) : !selectedFinanceScope ? (
                 <p className={FLAT_NOTE_CLASS}>
@@ -6797,15 +6827,6 @@ function GroupDetail() {
                 </p>
               ) : (
                 <div className="space-y-5">
-                  <div className="w-fit rounded-2xl border border-emerald-300/80 bg-emerald-50/30 px-3 py-2 text-xs text-emerald-700 dark:border-emerald-500/70 dark:bg-emerald-900/20 dark:text-emerald-300">
-                    Pasajero activo:{" "}
-                    <span className="font-semibold text-emerald-900 dark:text-emerald-100">
-                      {selectedFinancePassenger.client
-                        ? `${selectedFinancePassenger.client.first_name} ${selectedFinancePassenger.client.last_name}`
-                        : `Cliente ${selectedFinancePassenger.client_id ?? "-"}`}
-                    </span>
-                  </div>
-
                   {financeLoadingError ? (
                     <p className={FLAT_WARN_CLASS}>{financeLoadingError}</p>
                   ) : null}
@@ -6827,9 +6848,8 @@ function GroupDetail() {
                             collapsible
                             fiscalAction
                             lockClientSelection={true}
-                            requireManualTotals={financeInvoiceFormData.services.some(
-                              (id) =>
-                                decodeInventoryServiceId(Number(id)) != null,
+                            requireManualTotals={includesInventoryService(
+                              financeInvoiceFormData.services,
                             )}
                             lockedClientLabel={
                               selectedFinancePassenger.client
@@ -7015,29 +7035,7 @@ function GroupDetail() {
               </div>
             </div>
 
-            <div className="w-fit rounded-2xl border border-emerald-300/80 bg-emerald-50/40 px-3 py-2 text-xs text-emerald-700 dark:border-emerald-500/70 dark:bg-emerald-900/20 dark:text-emerald-300">
-              <label className="flex flex-wrap items-center gap-2">
-                <span className="font-medium">Pasajero activo:</span>
-                <select
-                  value={activePassengerId ?? ""}
-                  onChange={(e) => {
-                    const nextId = Number(e.target.value);
-                    if (!Number.isFinite(nextId) || nextId <= 0) return;
-                    setActivePassengerId(nextId);
-                  }}
-                  className="min-w-[220px] rounded-xl border border-emerald-300/80 bg-white/90 px-2 py-1 text-xs font-semibold text-emerald-900 outline-none transition focus:border-emerald-500 dark:border-emerald-500/60 dark:bg-emerald-950/30 dark:text-emerald-100"
-                >
-                  {passengerSelectionOptions.map((option) => (
-                    <option
-                      key={`passenger-active-${option.id}`}
-                      value={option.id}
-                    >
-                      {option.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
+            {passengerSelector}
 
             <div className="mt-3 flex w-full flex-col gap-3 sm:flex-row sm:items-center">
               <div className="flex w-full items-center gap-2 rounded-2xl border border-sky-300/70 bg-white px-4 py-1 text-slate-900 shadow-sm shadow-slate-900/10 backdrop-blur dark:border-sky-600/30 dark:bg-sky-950/10 dark:text-slate-100">

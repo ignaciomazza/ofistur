@@ -1,7 +1,4 @@
-import {
-  normalizeCurrencyCode,
-  toAmountNumber,
-} from "@/lib/groups/financeShared";
+import { normalizeCurrencyCode, toAmountNumber } from "@/lib/groups/currency";
 
 const DEBT_TOLERANCE = 0.01;
 
@@ -92,9 +89,7 @@ function paidByCurrencyForReceipt(
     base_amount:
       "base_amount" in receipt ? receipt.base_amount : receipt.baseAmount,
     base_currency:
-      "base_currency" in receipt
-        ? receipt.base_currency
-        : receipt.baseCurrency,
+      "base_currency" in receipt ? receipt.base_currency : receipt.baseCurrency,
     payments: receipt.payments,
   });
   return out;
@@ -203,20 +198,14 @@ export function addGroupReceiptToPaidByCurrency(
       (sum, line) => sum + Math.max(0, line.fee_amount),
       0,
     );
-    const feeRemainder = round2(feeValue - lineFeeTotal);
+    const feeRemainder =
+      receipt.payment_fee_amount == null ? 0 : round2(feeValue - lineFeeTotal);
     const feeInBase =
-      (paymentLines.length > 0
-        ? paymentLines.reduce((sum, line) => {
-            if (line.payment_currency !== baseCurrency) return sum;
-            return sum + Math.max(0, line.fee_amount);
-          }, 0)
-        : amountCurrency === baseCurrency
-          ? feeValue
-          : 0) +
-      (Math.abs(feeRemainder) > DEBT_TOLERANCE &&
-      amountCurrency === baseCurrency
-        ? feeRemainder
-        : 0);
+      paymentLines.reduce(
+        (sum, line) =>
+          line.payment_currency === baseCurrency ? sum + line.fee_amount : sum,
+        0,
+      ) + (amountCurrency === baseCurrency ? feeRemainder : 0);
     addToCurrency(target, baseCurrency, round2(baseValue + feeInBase));
     return;
   }
@@ -230,7 +219,8 @@ export function addGroupReceiptToPaidByCurrency(
       );
       addToCurrency(target, line.payment_currency, credited);
     }
-    const feeRemainder = round2(feeValue - lineFeeTotal);
+    const feeRemainder =
+      receipt.payment_fee_amount == null ? 0 : round2(feeValue - lineFeeTotal);
     if (Math.abs(feeRemainder) > DEBT_TOLERANCE) {
       addToCurrency(target, amountCurrency, feeRemainder);
     }
@@ -262,7 +252,7 @@ function serviceTotal(service: GroupReceiptDebtService): number {
   return round2(Math.max(0, sale + Math.max(0, cardInterest)));
 }
 
-function buildSalesByCurrency(args: {
+export function buildGroupSalesByCurrency(args: {
   selectedServiceIds: number[];
   servicesById: Map<number, GroupReceiptDebtService>;
 }): Record<string, number> {
@@ -380,7 +370,7 @@ export function validateGroupReceiptDebt(args: {
 
   const salesByCurrency = hasSaleOverride
     ? overriddenSalesByCurrency
-    : buildSalesByCurrency({
+    : buildGroupSalesByCurrency({
         selectedServiceIds: normalizedDebtServiceIds,
         servicesById,
       });
@@ -423,6 +413,22 @@ export function validateGroupReceiptDebt(args: {
       status: 400,
       code: "GROUP_FINANCE_BASE_CURRENCY_MISMATCH",
       message: "La moneda base debe coincidir con la moneda del servicio.",
+    };
+  }
+
+  // La referencia de un servicio no puede cancelar otra moneda del pasajero.
+  // Un precio pactado por pasajero sí puede diferir de la moneda de inventario.
+  if (
+    !hasSaleOverride &&
+    selectedCurrencies.size === 1 &&
+    !selectedCurrencies.has(hasBaseConversion ? baseCurrency! : amountCurrency)
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      code: "GROUP_FINANCE_BASE_CURRENCY_MISMATCH",
+      message:
+        "Seleccioná el servicio de la moneda a cancelar o ingresá la conversión.",
     };
   }
 

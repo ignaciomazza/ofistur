@@ -1,3 +1,9 @@
+import { receiptCreditProjection } from "@/lib/receipts/excess";
+import {
+  distributeTotal,
+  reconcileCustomer,
+} from "@/utils/receipts/serviceScope";
+import { receiptCustomerAmounts } from "@/utils/receipts/paidByCurrency";
 import type { NextApiRequest, NextApiResponse } from "next";
 import prisma, { Prisma } from "@/lib/prisma";
 import { resolveAuth } from "@/lib/auth";
@@ -147,11 +153,6 @@ function safeNumber(v: unknown): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
-function toNum(value: unknown): number {
-  const n = Number(value);
-  return Number.isFinite(n) ? n : 0;
-}
-
 function normalizeCurrency(value: unknown): string {
   return String(value || "ARS")
     .trim()
@@ -168,17 +169,6 @@ function addMoney(target: MoneyMap, currency: string, amount: number): void {
 function addMoneyMaps(target: MoneyMap, source: MoneyMap): void {
   Object.entries(source).forEach(([currency, amount]) => {
     addMoney(target, currency, amount);
-  });
-}
-
-function addScaledMoneyMap(
-  target: MoneyMap,
-  source: MoneyMap,
-  factor: number,
-): void {
-  if (!Number.isFinite(factor) || factor <= 0) return;
-  Object.entries(source).forEach(([currency, amount]) => {
-    addMoney(target, currency, amount * factor);
   });
 }
 
@@ -409,86 +399,6 @@ async function getLeaderScope(
   return { teamIds, userIds: Array.from(userIds), membersByTeam };
 }
 
-function parseSaleTotalsFromJson(input: Prisma.JsonValue | null): MoneyMap {
-  if (!input || typeof input !== "object" || Array.isArray(input)) return {};
-  const out: MoneyMap = {};
-  Object.entries(input as Record<string, unknown>).forEach(([key, value]) => {
-    const amount = toNum(value);
-    if (!Number.isFinite(amount) || amount === 0) return;
-    addMoney(out, key, amount);
-  });
-  return out;
-}
-
-function computeSaleByCurrency(booking: {
-  sale_totals: Prisma.JsonValue | null;
-  services: Array<{
-    sale_price: number;
-    currency: string;
-    card_interest: number | null;
-    taxableCardInterest: number | null;
-    vatOnCardInterest: number | null;
-  }>;
-}): MoneyMap {
-  const fromTotals = parseSaleTotalsFromJson(booking.sale_totals);
-  if (Object.keys(fromTotals).length > 0) return fromTotals;
-
-  const out: MoneyMap = {};
-  booking.services.forEach((service) => {
-    const splitInterest =
-      toNum(service.taxableCardInterest) + toNum(service.vatOnCardInterest);
-    const interest =
-      splitInterest > 0 ? splitInterest : toNum(service.card_interest);
-    addMoney(out, service.currency, toNum(service.sale_price) + interest);
-  });
-  return out;
-}
-
-function computeReceiptsByCurrency(
-  receipts: Array<{
-    amount: number;
-    amount_currency: string;
-    base_amount: Prisma.Decimal | null;
-    base_currency: string | null;
-    payment_fee_amount: Prisma.Decimal | null;
-  }>,
-): MoneyMap {
-  const out: MoneyMap = {};
-
-  receipts.forEach((receipt) => {
-    const baseCur = receipt.base_currency
-      ? normalizeCurrency(receipt.base_currency)
-      : null;
-    const baseVal = toNum(receipt.base_amount);
-
-    const amountCur = receipt.amount_currency
-      ? normalizeCurrency(receipt.amount_currency)
-      : null;
-    const amountVal = toNum(receipt.amount);
-
-    const feeVal = toNum(receipt.payment_fee_amount);
-    const feeCur = amountCur ?? baseCur;
-
-    if (baseCur) {
-      const val = baseVal + (feeCur === baseCur ? feeVal : 0);
-      if (val) addMoney(out, baseCur, val);
-      return;
-    }
-
-    if (amountCur) {
-      const val = amountVal + (feeCur === amountCur ? feeVal : 0);
-      if (val) addMoney(out, amountCur, val);
-      return;
-    }
-
-    if (feeCur && feeVal) {
-      addMoney(out, feeCur, feeVal);
-    }
-  });
-
-  return out;
-}
-
 function makeEmptyBookingSummary(): PanelBookingSummary {
   return {
     bookings_total: 0,
@@ -587,7 +497,16 @@ async function buildRowsForClients(
   if (clients.length === 0) return [];
 
   const clientIds = clients.map((client) => client.id_client);
-  const clientIdSet = new Set(clientIds);
+  const config =
+    origin === "groups"
+      ? null
+      : await prisma.serviceCalcConfig.findUnique({
+          where: { id_agency },
+          select: {
+            use_booking_sale_total: true,
+            billing_breakdown_mode: true,
+          },
+        });
 
   const bookingWhere: Prisma.BookingWhereInput = {
     id_agency,
@@ -619,11 +538,13 @@ async function buildRowsForClients(
             return_date: true,
             titular_id: true,
             sale_totals: true,
+            use_booking_sale_total_override: true,
             clients: {
               select: { id_client: true },
             },
             services: {
               select: {
+                id_service: true,
                 sale_price: true,
                 currency: true,
                 card_interest: true,
@@ -633,18 +554,41 @@ async function buildRowsForClients(
             },
             Receipt: {
               select: {
+                id_receipt: true,
                 amount: true,
                 amount_currency: true,
                 base_amount: true,
                 base_currency: true,
                 payment_fee_amount: true,
                 clientIds: true,
+                serviceIds: true,
+                payments: {
+                  select: {
+                    amount: true,
+                    payment_currency: true,
+                    fee_amount: true,
+                  },
+                },
+                service_allocations: {
+                  select: {
+                    service_id: true,
+                    amount_service: true,
+                    service_currency: true,
+                    amount_payment: true,
+                    payment_currency: true,
+                  },
+                },
               },
             },
           },
           orderBy: { creation_date: "desc" },
         });
 
+  const project = await receiptCreditProjection(
+    prisma,
+    id_agency,
+    bookings.flatMap((b) => b.Receipt),
+  );
   const summaryByClientId = new Map<number, PanelBookingSummary>();
   clientIds.forEach((id) =>
     summaryByClientId.set(id, makeEmptyBookingSummary()),
@@ -653,7 +597,17 @@ async function buildRowsForClients(
   const todayKey = todayDateKeyInBuenosAires();
 
   bookings.forEach((booking) => {
-    const sale = computeSaleByCurrency(booking);
+    const bookingSaleMode =
+      booking.use_booking_sale_total_override ??
+      config?.use_booking_sale_total ??
+      !booking.services.length;
+    const { sales: sale } = reconcileCustomer({
+      services: booking.services,
+      receipts: [],
+      bookingSaleMode,
+      bookingSaleTotals: booking.sale_totals,
+      manual: config?.billing_breakdown_mode === "manual",
+    });
 
     const creationKey = toDateKeyInBuenosAiresLegacySafe(booking.creation_date);
     const departureKey = toDateKeyInBuenosAiresLegacySafe(
@@ -666,12 +620,9 @@ async function buildRowsForClients(
       role: "TITULAR" | "ACOMPANANTE";
     }> = [];
 
-    if (clientIdSet.has(booking.titular_id)) {
-      participants.push({ id_client: booking.titular_id, role: "TITULAR" });
-    }
-
+    // El reparto se calcula antes del filtro de búsqueda, rol o página.
+    participants.push({ id_client: booking.titular_id, role: "TITULAR" });
     booking.clients.forEach((clientRef) => {
-      if (!clientIdSet.has(clientRef.id_client)) return;
       if (clientRef.id_client === booking.titular_id) return;
       participants.push({
         id_client: clientRef.id_client,
@@ -697,7 +648,10 @@ async function buildRowsForClients(
     }
 
     booking.Receipt.forEach((receipt) => {
-      const receiptAmounts = computeReceiptsByCurrency([receipt]);
+      const receiptAmounts = receiptCustomerAmounts(
+        project(receipt),
+        !bookingSaleMode,
+      );
       const explicitTargets = normalizeReceiptClientIds(
         receipt.clientIds,
       ).filter((id) => participantIdSet.has(id));
@@ -709,12 +663,16 @@ async function buildRowsForClients(
             : [];
       if (targetIds.length === 0) return;
 
-      const share = 1 / targetIds.length;
-      targetIds.forEach((targetId) => {
-        const current = receivedByParticipant.get(targetId);
-        if (!current) return;
-        addScaledMoneyMap(current, receiptAmounts, share);
-      });
+      const ids = [...new Set(targetIds)].sort((a, b) => a - b);
+      for (const [currency, total] of Object.entries(receiptAmounts)) {
+        const amounts = distributeTotal(
+          total,
+          ids.map(() => 1),
+        );
+        ids.forEach((id, i) =>
+          addMoney(receivedByParticipant.get(id)!, currency, amounts[i]),
+        );
+      }
     });
 
     participants.forEach((participant) => {

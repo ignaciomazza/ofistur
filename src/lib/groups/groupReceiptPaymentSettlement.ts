@@ -37,7 +37,7 @@ export function buildGroupReceiptSettlementBuckets(args: {
     service_refs: [],
     amount: args.amount,
     amount_currency: normalizeCurrencyCode(args.amountCurrency || "ARS"),
-    payment_fee_amount: args.paymentFeeAmount ?? 0,
+    payment_fee_amount: args.paymentFeeAmount,
     base_amount: args.baseAmount ?? null,
     base_currency: args.baseCurrency ?? null,
     payments: args.payments,

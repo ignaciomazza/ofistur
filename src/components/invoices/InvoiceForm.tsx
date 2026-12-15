@@ -20,12 +20,14 @@ import { formatMoneyInput, shouldPreferDotDecimal } from "@/utils/moneyInput";
 const Section = ({
   title,
   desc,
+  visible = true,
   children,
 }: {
   title: string;
   desc?: string;
+  visible?: boolean;
   children: ReactNode;
-}) => (
+}) => visible ? (
   <section className="rounded-2xl border border-white/10 bg-white/10 p-4">
     <div className="mb-3">
       <h3 className="text-base font-semibold tracking-tight text-sky-950 dark:text-white">
@@ -39,7 +41,7 @@ const Section = ({
     </div>
     <div className="grid grid-cols-1 gap-4 md:grid-cols-2">{children}</div>
   </section>
-);
+) : null;
 
 const Field = ({
   id,
@@ -307,6 +309,22 @@ export type InvoiceCustomItemForm = {
 
 export type InvoiceDistributionMode = "percentage" | "amount";
 
+function invoiceItemFromService(svc: Service): InvoiceCustomItemForm {
+  return {
+    id: `svc-${svc.id_service}`,
+    description:
+      svc.description ||
+      `${svc.type}${svc.destination ? ` · ${svc.destination}` : ""}`,
+    taxCategory:
+      (svc?.vatOnCommission21 ?? 0) > 0
+        ? "21"
+        : (svc?.vatOnCommission10_5 ?? 0) > 0
+          ? "10_5"
+          : "EXEMPT",
+    amount: "",
+  };
+}
+
 export type InvoiceFormData = {
   tipoFactura: string;
   clientIds: string[]; // ids de pasajeros como string
@@ -461,34 +479,10 @@ export default function InvoiceForm({
   };
 
   /* ========= Servicios (picker múltiple) ========= */
-  const [selectedServiceIds, setSelectedServiceIds] = useState<number[]>(
-    () =>
-      formData.services
-        ?.map((s) => parseInt(s, 10))
-        .filter((n) => Number.isFinite(n)) || [],
+  const selectedServiceIds = useMemo(
+    () => (formData.services || []).map(Number).filter(Number.isFinite),
+    [formData.services],
   );
-
-  // Reflejar cambios externos de formData.services en el estado local
-  useEffect(() => {
-    const nums =
-      formData.services
-        ?.map((s) => parseInt(s, 10))
-        .filter((n) => Number.isFinite(n)) || [];
-    setSelectedServiceIds((prev) =>
-      prev.length === nums.length && prev.every((v, i) => v === nums[i])
-        ? prev
-        : nums,
-    );
-  }, [formData.services]);
-
-  // Sincronizar estado local -> formData (post-render, con guardas)
-  useEffect(() => {
-    const next = selectedServiceIds.map(String);
-    const curr = formData.services || [];
-    if (!arraysEqual(next, curr)) {
-      updateFormData("services", next);
-    }
-  }, [selectedServiceIds, formData.services, updateFormData]);
 
   const selectedServices = useMemo(
     () =>
@@ -499,11 +493,22 @@ export default function InvoiceForm({
   );
 
   const toggleService = (svc: Service) => {
-    setSelectedServiceIds((prev) =>
-      prev.includes(svc.id_service)
-        ? prev.filter((id) => id !== svc.id_service)
-        : [...prev, svc.id_service],
+    const id = String(svc.id_service);
+    const selected = selectedServiceIds.includes(svc.id_service);
+    const services = formData.services || [];
+    updateFormData(
+      "services",
+      selected ? services.filter((value) => Number(value) !== svc.id_service) : [...services, id],
     );
+    if (fiscalAction) {
+      const items = formData.customItems || [];
+      updateFormData(
+        "customItems",
+        selected
+          ? items.filter((item) => item.id !== `svc-${id}`)
+          : [...items, invoiceItemFromService(svc)],
+      );
+    }
   };
 
   const [lookupStatus, setLookupStatus] = useState<
@@ -834,19 +839,7 @@ export default function InvoiceForm({
       return;
     }
     if (itemsSeededRef.current || selectedServices.length === 0) return;
-    const defaults: InvoiceCustomItemForm[] = selectedServices.map((svc) => ({
-      id: `svc-${svc.id_service}`,
-      description:
-        svc.description ||
-        `${svc.type}${svc.destination ? ` · ${svc.destination}` : ""}`,
-      taxCategory:
-        (svc?.vatOnCommission21 ?? 0) > 0
-          ? "21"
-          : (svc?.vatOnCommission10_5 ?? 0) > 0
-            ? "10_5"
-            : "EXEMPT",
-      amount: "",
-    }));
+    const defaults = selectedServices.map(invoiceItemFromService);
     itemsSeededRef.current = true;
     updateFormData("customItems", defaults);
   }, [customItems.length, selectedServices, updateFormData]);
@@ -916,18 +909,10 @@ export default function InvoiceForm({
   const hasMultipleCurrencies = selectedCurrencies.size > 1;
   const invalidGroupCurrency = fiscalAction && (hasMultipleCurrencies ||
     [...selectedCurrencies].some((currency) => currency !== "ARS" && currency !== "USD"));
+  const groupServicesReady = selectedServices.length > 0 && !invalidGroupCurrency;
+  const showInvoiceDetails = !fiscalAction || groupServicesReady;
   const manualEnabled = formData.manualTotalsEnabled;
   const manualToggleDisabled = hasMultipleCurrencies;
-
-  useEffect(() => {
-    if (requireManualTotals && !manualToggleDisabled && !manualEnabled)
-      updateFormData("manualTotalsEnabled", true);
-  }, [
-    requireManualTotals,
-    manualToggleDisabled,
-    manualEnabled,
-    updateFormData,
-  ]);
 
   useEffect(() => {
     if (manualEnabled && manualToggleDisabled) {
@@ -969,6 +954,7 @@ export default function InvoiceForm({
     return computeManualTotals(manualTotalsDraft);
   }, [manualEnabled, manualInputTouched, manualTotalsDraft]);
 
+  const groupAmountsReady = !manualEnabled || manualValidation?.ok === true;
   const manualValidationError = useMemo(() => {
     if (!manualValidation || manualValidation.ok) return null;
     return manualValidation.error;
@@ -1000,7 +986,9 @@ export default function InvoiceForm({
     };
   }, [manualTotalsDraft]);
 
-  const manualCurrency = selectedServices[0]?.currency || "ARS";
+  const manualCurrency = fiscalAction
+    ? normalizeCurrencyCode(selectedServices[0]?.currency)
+    : selectedServices[0]?.currency || "ARS";
   const manualFormatter = useMemo(
     () =>
       new Intl.NumberFormat("es-AR", {
@@ -1027,8 +1015,17 @@ export default function InvoiceForm({
           preferDotDecimal: shouldPreferDotDecimal(e),
         });
         updateFormData(field, formatted);
+        if (requireManualTotals && (field === "manualBase21" || field === "manualBase10_5")) {
+          const standardRate = field === "manualBase21";
+          const base = parseAmountInput(formatted);
+          const vat = base == null ? "" : (base * (standardRate ? 0.21 : 0.105)).toFixed(2);
+          updateFormData(
+            standardRate ? "manualIva21" : "manualIva10_5",
+            formatMoneyInput(vat, manualCurrency),
+          );
+        }
       },
-    [manualCurrency, updateFormData],
+    [manualCurrency, requireManualTotals, updateFormData],
   );
 
   const selectedClientEntries = useMemo(
@@ -1377,8 +1374,6 @@ export default function InvoiceForm({
   const afipPreviewError = useMemo(() => {
     if (invalidGroupCurrency)
       return "Seleccioná servicios de una sola moneda en pesos o dólares.";
-    if (requireManualTotals && hasMultipleCurrencies)
-      return "Seleccioná servicios de una sola moneda y completá su desglose fiscal antes de emitir.";
     if (selectedServices.length === 0) {
       return "Seleccioná al menos un servicio para previsualizar la emisión.";
     }
@@ -1391,8 +1386,6 @@ export default function InvoiceForm({
     return null;
   }, [
     invalidGroupCurrency,
-    requireManualTotals,
-    hasMultipleCurrencies,
     selectedServices.length,
     manualEnabled,
     manualInputTouched,
@@ -1664,21 +1657,30 @@ export default function InvoiceForm({
   };
 
   const regenerateItemsFromServices = () => {
-    const defaults: InvoiceCustomItemForm[] = selectedServices.map((svc) => ({
-      id: `svc-${svc.id_service}`,
-      description:
-        svc.description ||
-        `${svc.type}${svc.destination ? ` · ${svc.destination}` : ""}`,
-      taxCategory:
-        (svc?.vatOnCommission21 ?? 0) > 0
-          ? "21"
-          : (svc?.vatOnCommission10_5 ?? 0) > 0
-            ? "10_5"
-            : "EXEMPT",
-      amount: "",
-    }));
+    const defaults = selectedServices.map(invoiceItemFromService);
     setCustomItems(defaults);
   };
+
+  const taxFields = ([
+    ["manualBase21", "Base gravada 21%"],
+    ["manualIva21", "IVA 21%"],
+    ["manualBase10_5", "Base gravada 10,5%"],
+    ["manualIva10_5", "IVA 10,5%"],
+    ["manualExempt", "Exento / No computable"],
+  ] as const).map(([field, label]) => (
+    <Field key={field} id={field} label={label}>
+      <input
+        id={field}
+        name={field}
+        type="text"
+        inputMode="decimal"
+        value={formData[field]}
+        onChange={handleManualMoneyChange(field)}
+        placeholder="0,00"
+        className={inputBase}
+      />
+    </Field>
+  ));
 
   return (
     <motion.div
@@ -1803,6 +1805,7 @@ export default function InvoiceForm({
                 );
                 return;
               }
+              if (fiscalAction && (!groupServicesReady || !groupAmountsReady)) return;
               if (selectedClientsCount > 1 && !distributionValidation.ok) {
                 toast.error(distributionValidation.error);
                 return;
@@ -2273,12 +2276,12 @@ export default function InvoiceForm({
 
             <Section
               title="Servicios"
-              desc="Seleccioná los servicios de la reserva."
+              desc={fiscalAction ? undefined : "Seleccioná los servicios de la reserva."}
             >
               <div className="md:col-span-2">
                 {availableServices.length === 0 ? (
                   <div className="rounded-2xl border border-white/10 bg-white/10 p-3 text-sm opacity-80">
-                    Esta reserva no tiene servicios cargados.
+                    {fiscalAction ? "Este pasajero no tiene servicios para facturar." : "Esta reserva no tiene servicios cargados."}
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
@@ -2290,6 +2293,7 @@ export default function InvoiceForm({
                         <button
                           type="button"
                           key={svc.id_service}
+                          aria-pressed={isActive}
                           onClick={() => toggleService(svc)}
                           className={`rounded-2xl border p-3 text-left transition-all ${
                             isActive
@@ -2331,7 +2335,11 @@ export default function InvoiceForm({
                     })}
                   </div>
                 )}
-                {selectedServices.length > 0 ? (
+                {invalidGroupCurrency ? (
+                  <p role="alert" className="mt-2 text-sm text-amber-700">
+                    Elegí servicios de una sola moneda, ARS o USD.
+                  </p>
+                ) : fiscalAction ? null : selectedServices.length > 0 ? (
                   <div className="ml-1 mt-2 text-xs text-sky-950/70 dark:text-white/70">
                     Seleccionados:{" "}
                     {selectedServices
@@ -2346,9 +2354,28 @@ export default function InvoiceForm({
               </div>
             </Section>
 
+            {requireManualTotals && groupServicesReady && (
+              <Section title="Desglose fiscal">
+                <div className="text-sm md:col-span-2">
+                  Venta seleccionada <strong>{manualFormatter.format(selectedServicesTotal)}</strong>
+                </div>
+                {taxFields}
+                <div className="flex items-end justify-between gap-2 border-t border-sky-200/60 pt-3 text-sm font-semibold md:col-span-2">
+                  <span>Total a facturar</span>
+                  <output aria-label="Total a facturar" className="tabular-nums">
+                    {manualFormatter.format(manualPreview.total)}
+                  </output>
+                </div>
+                {manualValidationError && (
+                  <p role="alert" className="text-sm text-rose-700 md:col-span-2">{manualValidationError}</p>
+                )}
+              </Section>
+            )}
+
             <Section
+              visible={showInvoiceDetails}
               title="Ítems de factura"
-              desc="Definí acá todas las descripciones y montos visibles en el PDF. Si un ítem no tiene monto, no se muestra."
+              desc={fiscalAction ? undefined : "Definí acá todas las descripciones y montos visibles en el PDF. Si un ítem no tiene monto, no se muestra."}
             >
               <div className="space-y-3 md:col-span-2">
                 <div className="flex flex-wrap items-center gap-2">
@@ -2375,11 +2402,11 @@ export default function InvoiceForm({
                   </div>
                 ) : (
                   <div className="space-y-2">
-                    <p className="text-[11px] text-sky-950/70 dark:text-white/70">
-                      {requireManualTotals
-                        ? "Completá los importes manuales con el desglose fiscal del servicio."
-                        : "El tratamiento fiscal se determina automáticamente al emitir."}
-                    </p>
+                    {!fiscalAction && (
+                      <p className="text-[11px] text-sky-950/70 dark:text-white/70">
+                        El tratamiento fiscal se determina automáticamente al emitir.
+                      </p>
+                    )}
                     {(customItems || []).map((item) => (
                       <div
                         key={item.id}
@@ -2427,31 +2454,30 @@ export default function InvoiceForm({
                   </div>
                 )}
 
-                <div className="rounded-2xl border border-white/10 bg-white/5 p-3 text-xs text-sky-950/70 dark:text-white/70">
-                  <p className="font-medium">Detalle de reserva seleccionado</p>
-                  {selectedServices.length === 0 ? (
-                    <p className="mt-1">No hay servicios seleccionados.</p>
-                  ) : (
-                    <ul className="mt-2 space-y-1">
-                      {selectedServices.map((svc) => (
-                        <li key={`reservation-detail-${svc.id_service}`}>
-                          N° {svc.agency_service_id ?? svc.id_service} ·{" "}
-                          {svc.type} · {svc.description || "Sin descripción"}
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
+                {!fiscalAction && (
+                  <div className="rounded-2xl border border-white/10 bg-white/5 p-3 text-xs text-sky-950/70 dark:text-white/70">
+                    <p className="font-medium">Detalle de reserva seleccionado</p>
+                    {selectedServices.length === 0 ? (
+                      <p className="mt-1">No hay servicios seleccionados.</p>
+                    ) : (
+                      <ul className="mt-2 space-y-1">
+                        {selectedServices.map((svc) => (
+                          <li key={`reservation-detail-${svc.id_service}`}>
+                            N° {svc.agency_service_id ?? svc.id_service} ·{" "}
+                            {svc.type} · {svc.description || "Sin descripción"}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
               </div>
             </Section>
 
             <Section
+              visible={!requireManualTotals && showInvoiceDetails}
               title="Importes manuales"
-              desc={
-                requireManualTotals
-                  ? "Completá el desglose fiscal de los servicios seleccionados antes de emitir."
-                  : "Opcional: sobrescribe el desglose automático de los servicios."
-              }
+              desc="Opcional: sobrescribe el desglose automático de los servicios."
             >
               <div className="flex flex-wrap items-center justify-between gap-3 md:col-span-2">
                 <div className="text-sm font-medium">
@@ -2462,7 +2488,8 @@ export default function InvoiceForm({
                   onClick={() =>
                     updateFormData("manualTotalsEnabled", !manualEnabled)
                   }
-                  disabled={manualToggleDisabled || requireManualTotals}
+                  disabled={manualToggleDisabled}
+                  aria-pressed={manualEnabled}
                   className={`rounded-full border px-4 py-1 text-xs font-medium transition ${
                     manualToggleDisabled
                       ? "cursor-not-allowed border-white/20 bg-white/10 text-sky-950/40 dark:text-white/40"
@@ -2494,70 +2521,7 @@ export default function InvoiceForm({
                     />
                   </Field>
 
-                  <Field id="manualBase21" label="Base gravada 21%">
-                    <input
-                      id="manualBase21"
-                      name="manualBase21"
-                      type="text"
-                      inputMode="decimal"
-                      value={formData.manualBase21}
-                      onChange={handleManualMoneyChange("manualBase21")}
-                      placeholder="0.00"
-                      className={inputBase}
-                    />
-                  </Field>
-
-                  <Field id="manualIva21" label="IVA 21%">
-                    <input
-                      id="manualIva21"
-                      name="manualIva21"
-                      type="text"
-                      inputMode="decimal"
-                      value={formData.manualIva21}
-                      onChange={handleManualMoneyChange("manualIva21")}
-                      placeholder="0.00"
-                      className={inputBase}
-                    />
-                  </Field>
-
-                  <Field id="manualBase10_5" label="Base gravada 10,5%">
-                    <input
-                      id="manualBase10_5"
-                      name="manualBase10_5"
-                      type="text"
-                      inputMode="decimal"
-                      value={formData.manualBase10_5}
-                      onChange={handleManualMoneyChange("manualBase10_5")}
-                      placeholder="0.00"
-                      className={inputBase}
-                    />
-                  </Field>
-
-                  <Field id="manualIva10_5" label="IVA 10,5%">
-                    <input
-                      id="manualIva10_5"
-                      name="manualIva10_5"
-                      type="text"
-                      inputMode="decimal"
-                      value={formData.manualIva10_5}
-                      onChange={handleManualMoneyChange("manualIva10_5")}
-                      placeholder="0.00"
-                      className={inputBase}
-                    />
-                  </Field>
-
-                  <Field id="manualExempt" label="Exento / No computable">
-                    <input
-                      id="manualExempt"
-                      name="manualExempt"
-                      type="text"
-                      inputMode="decimal"
-                      value={formData.manualExempt}
-                      onChange={handleManualMoneyChange("manualExempt")}
-                      placeholder="0.00"
-                      className={inputBase}
-                    />
-                  </Field>
+                  {taxFields}
 
                   <div className="rounded-2xl border border-white/10 bg-white/5 p-3 text-xs text-sky-950/70 dark:text-white/70 md:col-span-2">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2622,6 +2586,7 @@ export default function InvoiceForm({
             </Section>
 
             <Section
+              visible={!fiscalAction || (groupServicesReady && selectedCurrencies.has("USD"))}
               title="Cotización"
               desc="Completá solo si la factura se emite en USD."
             >
@@ -2655,6 +2620,7 @@ export default function InvoiceForm({
             </Section>
 
             <Section
+              visible={!fiscalAction || (groupServicesReady && groupAmountsReady)}
               title="Previsualización de emisión AFIP"
               desc="Resumen previo de lo que se enviará al emitir."
             >
@@ -2882,12 +2848,10 @@ export default function InvoiceForm({
                 type="submit"
                 disabled={
                   isSubmitting ||
-                  invalidGroupCurrency ||
-                  (requireManualTotals &&
-                    (manualToggleDisabled || !manualEnabled))
+                  (fiscalAction && (!groupServicesReady || !groupAmountsReady))
                 }
                 aria-busy={isSubmitting}
-                className={`rounded-full px-6 py-2 shadow-sm shadow-sky-950/20 transition active:scale-[0.98] ${
+                className={`rounded-full px-6 py-2 disabled:cursor-not-allowed disabled:opacity-50 shadow-sm shadow-sky-950/20 transition active:scale-[0.98] ${
                   isSubmitting
                     ? "cursor-not-allowed bg-sky-950/20 text-white/60 dark:bg-white/5 dark:text-white/40"
                     : "bg-sky-100 text-sky-950 dark:bg-white/10 dark:text-white"

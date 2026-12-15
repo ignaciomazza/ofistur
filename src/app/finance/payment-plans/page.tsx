@@ -676,7 +676,7 @@ export default function PaymentPlansPage() {
         "/api/receipts",
         {
           method: "POST",
-          body: JSON.stringify(payload),
+          body: JSON.stringify({ ...payload, settle_payment_ids: paymentIds }),
         },
         token,
       );
@@ -698,25 +698,14 @@ export default function PaymentPlansPage() {
         );
       }
 
-      const settleRes = await authFetch(
-        "/api/client-payments/settle",
-        {
-          method: "POST",
-          body: JSON.stringify({
-            paymentIds,
-            receiptId,
-            reason: "Pago registrado desde /finance/payment-plans",
-          }),
-        },
-        token,
-      );
-
-      const settleJson = (await settleRes.json().catch(() => null)) as unknown;
-      if (!settleRes.ok) {
-        const backend = parseApiError(settleJson);
+      if (
+        !(receiptJson as { installments_settled?: boolean })
+          ?.installments_settled
+      ) {
         throw new Error(
-          backend ||
-            `El recibo #${receiptId} se creo, pero no se pudieron liquidar las cuotas seleccionadas.`,
+          "Se creó el recibo #" +
+            receiptId +
+            ". Verificá las cuotas antes de volver a cobrar.",
         );
       }
 
@@ -1320,13 +1309,11 @@ export default function PaymentPlansPage() {
           </div>
 
           <div className="mb-4 rounded-2xl border border-white/15 bg-white/10 p-3 text-xs opacity-80">
-            Se creara un recibo y luego se marcara la/s cuota/s como PAGADA.
+            El recibo y el pago de las cuotas se guardan juntos. Si hay un error, podés revisar los datos antes de reintentar.
             {settleServiceIds.length === 0 && (
               <>
                 {" "}
-                Estas cuotas no tienen servicio asociado, por lo que en el form
-                deberas seleccionar al menos un servicio de la reserva para
-                poder emitir el recibo.
+                Estas cuotas no tienen un servicio asociado. Revisá la selección según la modalidad de cobro de la reserva.
               </>
             )}
           </div>

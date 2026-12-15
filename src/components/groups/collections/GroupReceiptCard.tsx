@@ -2,6 +2,7 @@
 
 "use client";
 
+import { displayedReceiptServiceIds } from "@/utils/receipts/serviceScope";
 import { useCallback, useMemo, useState } from "react";
 import { Receipt, Service } from "@/types";
 import {
@@ -204,7 +205,7 @@ export default function GroupReceiptCard({
   }, [servicesPool]);
 
   const serviceDetails = useMemo(() => {
-    const ids = receipt.serviceIds ?? [];
+    const ids = displayedReceiptServiceIds(receipt);
     if (!ids.length) return [];
     return ids.map((id) => {
       const svc = serviceMap.get(id);
@@ -223,16 +224,16 @@ export default function GroupReceiptCard({
         hasMeta,
       };
     });
-  }, [receipt.serviceIds, serviceMap]);
+  }, [receipt, serviceMap]);
 
   const serviceNumbers = useMemo(() => {
-    const ids = receipt.serviceIds ?? [];
+    const ids = displayedReceiptServiceIds(receipt);
     if (!ids.length) return [];
     const labels = ids
       .map((id) => cleanServiceLabel(serviceMap.get(id)?.agency_service_id))
       .filter((id) => id && id !== "0");
     return Array.from(new Set(labels));
-  }, [receipt.serviceIds, serviceMap]);
+  }, [receipt, serviceMap]);
 
   const serviceDescriptions = useMemo(
     () => serviceDetails.map((svc) => svc.description).filter(Boolean),
@@ -435,7 +436,9 @@ export default function GroupReceiptCard({
   const servicesCard = (
     <div className={metaItemClass}>
       <p className="text-[10px] uppercase tracking-wide text-slate-500 dark:text-slate-400">
-        Servicios
+        {receipt.service_allocations?.length
+          ? "Servicios imputados"
+          : "Servicios"}
       </p>
       {serviceNumbers.length || serviceDescriptions.length ? (
         <div className="mt-1 text-[11px] md:text-xs">

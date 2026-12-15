@@ -457,6 +457,10 @@ type ReceiptWithPayments = Receipt & {
   payments?: Array<{
     amount?: number | string | null;
     payment_method_id?: number | null;
+    operator_id?: number | null;
+    client_id?: number | null;
+    client_credit_mode?: "CREDIT" | "DEBIT" | null;
+    credit_account_id?: number | null;
     account_id?: number | null;
     payment_currency?: string | null;
     fee_mode?: "FIXED" | "PERCENT" | null;
@@ -1306,8 +1310,10 @@ export default function ServicesContainer(props: ServicesContainerProps) {
           fee_amount:
             p.fee_amount != null ? toFiniteNumber(p.fee_amount, 0) : undefined,
           fee_label: p.fee_label ?? null,
-          operator_id: null,
-          credit_account_id: null,
+          operator_id: p.operator_id ?? null,
+          client_id: p.client_id ?? null,
+          client_credit_mode: p.client_credit_mode ?? "DEBIT",
+          credit_account_id: p.credit_account_id ?? null,
         }));
       }
 

@@ -1,3 +1,5 @@
+import { rejectUnpostedClientCredit } from "@/services/groups/receiptOperatorCredit";
+import { isClientCreditMethodName } from "@/utils/receipts/creditMethods";
 import type { NextApiRequest, NextApiResponse } from "next";
 import { Prisma } from "@prisma/client";
 import prisma from "@/lib/prisma";
@@ -294,6 +296,8 @@ async function collect(
       solution: "Seleccioná un método de cobro válido de tu agencia.",
     });
   }
+  if (createReceipts && isClientCreditMethodName(paymentMethod?.name ?? ""))
+    rejectUnpostedClientCredit();
   if (isOperatorCreditMethodName(paymentMethod?.name)) {
     throw new GroupFinanceRequestError({
       status: 400,
