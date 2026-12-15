@@ -83,6 +83,20 @@ export function normalizedTotals(raw: unknown) {
   return result;
 }
 
+// Con el modo de paquete activo, aún se pueden usar los precios individuales
+// hasta guardar el total. Un cero explícito es una decisión de la agencia.
+export function isBookingSalePending(
+  bookingSaleMode: boolean,
+  totals: unknown,
+  services: ReadonlyArray<{ sale_price?: unknown }>,
+) {
+  return (
+    bookingSaleMode &&
+    Object.keys(normalizedTotals(totals)).length === 0 &&
+    !services.some((service) => Number(service.sale_price) > 0)
+  );
+}
+
 // La venta del paquete y sus cobros están expresados en las monedas acordadas.
 // Las imputaciones internas pueden estar en otras monedas. En venta por
 // servicio, en cambio, la imputación expresa cuánto se canceló en cada uno.
@@ -257,7 +271,19 @@ export function reconcileCustomer(args: {
     const global = moneyRound((allSales[code] || 0) - (allPaid[code] || 0));
     remaining[code] = selected ? Math.min(local, global) : local;
   }
-  return { rows, sales, paid, unallocated, remaining };
+  const hasPendingOutsideSelection =
+    !!selected &&
+    rows.some(
+      (row) => !selected.has(row.id) && moneyRound(row.sale - row.paid) > 0,
+    );
+  return {
+    rows,
+    sales,
+    paid,
+    unallocated,
+    remaining,
+    hasPendingOutsideSelection,
+  };
 }
 
 // Dividir en partes iguales y redistribuir lo que no cabe. Expresar en centavos.

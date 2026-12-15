@@ -14,7 +14,6 @@ import {
 import {
   decodeInventoryServiceId,
   encodeInventoryServiceId,
-  resolveInventorySaleUnitPrice,
 } from "@/lib/groups/inventoryServiceRefs";
 import { readGroupReceiptPaymentsFromMetadata } from "@/lib/groups/groupReceiptMetadata";
 import { readPassengerSaleConfig } from "@/lib/groups/passengerSaleTotals";
@@ -47,6 +46,7 @@ export async function validateGroupReceiptDebtForPassenger(
     },
     select: {
       travel_group_departure_id: true,
+      booking_id: true,
       metadata: true,
     },
   });
@@ -85,7 +85,11 @@ export async function validateGroupReceiptDebtForPassenger(
     ),
   );
   let effectiveServiceIds = Array.from(new Set(args.selectedServiceIds));
-  if (effectiveServiceIds.length === 0 && !saleConfig.useSaleTotalOverride) {
+  if (
+    effectiveServiceIds.length === 0 &&
+    !saleConfig.useSaleTotalOverride &&
+    !args.excludeReceiptId
+  ) {
     effectiveServiceIds = assignedServiceIds;
   }
   const debtServiceIds = Array.from(
@@ -108,10 +112,15 @@ export async function validateGroupReceiptDebtForPassenger(
   );
   const [regularServices, inventoryRows, existingReceipts, previousReceipt] =
     await Promise.all([
-      regularServiceIds.length > 0
+      regularServiceIds.length > 0 && lockedPassenger.booking_id
         ? tx.service.findMany({
             where: {
               id_agency: args.agencyId,
+              booking_id: lockedPassenger.booking_id,
+              booking: {
+                id_agency: args.agencyId,
+                travel_group_id: args.groupId,
+              },
               id_service: { in: regularServiceIds },
             },
             select: {
@@ -145,9 +154,6 @@ export async function validateGroupReceiptDebtForPassenger(
             select: {
               id_travel_group_inventory: true,
               currency: true,
-              unit_cost: true,
-              total_qty: true,
-              note: true,
             },
           })
         : Promise.resolve([]),
@@ -211,10 +217,7 @@ export async function validateGroupReceiptDebtForPassenger(
       return {
         id_service: idService,
         currency: assignment?.currency ?? row.currency,
-        sale_price:
-          assignment?.amount != null
-            ? toAmountNumber(assignment.amount)
-            : resolveInventorySaleUnitPrice(row),
+        sale_price: assignment ? toAmountNumber(assignment.amount) : 0,
         card_interest: 0,
         taxableCardInterest: 0,
         vatOnCardInterest: 0,
@@ -223,6 +226,7 @@ export async function validateGroupReceiptDebtForPassenger(
   ];
   return validateGroupReceiptDebt({
     selectedServiceIds: effectiveServiceIds,
+    assignedServiceIds,
     debtServiceIds: assignedServiceIds.length
       ? assignedServiceIds
       : debtServiceIds,

@@ -6,6 +6,47 @@ const buildMetaNote = (meta: Record<string, unknown>) =>
   `[OFI_INV_META]${JSON.stringify({ v: 1, ...meta })}[/OFI_INV_META]`;
 
 describe("group finance summary", () => {
+  it("keeps debt, paid without sale and actual credit separate by passenger and currency", () => {
+    const result = buildGroupFinanceSummary({
+      inventories: [],
+      assignments: [],
+      invoices: [],
+      operatorPayments: [],
+      operatorDues: [],
+      passengerSaleOverrides: [
+        { travel_group_passenger_id: 1, saleTotals: { USD: 2570 } },
+        { travel_group_passenger_id: 2, saleTotals: { ARS: 150 } },
+      ],
+      receipts: [
+        { travel_group_passenger_id: 1, amount: 570, amount_currency: "USD" },
+        {
+          travel_group_passenger_id: 1,
+          amount: 500000,
+          amount_currency: "ARS",
+          base_amount: 500,
+          base_currency: "USD",
+        },
+        { travel_group_passenger_id: 2, amount: 2000, amount_currency: "USD" },
+        { travel_group_passenger_id: 2, amount: 160, amount_currency: "ARS" },
+      ],
+    });
+    expect(result.currencies.find((r) => r.currency === "USD")).toMatchObject({
+      assignedSale: 2570,
+      collected: 3070,
+      passengerBalance: -500,
+      passengerDebt: 1500,
+      passengerCredit: 0,
+      collectedWithoutSale: 2000,
+    });
+    expect(result.currencies.find((r) => r.currency === "ARS")).toMatchObject({
+      assignedSale: 150,
+      collected: 160,
+      passengerDebt: 0,
+      passengerCredit: 10,
+      collectedWithoutSale: 0,
+      collectionPct: 100,
+    });
+  });
   it("uses custom passenger sale assignments as the revenue reference", () => {
     const serviceRef = encodeInventoryServiceId(1);
 
@@ -92,6 +133,7 @@ describe("group finance summary", () => {
       ],
       receipts: [
         {
+          travel_group_passenger_id: 20,
           amount: 200000,
           amount_currency: "ARS",
           base_amount: 200,
@@ -138,6 +180,7 @@ describe("group finance summary", () => {
       ],
       receipts: [
         {
+          travel_group_passenger_id: 30,
           amount: 130,
           amount_currency: "USD",
           payment_fee_amount: 0,
@@ -187,6 +230,7 @@ describe("group finance summary", () => {
       ],
       receipts: [
         {
+          travel_group_passenger_id: 60,
           amount: 120,
           amount_currency: "USD",
           payment_fee_amount: 0,

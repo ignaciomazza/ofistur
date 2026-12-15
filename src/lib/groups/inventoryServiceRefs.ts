@@ -67,6 +67,23 @@ export function decodeInventoryServiceId(serviceId: number): number | null {
   return inventoryId > 0 ? inventoryId : null;
 }
 
+// Los servicios de una reserva vinculada ya están acotados por el contexto.
+// Un cupo de inventario, en cambio, puede estar disponible para toda la salida.
+export function passengerServices<T extends { id_service: number }>(
+  services: T[],
+  assignedInventoryIds: number[] = [],
+  historicalServiceIds: number[] = [],
+): T[] {
+  const allowed = new Set([
+    ...assignedInventoryIds.map(encodeInventoryServiceId),
+    ...historicalServiceIds,
+  ]);
+  return services.filter(
+    ({ id_service }) =>
+      decodeInventoryServiceId(id_service) == null || allowed.has(id_service),
+  );
+}
+
 export type InventoryContextServiceRow = {
   id_travel_group_inventory: number;
   agency_travel_group_inventory_id: number | null;

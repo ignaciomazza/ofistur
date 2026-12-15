@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  encodeInventoryServiceId,
+  passengerServices,
   mapInventoryToServiceLike,
   resolveInventoryCostTotal,
   resolveInventoryEstimatedSaleUnitPrice,
@@ -10,6 +12,24 @@ const buildMetaNote = (meta: Record<string, unknown>) =>
   `[OFI_INV_META]${JSON.stringify({ v: 1, ...meta })}[/OFI_INV_META]`;
 
 describe("group inventory service refs", () => {
+  it("limita el inventario al pasajero y conserva vínculos de la reserva e históricos", () => {
+    const booking = { id_service: 3 };
+    const assigned = { id_service: encodeInventoryServiceId(1) };
+    const historic = { id_service: encodeInventoryServiceId(2) };
+    const services = [
+      booking,
+      assigned,
+      historic,
+      { id_service: encodeInventoryServiceId(3) },
+    ];
+    expect(passengerServices(services)).toEqual([booking]);
+    expect(passengerServices(services, [1])).toEqual([booking, assigned]);
+    expect(passengerServices(services, [1], [historic.id_service])).toEqual([
+      booking,
+      assigned,
+      historic,
+    ]);
+  });
   it("keeps sale as unit price while exposing reservation cost as total", () => {
     const row = {
       id_travel_group_inventory: 7,

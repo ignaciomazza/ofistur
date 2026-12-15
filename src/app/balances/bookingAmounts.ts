@@ -1,6 +1,9 @@
 import { outstandingOperatorAmount } from "@/lib/operatorPayments/outstanding";
 import type { ReceiptAmounts } from "@/utils/receipts/paidByCurrency";
-import { reconcileCustomer } from "@/utils/receipts/serviceScope";
+import {
+  isBookingSalePending,
+  reconcileCustomer,
+} from "@/utils/receipts/serviceScope";
 import {
   normalizeCurrency,
   type CurrencyTotals,
@@ -127,6 +130,11 @@ export function calculateBookingAmounts(
   }
   return {
     useBookingSaleTotal,
+    salePending: isBookingSalePending(
+      useBookingSaleTotal,
+      booking.sale_totals,
+      booking.services,
+    ),
     saleNoInt,
     saleWithInt,
     cost,

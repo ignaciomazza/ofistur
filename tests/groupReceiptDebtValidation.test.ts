@@ -14,6 +14,48 @@ const serviceUsd = {
 };
 
 describe("group receipt debt validation", () => {
+  it("never treats an inventory estimate as an assignment, even with a passenger total", () => {
+    const id = 900000012;
+    const args = {
+      services: [{ ...serviceUsd, id_service: id, sale_price: 2570 }],
+      selectedServiceIds: [id],
+      existingReceipts: [],
+      currentReceipt: {
+        amount: 2000,
+        amountCurrency: "USD",
+        paymentFeeAmount: 0,
+        baseCurrency: null,
+        baseAmount: null,
+      },
+    };
+    expect(validateGroupReceiptDebt(args)).toMatchObject({
+      code: "GROUP_FINANCE_SERVICE_NOT_ASSIGNED",
+    });
+    expect(
+      validateGroupReceiptDebt({ ...args, saleTotalsOverride: { USD: 3000 } }),
+    ).toMatchObject({ ok: false });
+    expect(
+      validateGroupReceiptDebt({ ...args, assignedServiceIds: [id] }),
+    ).toMatchObject({ ok: true });
+    const previousReceipt = {
+      service_refs: [id],
+      amount: 2000,
+      amount_currency: "USD",
+      base_amount: null,
+      base_currency: null,
+      payment_fee_amount: 0,
+    };
+    expect(
+      validateGroupReceiptDebt({ ...args, previousReceipt }),
+    ).toMatchObject({ ok: true });
+    expect(
+      validateGroupReceiptDebt({
+        ...args,
+        previousReceipt,
+        currentReceipt: { ...args.currentReceipt, amount: 2001 },
+      }),
+    ).toMatchObject({ ok: false });
+  });
   it("recognizes equivalent credited amounts across stored shapes", () => {
     expect(
       areGroupReceiptCreditsEquivalent(

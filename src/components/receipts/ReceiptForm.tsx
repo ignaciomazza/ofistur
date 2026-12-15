@@ -13,6 +13,7 @@ import {
 } from "@/utils/receipts/creditMethods";
 import { buildServiceAllocationAvailabilityByCurrency } from "@/utils/receipts/serviceAllocationBudget";
 import {
+  isBookingSalePending,
   reconcileCustomer,
   splitWithinBalances,
 } from "@/utils/receipts/serviceScope";
@@ -860,7 +861,11 @@ export default function ReceiptForm({
     return receiptsExcludingCurrent;
   }, [bookingReceipts, editingReceiptId]);
 
-  const { remaining, rows: balanceRows } = useMemo(
+  const {
+    remaining,
+    rows: balanceRows,
+    hasPendingOutsideSelection,
+  } = useMemo(
     () =>
       reconcileCustomer({
         services,
@@ -2186,6 +2191,7 @@ export default function ReceiptForm({
   const debtSuffix = useMemo(() => {
     if (
       (!bookingSaleMode && !serviceIdsForContext.length) ||
+      isBookingSalePending(bookingSaleMode, bookingSaleTotals, services) ||
       !bookingDebtContextReady
     )
       return "";
@@ -2193,10 +2199,16 @@ export default function ReceiptForm({
       .filter(([, v]) => v > DEBT_TOLERANCE)
       .map(([cur, v]) => formatDebtLabel(v, cur));
     if (!Object.keys(debtByCurrency).length) return "";
-    if (!parts.length) return "-NO ADEUDA SALDO-";
-    return `-ADEUDA ${parts.join(" y ")}`;
+    const scope = hasPendingOutsideSelection
+      ? " EN LOS SERVICIOS SELECCIONADOS"
+      : "";
+    if (!parts.length) return `-NO ADEUDA SALDO${scope}-`;
+    return `-ADEUDA ${parts.join(" y ")}${scope}`;
   }, [
     bookingSaleMode,
+    bookingSaleTotals,
+    services,
+    hasPendingOutsideSelection,
     serviceIdsForContext,
     bookingDebtContextReady,
     debtByCurrency,

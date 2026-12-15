@@ -23,6 +23,7 @@ export default function GroupContextSection(props: {
   setAction: (a: Action) => void;
   hideContext?: boolean;
   requireServiceSelection: boolean;
+  hasPassengerTotal?: boolean;
 
   canToggleAgency: boolean;
   mode: Mode;
@@ -128,17 +129,23 @@ export default function GroupContextSection(props: {
         </Section>
       )}
 
-      {!hideContext && (
+      {(!hideContext ||
+        (props.hasPassengerTotal && services.length > 0) ||
+        new Set(services.map((s) => s.currency)).size > 1) && (
         <Section
-          title="Contexto"
+          title={hideContext ? "Servicios del pasajero" : "Contexto"}
           desc={
-            action === "attach"
-              ? requireServiceSelection
-                ? "Elegí el contexto y los servicios a los que querés asociar el recibo."
-                : "Elegí el contexto y, si aplica, los servicios a los que querés asociar el recibo."
-              : requireServiceSelection
-                ? "Podés asociarlo a un contexto y elegir servicios, o crearlo como recibo de agencia."
-                : "Podés asociarlo a un contexto y elegir servicios de forma opcional, o crearlo como recibo de agencia."
+            hideContext
+              ? props.hasPassengerTotal
+                ? "El cobro se aplica al precio pactado. Asociar servicios es opcional."
+                : "Elegí los servicios de una misma moneda."
+              : action === "attach"
+                ? requireServiceSelection
+                  ? "Elegí el contexto y los servicios a los que querés asociar el recibo."
+                  : "Elegí el contexto y, si aplica, los servicios a los que querés asociar el recibo."
+                : requireServiceSelection
+                  ? "Podés asociarlo a un contexto y elegir servicios, o crearlo como recibo de agencia."
+                  : "Podés asociarlo a un contexto y elegir servicios de forma opcional, o crearlo como recibo de agencia."
           }
         >
         {canToggleAgency && (
@@ -161,7 +168,7 @@ export default function GroupContextSection(props: {
 
         {mode === "context" && (
           <>
-            {forcedContextMode ? (
+            {hideContext ? null : forcedContextMode ? (
               <div className="rounded-xl border border-sky-200/70 bg-sky-50/45 p-3 text-[13px] text-slate-700 dark:border-sky-900/40 dark:bg-slate-900/55 dark:text-slate-300 md:col-span-2 md:text-sm">
                 Contexto asociado:{" "}
                 <span className="font-semibold">
@@ -227,9 +234,7 @@ export default function GroupContextSection(props: {
 
             {selectedContextId && (
               <div className="md:col-span-2">
-                <label className="mb-1 ml-1 block text-[13px] font-medium text-slate-900 dark:text-slate-100 md:text-sm">
-                  Servicios del contexto
-                </label>
+                {!hideContext && <p className="mb-1 text-sm font-medium">Servicios del pasajero</p>}
 
                 {loadingServices ? (
                   <div className="py-2">
@@ -237,9 +242,7 @@ export default function GroupContextSection(props: {
                   </div>
                 ) : services.length === 0 ? (
                   <p className="text-[13px] text-slate-600 dark:text-slate-400 md:text-sm">
-                    {requireServiceSelection
-                      ? "No hay servicios para este contexto."
-                      : "No hay servicios para este contexto. Podés continuar igual."}
+                    El pasajero no tiene servicios asignados.
                   </p>
                 ) : (
                   <div className="space-y-2">
@@ -309,7 +312,7 @@ export default function GroupContextSection(props: {
                     Servicios aplicados: {effectiveServiceIds.length}
                   </span>
                   <span className={`${pillBase} ${lockedCurrency ? pillOk : pillNeutral}`}>
-                    Moneda {lockedCurrency ? `${lockedCurrency} (lock)` : "libre"}
+                    Moneda {lockedCurrency || "libre"}
                   </span>
                   {!!effectiveCurrency && !lockedCurrency && (
                     <span className={`${pillBase} ${pillNeutral}`}>

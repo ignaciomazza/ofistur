@@ -6,6 +6,7 @@ import {
   toDateKeyInBuenosAiresLegacySafe,
 } from "@/lib/buenosAiresDate";
 import { groupPassengerReportAmounts } from "@/lib/groups/reporting";
+import { createPassengerBalances } from "@/lib/groups/passengerBalances";
 import { addGroupReceiptToPaidByCurrency } from "@/lib/groups/groupReceiptDebtValidation";
 import { readGroupReceiptPaymentsFromMetadata } from "@/lib/groups/groupReceiptMetadata";
 import { groupOperatorCashLines } from "@/lib/groups/cashLines";
@@ -233,6 +234,7 @@ export async function loadGroupFinancialReport(
           ? within(group.start_date)
           : selectedDepartures.has(departureId));
       const totals = new Map<string, GroupReportMoney>();
+      const balances = createPassengerBalances();
       const add = (
         currency: string,
         field: Exclude<keyof GroupReportMoney, "currency">,
@@ -262,8 +264,15 @@ export async function loadGroupFinancialReport(
           ).filter((a) => a.travel_group_id === group.id_travel_group),
           [],
         ).sale;
-        for (const [currency, amount] of Object.entries(sale))
+        for (const [currency, amount] of Object.entries(sale)) {
+          balances.add(
+            passenger.id_travel_group_passenger,
+            currency,
+            amount,
+            0,
+          );
           add(currency, "sale", amount);
+        }
       }
       for (const receipt of (
         receiptsByGroup.get(group.id_travel_group) ?? []
@@ -273,8 +282,10 @@ export async function loadGroupFinancialReport(
           ...receipt,
           payments: readGroupReceiptPaymentsFromMetadata(receipt.metadata),
         });
-        for (const [currency, amount] of Object.entries(paid))
+        for (const [currency, amount] of Object.entries(paid)) {
+          balances.add(receipt.travel_group_passenger_id, currency, 0, amount);
           add(currency, "paid", amount);
+        }
       }
       for (const payment of (
         paymentsByGroup.get(group.id_travel_group) ?? []
@@ -290,6 +301,7 @@ export async function loadGroupFinancialReport(
         .map((row) => ({
           ...row,
           balance: Math.round(((row.sale ?? 0) - (row.paid ?? 0)) * 100) / 100,
+          ...balances.totals(row.currency),
         }))
         .filter(
           (row) =>

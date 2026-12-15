@@ -171,15 +171,6 @@ export default function GroupFinanceSummaryPanel({
         <>
           <div className="space-y-4">
             {currencies.map((row) => {
-              const hasPassengerCredit = row.passengerCredit > 0.01;
-              const passengerBalanceTone = hasPassengerCredit
-                ? "success"
-                : row.passengerDebt > 0.01
-                  ? "warning"
-                  : "default";
-              const passengerBalanceLabel = hasPassengerCredit
-                ? "Saldo a favor pax"
-                : "Deuda pax";
               const invoicePendingTone =
                 row.invoicePending > 0.01 ? "warning" : "default";
 
@@ -195,7 +186,10 @@ export default function GroupFinanceSummaryPanel({
                       </h2>
                     </div>
                     <div className="flex flex-wrap gap-2">
-                      <PctBadge label="Cobrado" value={row.collectionPct} />
+                      <PctBadge
+                        label="Venta cubierta"
+                        value={row.collectionPct}
+                      />
                       <PctBadge label="Operador" value={row.operatorPaidPct} />
                       <PctBadge label="Facturado" value={row.invoicedPct} />
                     </div>
@@ -213,15 +207,27 @@ export default function GroupFinanceSummaryPanel({
                         value={formatMoney(row.collected, row.currency)}
                       />
                       <MetricRow
-                        label={passengerBalanceLabel}
-                        value={formatSignedMoney(
-                          hasPassengerCredit
-                            ? row.passengerCredit
-                            : row.passengerDebt,
-                          row.currency,
-                        )}
-                        tone={passengerBalanceTone}
+                        label="Pendiente de cobro"
+                        value={formatMoney(row.passengerDebt, row.currency)}
+                        tone={row.passengerDebt > 0 ? "warning" : "default"}
                       />
+                      {row.passengerCredit > 0 && (
+                        <MetricRow
+                          label="A favor de pasajeros"
+                          value={formatMoney(row.passengerCredit, row.currency)}
+                          tone="success"
+                        />
+                      )}
+                      {row.collectedWithoutSale > 0 && (
+                        <MetricRow
+                          label="Cobrado sin venta en esta moneda"
+                          value={formatMoney(
+                            row.collectedWithoutSale,
+                            row.currency,
+                          )}
+                          tone="warning"
+                        />
+                      )}
                     </SummaryBlock>
 
                     <SummaryBlock title="Resultado estimado">

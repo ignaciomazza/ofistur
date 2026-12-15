@@ -6,6 +6,10 @@ import {
   resolveInventoryEstimatedSaleUnitPrice,
 } from "@/lib/groups/inventoryServiceRefs";
 import { addGroupReceiptToPaidByCurrency } from "@/lib/groups/groupReceiptDebtValidation";
+import {
+  createPassengerBalances,
+  type PassengerBalances,
+} from "./passengerBalances";
 import { parseGroupOperatorPaymentAllocations } from "@/lib/groups/operatorPaymentsValidation";
 
 const MONEY_TOLERANCE = 0.01;
@@ -113,6 +117,7 @@ export type GroupFinanceSummaryAssignment = {
 };
 
 export type GroupFinanceSummaryReceipt = {
+  travel_group_passenger_id: number;
   amount: unknown;
   amount_currency?: string | null;
   payment_fee_amount?: unknown;
@@ -147,13 +152,11 @@ export type GroupFinanceSummaryPassengerSaleOverride = {
   saleTotals: Record<string, number>;
 };
 
-export type GroupFinanceSummaryCurrencyTotal = {
+export type GroupFinanceSummaryCurrencyTotal = PassengerBalances & {
   currency: string;
   assignedSale: number;
   collected: number;
   passengerBalance: number;
-  passengerDebt: number;
-  passengerCredit: number;
   assignedCost: number;
   operatorCost: number;
   estimatedTaxes: number;
@@ -217,8 +220,7 @@ type InventoryMetrics = {
 type MutableCurrencyTotal = Omit<
   GroupFinanceSummaryCurrencyTotal,
   | "passengerBalance"
-  | "passengerDebt"
-  | "passengerCredit"
+  | keyof PassengerBalances
   | "taxesAndFees"
   | "estimatedNetCommission"
   | "invoicePending"
@@ -347,6 +349,7 @@ export function buildGroupFinanceSummary(
 ): GroupFinanceSummaryResult {
   const transferFeeRate = normalizeFeeRate(args.transferFeePct, 0.024);
   const totals = new Map<string, MutableCurrencyTotal>();
+  const balances = createPassengerBalances();
   const serviceRows = new Map<string, GroupFinanceSummaryServiceRow>();
   const inventoryById = new Map<number, InventoryMetrics>();
   const assignedSaleByPassengerCurrency = new Map<string, number>();
@@ -396,6 +399,12 @@ export function buildGroupFinanceSummary(
     );
 
     addCurrencyAmount(totals, assignmentCurrency, "assignedSale", assignedSale);
+    balances.add(
+      assignment.travel_group_passenger_id,
+      assignmentCurrency,
+      assignedSale,
+      0,
+    );
     const passengerCurrencyKey = `${assignment.travel_group_passenger_id}:${assignmentCurrency}`;
     assignedSaleByPassengerCurrency.set(
       passengerCurrencyKey,
@@ -470,6 +479,7 @@ export function buildGroupFinanceSummary(
         ) ?? 0;
       const overriddenTransferFees = round2(overriddenSale * transferFeeRate);
       addCurrencyAmount(totals, currency, "assignedSale", saleDelta);
+      balances.add(override.travel_group_passenger_id, currency, saleDelta, 0);
       addCurrencyAmount(
         totals,
         currency,
@@ -479,8 +489,8 @@ export function buildGroupFinanceSummary(
     }
   }
 
-  const collectedByCurrency: Record<string, number> = {};
   for (const receipt of args.receipts) {
+    const collectedByCurrency: Record<string, number> = {};
     addGroupReceiptToPaidByCurrency(collectedByCurrency, {
       service_refs: null,
       amount: receipt.amount,
@@ -490,9 +500,10 @@ export function buildGroupFinanceSummary(
       base_currency: receipt.base_currency || null,
       payments: receipt.payments,
     });
-  }
-  for (const [currency, amount] of Object.entries(collectedByCurrency)) {
-    addCurrencyAmount(totals, currency, "collected", amount);
+    for (const [currency, amount] of Object.entries(collectedByCurrency)) {
+      addCurrencyAmount(totals, currency, "collected", amount);
+      balances.add(receipt.travel_group_passenger_id, currency, 0, amount);
+    }
   }
 
   for (const payment of args.operatorPayments) {
@@ -559,6 +570,7 @@ export function buildGroupFinanceSummary(
   const currencies = Array.from(totals.values())
     .map<GroupFinanceSummaryCurrencyTotal>((total) => {
       const passengerBalance = round2(total.assignedSale - total.collected);
+      const breakdown = balances.totals(total.currency);
       const invoicePending = round2(total.assignedSale - total.invoiced);
       const taxesAndFees = round2(
         total.estimatedTaxes + total.transferFees + total.adjustments,
@@ -582,8 +594,7 @@ export function buildGroupFinanceSummary(
         assignedSale: round2(total.assignedSale),
         collected: round2(total.collected),
         passengerBalance,
-        passengerDebt: round2(Math.max(0, passengerBalance)),
-        passengerCredit: round2(Math.max(0, -passengerBalance)),
+        ...breakdown,
         assignedCost: round2(total.assignedCost),
         operatorCost: round2(total.operatorCost),
         estimatedTaxes: round2(total.estimatedTaxes),
@@ -595,7 +606,10 @@ export function buildGroupFinanceSummary(
         operatorDebt,
         invoiced: round2(total.invoiced),
         invoicePending,
-        collectionPct: pct(total.collected, total.assignedSale),
+        collectionPct: pct(
+          total.assignedSale - breakdown.passengerDebt,
+          total.assignedSale,
+        ),
         operatorPaidPct: pct(total.operatorPaid, operatorReference),
         invoicedPct: pct(total.invoiced, total.assignedSale),
       };

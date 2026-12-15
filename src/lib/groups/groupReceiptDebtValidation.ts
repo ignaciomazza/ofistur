@@ -1,4 +1,5 @@
 import { normalizeCurrencyCode, toAmountNumber } from "@/lib/groups/currency";
+import { decodeInventoryServiceId } from "./inventoryServiceRefs";
 
 const DEBT_TOLERANCE = 0.01;
 
@@ -286,6 +287,7 @@ function buildCurrentPaidByCurrency(
 
 export function validateGroupReceiptDebt(args: {
   selectedServiceIds: number[];
+  assignedServiceIds?: number[];
   debtServiceIds?: number[];
   services: GroupReceiptDebtService[];
   existingReceipts: GroupReceiptDebtReceipt[];
@@ -318,12 +320,30 @@ export function validateGroupReceiptDebt(args: {
     );
   }
   const hasSaleOverride = Object.keys(overriddenSalesByCurrency).length > 0;
+  // Corregir el texto o reducir un recibo histórico sigue siendo posible arriba.
+  // Un precio propio habilita el cobro al pasajero, no asigna cupos.
+  const assigned = new Set(args.assignedServiceIds);
+  if (
+    normalizedServiceIds.some(
+      (id) => decodeInventoryServiceId(id) != null && !assigned.has(id),
+    )
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      code: "GROUP_FINANCE_SERVICE_NOT_ASSIGNED",
+      message: hasSaleOverride
+        ? "Quitá los servicios sin asignar para cobrar sobre el precio del pasajero."
+        : "Asigná los servicios al pasajero o cargá su precio total antes de cobrar.",
+    };
+  }
   if (normalizedServiceIds.length === 0 && !hasSaleOverride) {
     return {
       ok: false,
       status: 400,
       code: "GROUP_FINANCE_SERVICES_REQUIRED",
-      message: "Seleccioná al menos un servicio para registrar el cobro.",
+      message:
+        "Seleccioná un servicio asignado o cargá el precio total del pasajero.",
     };
   }
 

@@ -139,6 +139,7 @@ import {
   type BookingComponentKey,
 } from "@/utils/permissions";
 import { parseAmountInput } from "@/utils/receipts/receiptForm";
+import { isBookingSalePending } from "@/utils/receipts/serviceScope";
 import { toDateKeyInBuenosAiresLegacySafe } from "@/lib/buenosAiresDate";
 import type { CreditNoteWithItems } from "@/services/creditNotes";
 import type {
@@ -979,6 +980,7 @@ export default function ServicesContainer(props: ServicesContainerProps) {
     const obj = input as Record<string, unknown>;
     const out: Record<string, number> = {};
     for (const [keyRaw, val] of Object.entries(obj)) {
+      if (val == null || String(val).trim() === "") continue;
       const key = String(keyRaw || "")
         .toUpperCase()
         .trim();
@@ -1034,16 +1036,21 @@ export default function ServicesContainer(props: ServicesContainerProps) {
 
   const saleTotalsDirty = useMemo(() => {
     return (
-      JSON.stringify(bookingSaleTotals) !==
-      JSON.stringify(normalizedSaleTotalsDraft)
+      Object.keys(bookingSaleTotals).length !==
+        Object.keys(normalizedSaleTotalsDraft).length ||
+      Object.entries(bookingSaleTotals).some(
+        ([currency, value]) => normalizedSaleTotalsDraft[currency] !== value,
+      )
     );
   }, [bookingSaleTotals, normalizedSaleTotalsDraft]);
 
-  const nextSaleTotalOverridePayload = useMemo(() => {
-    return useBookingSaleTotal === inheritedUseBookingSaleTotal
-      ? null
-      : useBookingSaleTotal;
-  }, [inheritedUseBookingSaleTotal, useBookingSaleTotal]);
+  const saleNotice = saleTotalsDirty
+    ? "Cambios sin guardar"
+    : isBookingSalePending(useBookingSaleTotal, bookingSaleTotals, services)
+      ? "Falta cargar y guardar el precio pactado."
+      : useBookingSaleTotal && !Object.keys(bookingSaleTotals).length
+        ? "Hasta que guardes el total se usa la venta de los servicios sin intereses."
+        : null;
 
   useEffect(() => {
     if (!booking?.id_booking) return;
@@ -1689,20 +1696,31 @@ export default function ServicesContainer(props: ServicesContainerProps) {
   };
 
   const handleSaleTotalsSave = async () => {
-    if (!booking || !token || !canEditSaleTotals) return;
+    if (
+      !booking ||
+      !token ||
+      !canEditSaleTotals ||
+      saleModeSaving ||
+      saleTotalsSaving
+    )
+      return;
+    if (
+      Object.keys(bookingSaleTotals).length > 0 &&
+      !Object.keys(normalizedSaleTotalsDraft).length &&
+      !window.confirm(
+        "¿Borrar el total de venta? El saldo se calculará con los precios de los servicios.",
+      )
+    )
+      return;
     setSaleTotalsSaving(true);
     try {
-      const payload: Record<string, unknown> = {
-        sale_totals: normalizedSaleTotalsDraft,
-      };
-      if (canEditSaleMode) {
-        payload.use_booking_sale_total_override = nextSaleTotalOverridePayload;
-      }
+      // Solo el cambio de modalidad modifica la herencia de la agencia.
+      // Guardar el precio debe conservar incluso una excepción que hoy coincide.
       const res = await authFetch(
         `/api/bookings/${booking.id_booking}`,
         {
           method: "PATCH",
-          body: JSON.stringify(payload),
+          body: JSON.stringify({ sale_totals: normalizedSaleTotalsDraft }),
         },
         token ?? undefined,
       );
@@ -1759,7 +1777,17 @@ export default function ServicesContainer(props: ServicesContainerProps) {
       }
       const updated = (await res.json()) as Booking;
       onBookingUpdated?.(updated);
-      toast.success("Modo de venta guardado");
+      if (
+        isBookingSalePending(
+          nextUseBookingSaleTotal,
+          updated.sale_totals,
+          services,
+        )
+      ) {
+        toast.info("Modo guardado. Falta cargar y guardar el precio pactado.");
+      } else {
+        toast.success("Modo de venta guardado");
+      }
     } catch (e) {
       if (typeof previousUseBookingSaleTotal === "boolean") {
         setUseBookingSaleTotal(previousUseBookingSaleTotal);
@@ -2032,6 +2060,15 @@ export default function ServicesContainer(props: ServicesContainerProps) {
 
               {isBillingFormVisible && (
                 <div className="mt-4">
+                  {billingMode === "invoice" &&
+                    useBookingSaleTotal &&
+                    !invoiceFormData.manualTotalsEnabled &&
+                    services.some((s) => Number(s.sale_price) > 0) && (
+                      <p className="mb-3 text-sm">
+                        La factura automática usa los importes de los servicios
+                        elegidos. Revisá el total antes de emitir.
+                      </p>
+                    )}
                   {billingMode === "invoice" ? (
                     <DeferredInvoiceForm
                       formData={invoiceFormData}
@@ -2606,7 +2643,7 @@ export default function ServicesContainer(props: ServicesContainerProps) {
                               setUseBookingSaleTotal(next);
                               void handleSaleModeSave(next, previous);
                             }}
-                            disabled={saleModeSaving}
+                            disabled={saleModeSaving || saleTotalsSaving}
                             className={[
                               "relative inline-flex h-5 w-9 items-center rounded-full transition-colors",
                               useBookingSaleTotal
@@ -2637,6 +2674,11 @@ export default function ServicesContainer(props: ServicesContainerProps) {
 
                   {useBookingSaleTotal && (
                     <div className="mt-4 space-y-2 rounded-2xl border border-sky-900/10 bg-white/65 p-3 dark:border-white/10 dark:bg-white/[0.03]">
+                      {saleNotice && (
+                        <p role="status" className="text-xs font-medium">
+                          {saleNotice}
+                        </p>
+                      )}
                       {saleTotalCurrencies.map((cur, idx) => (
                         <div key={cur} className="flex items-center gap-2">
                           <input
@@ -2658,7 +2700,11 @@ export default function ServicesContainer(props: ServicesContainerProps) {
                             <button
                               type="button"
                               onClick={handleSaleTotalsSave}
-                              disabled={!saleTotalsDirty || saleTotalsSaving}
+                              disabled={
+                                !saleTotalsDirty ||
+                                saleTotalsSaving ||
+                                saleModeSaving
+                              }
                               className="shrink-0 rounded-full border border-sky-900/15 bg-white/70 px-4 py-2 text-xs font-medium text-sky-950 shadow-sm shadow-sky-950/10 transition active:scale-95 disabled:opacity-50 dark:border-white/10 dark:bg-white/10 dark:text-white"
                             >
                               {saleTotalsSaving
@@ -2744,7 +2790,9 @@ export default function ServicesContainer(props: ServicesContainerProps) {
                                       setUseBookingSaleTotal(next);
                                       void handleSaleModeSave(next, previous);
                                     }}
-                                    disabled={saleModeSaving}
+                                    disabled={
+                                      saleModeSaving || saleTotalsSaving
+                                    }
                                     className={[
                                       "relative inline-flex h-5 w-9 items-center rounded-full transition-colors",
                                       useBookingSaleTotal
@@ -2775,6 +2823,14 @@ export default function ServicesContainer(props: ServicesContainerProps) {
 
                           {useBookingSaleTotal && (
                             <div className="mt-4 space-y-2 rounded-2xl border border-sky-900/10 bg-white/65 p-3 dark:border-white/10 dark:bg-white/[0.03]">
+                              {saleNotice && (
+                                <p
+                                  role="status"
+                                  className="text-xs font-medium"
+                                >
+                                  {saleNotice}
+                                </p>
+                              )}
                               {saleTotalCurrencies.map((cur, idx) => (
                                 <div
                                   key={cur}
@@ -2805,7 +2861,9 @@ export default function ServicesContainer(props: ServicesContainerProps) {
                                       type="button"
                                       onClick={handleSaleTotalsSave}
                                       disabled={
-                                        !saleTotalsDirty || saleTotalsSaving
+                                        !saleTotalsDirty ||
+                                        saleTotalsSaving ||
+                                        saleModeSaving
                                       }
                                       className="shrink-0 rounded-full border border-sky-900/15 bg-white/70 px-4 py-2 text-xs font-medium text-sky-950 shadow-sm shadow-sky-950/10 transition active:scale-95 disabled:opacity-50 dark:border-white/10 dark:bg-white/10 dark:text-white"
                                     >

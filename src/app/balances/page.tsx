@@ -168,6 +168,7 @@ type NormalizedBooking = Booking & {
   _titularFull: string;
   _ownerFull: string;
   _saleNoInt: Record<CurrencyCode, number>;
+  _salePending: boolean;
   _cost: Record<CurrencyCode, number>;
   _useBookingSaleTotal: boolean;
   _customerByService: ReturnType<
@@ -204,6 +205,7 @@ type NormalizedServiceRow = {
   _titularFull: string;
   _ownerFull: string;
   _saleNoInt: Record<CurrencyCode, number>;
+  _salePending: boolean;
   _cost: Record<CurrencyCode, number>;
   _paid: Record<CurrencyCode, number>;
   _debt: Record<CurrencyCode, number>;
@@ -729,6 +731,7 @@ export default function BalancesPage() {
 
       const {
         saleNoInt,
+        salePending,
         cost,
         saleWithInt,
         paid,
@@ -789,6 +792,7 @@ export default function BalancesPage() {
         _titularFull: titularFull,
         _ownerFull: ownerFull,
         _saleNoInt: saleNoInt,
+        _salePending: salePending,
         _cost: cost,
         _saleWithInt: saleWithInt,
         _paid: paid,
@@ -893,6 +897,7 @@ export default function BalancesPage() {
           _titularFull: booking._titularFull,
           _ownerFull: booking._ownerFull,
           _saleNoInt: service.saleNoInt,
+          _salePending: booking._salePending,
           _cost: service.cost,
           _paid: service.paid,
           _debt: service.debt,
@@ -1890,6 +1895,11 @@ export default function BalancesPage() {
             [...excluded].join(", ") +
             ".",
         );
+      const includeSaleStatus =
+        numericKeys.some(
+          (key) => key === "sale_total" || key === "debt_total",
+        ) && fullRows.some((row) => row._salePending);
+      if (includeSaleStatus) headers.push("Estado de venta");
       const orderedRows = sortRowsByCurrentSort(fullRows);
       const rows: string[] = [];
       for (const row of orderedRows) {
@@ -1906,6 +1916,10 @@ export default function BalancesPage() {
               return { value: formatCsvNumber(amount), numeric: true };
             }),
           ];
+          if (includeSaleStatus)
+            rowCells.push({
+              value: row._salePending ? "Total sin cargar" : "",
+            });
           rows.push(toCsvRow(rowCells));
         }
       }
@@ -2430,6 +2444,12 @@ export default function BalancesPage() {
                             >
                               {bookingNumber}
                             </Link>
+                            {b._salePending &&
+                              !visibleCurrent.includes("sale_total") && (
+                                <span className="block text-xs font-medium">
+                                  Total sin cargar
+                                </span>
+                              )}
                           </td>
                         );
                       }
@@ -2549,7 +2569,7 @@ export default function BalancesPage() {
                             key={col.key}
                             className={`px-4 ${rowPad} text-center`}
                           >
-                            {b._saleLabel}
+                            {b._salePending ? "Total sin cargar" : b._saleLabel}
                           </td>
                         );
                       case "cost_total":
@@ -2577,6 +2597,11 @@ export default function BalancesPage() {
                             className={`px-4 ${rowPad} text-center`}
                           >
                             {b._debtLabel}
+                            {b._salePending && (
+                              <span className="block text-xs font-medium">
+                                A conciliar
+                              </span>
+                            )}
                           </td>
                         );
                       case "operator_paid":

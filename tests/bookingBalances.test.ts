@@ -366,6 +366,71 @@ describe("Conciliación entre Saldos y el desglose por servicio", () => {
       { ARS: 0, USD: 720 },
     ]);
   });
+  it("señala un paquete sin precio y conserva tanto los cobros como el neto", () => {
+    const booking = {
+      services: [
+        { id_service: 1, currency: "ARS", sale_price: 0, cost_price: 850 },
+      ],
+      Receipt: [{ amount: 900, amount_currency: "ARS" }],
+    };
+    for (const mode of ["auto", "manual"] as const) {
+      const totals = (overrides: Partial<BookingFinancialInput>) =>
+        calculateBookingAmounts({ ...booking, ...overrides }, true, mode);
+      expect(totals({ sale_totals: null })).toMatchObject({
+        salePending: true,
+        paid: { ARS: 900 },
+        debt: { ARS: -900 },
+      });
+      expect(totals({ sale_totals: { ARS: "" } }).salePending).toBe(true);
+      expect(totals({ sale_totals: { ARS: 0 } }).salePending).toBe(false);
+      expect(totals({ sale_totals: { USD: 100 } }).salePending).toBe(false);
+      expect(
+        totals({ use_booking_sale_total_override: false }).salePending,
+      ).toBe(false);
+      expect(
+        totals({ services: [{ ...booking.services[0], sale_price: 960 }] }),
+      ).toMatchObject({
+        salePending: false,
+        debt: { ARS: 60 },
+      });
+    }
+    expect(
+      report({ ...booking, use_booking_sale_total_override: true }).amounts
+        .salePending,
+    ).toBe(true);
+  });
+  it("acota la leyenda de cancelación al servicio cuando queda otra moneda pendiente", () => {
+    const input = {
+      services: [
+        { id_service: 1, currency: "ARS", sale_price: 121000 },
+        { id_service: 2, currency: "USD", sale_price: 100 },
+      ],
+      receipts: [
+        { amount_currency: "ARS", amount: 120834, serviceIds: [1] },
+        { amount_currency: "USD", amount: 100, serviceIds: [2] },
+      ],
+      bookingSaleMode: false,
+      manual: false,
+      selectedServiceIds: [2],
+    };
+    expect(reconcileCustomer(input)).toMatchObject({
+      remaining: { USD: 0 },
+      hasPendingOutsideSelection: true,
+    });
+    expect(
+      reconcileCustomer({ ...input, selectedServiceIds: [1, 2] }),
+    ).toMatchObject({
+      remaining: { ARS: 166, USD: 0 },
+      hasPendingOutsideSelection: false,
+    });
+    expect(
+      reconcileCustomer({
+        ...input,
+        bookingSaleMode: true,
+        bookingSaleTotals: { USD: 100 },
+      }).hasPendingOutsideSelection,
+    ).toBe(false);
+  });
   it("mantiene aparte los ajustes no imputados y no los oculta con un saldo cero", () => {
     const { amounts, rows } = report({
       services: [{ id_service: 1, currency: "ARS", sale_price: 1576200 }],

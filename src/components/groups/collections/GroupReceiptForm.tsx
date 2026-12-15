@@ -7,7 +7,10 @@ import {
   addGroupReceiptToPaidByCurrency,
   buildGroupSalesByCurrency,
 } from "@/lib/groups/groupReceiptDebtValidation";
-import { encodeInventoryServiceId } from "@/lib/groups/inventoryServiceRefs";
+import {
+  decodeInventoryServiceId,
+  encodeInventoryServiceId,
+} from "@/lib/groups/inventoryServiceRefs";
 import ReceiptServiceAllocationSection from "@/components/receipts/receipt-form/ReceiptServiceAllocationSection";
 import { useManualServiceAllocations } from "@/hooks/receipts/useManualServiceAllocations";
 import {
@@ -225,6 +228,7 @@ export interface ReceiptFormProps {
   allowAgency?: boolean;
 
   searchContexts?: (q: string) => Promise<GroupFinanceContextOption[]>;
+  availableServices?: ServiceLite[];
   loadServicesForContext?: (contextId: number) => Promise<ServiceLite[]>;
   servicesCacheScope?: string | number | null;
 
@@ -309,6 +313,7 @@ export default function GroupReceiptForm({
   contextId,
   allowAgency = true,
   searchContexts,
+  availableServices,
   loadServicesForContext,
   servicesCacheScope,
   initialServiceIds = [],
@@ -444,21 +449,23 @@ export default function GroupReceiptForm({
     });
 
   /* ===== Services ===== */
-  const { services, loadingServices } = useServicesForGroupContext({
+  const { services: loadedServices, loadingServices } = useServicesForGroupContext({
     contextId: selectedContextId,
     loadServicesForContext,
-    enabled: visible && mode === "context",
+    enabled: !availableServices && visible && mode === "context",
     cacheScope: servicesCacheScope,
   });
+  const services = availableServices ?? loadedServices;
 
   const [selectedServiceIds, setSelectedServiceIds] =
     useState<number[]>(initialServiceIds);
 
   useEffect(() => {
+    if (editingReceiptId) return;
     setSelectedServiceIds((prev) =>
       prev.filter((id) => services.some((s) => s.id_service === id)),
     );
-  }, [services]);
+  }, [editingReceiptId, services]);
 
   const allContextServiceIds = useMemo(
     () => services.map((s) => s.id_service),
@@ -474,10 +481,13 @@ export default function GroupReceiptForm({
         .filter((id) => allContextServiceIds.includes(id)),
     [assignedInventoryIds, allContextServiceIds],
   );
+  const needsCurrencySelection =
+    !hasPassengerTotal && new Set(services.map((s) => s.currency)).size > 1;
   const serviceIdsForContext = useMemo(() => {
     if (mode !== "context" || !selectedContextId) return selectedServiceIds;
     if (selectedServiceIds.length > 0) return selectedServiceIds;
-    if (hasPassengerTotal) return [];
+    if (hasPassengerTotal || editingReceiptId || needsCurrencySelection)
+      return [];
     return assignedServiceIds.length
       ? assignedServiceIds
       : allContextServiceIds;
@@ -486,6 +496,8 @@ export default function GroupReceiptForm({
     selectedContextId,
     selectedServiceIds,
     hasPassengerTotal,
+    needsCurrencySelection,
+    editingReceiptId,
     assignedServiceIds,
     allContextServiceIds,
   ]);
@@ -520,20 +532,14 @@ export default function GroupReceiptForm({
     return userSelectedServices[0].currency;
   }, [userSelectedServices, hasPassengerTotal]);
 
-  useEffect(() => {
-    if (userSelectedServices.length <= 1) return;
-    const first = userSelectedServices[0].currency;
-    if (!userSelectedServices.every((s) => s.currency === first)) {
-      setSelectedServiceIds(
-        userSelectedServices
-          .filter((s) => s.currency === first)
-          .map((s) => s.id_service),
-      );
-    }
-  }, [userSelectedServices]);
-
   const toggleService = (svc: ServiceLite) => {
-    if (lockedCurrency && svc.currency !== lockedCurrency) return;
+    if (
+      !selectedServiceIds.includes(svc.id_service) &&
+      userSelectedServices.some((s) => s.currency !== svc.currency)
+    ) {
+      toast.error("Elegí servicios de una sola moneda para este recibo.");
+      return;
+    }
     setSelectedServiceIds((prev) =>
       prev.includes(svc.id_service)
         ? prev.filter((id) => id !== svc.id_service)
@@ -578,8 +584,16 @@ export default function GroupReceiptForm({
 
   const defaultCurrency: CurrencyCode = freeCurrency;
 
+  const hasUnassignedReference =
+    !!editingReceiptId &&
+    serviceIdsForContext.some(
+      (id) =>
+        decodeInventoryServiceId(id) != null &&
+        !assignedServiceIds.includes(id),
+    );
   const suggestions = useMemo(() => {
-    if (hasPassengerTotal || !selectedServices.length) return null;
+    if (hasPassengerTotal || hasUnassignedReference || !selectedServices.length)
+      return null;
     const currenciesInSelection = new Set(
       selectedServices.map((s) =>
         normalizeCurrencyCodeLoose(s.currency || "ARS"),
@@ -602,7 +616,7 @@ export default function GroupReceiptForm({
       fee: fee > 0 ? fee : null,
       total: total > 0 ? total : null,
     };
-  }, [selectedServices, hasPassengerTotal]);
+  }, [selectedServices, hasPassengerTotal, hasUnassignedReference]);
 
   /* ===== Payments (múltiples líneas) ===== */
   const [paymentLines, setPaymentLines] = useState<PaymentDraft[]>(() => {
@@ -1393,7 +1407,9 @@ export default function GroupReceiptForm({
     return buildGroupSalesByCurrency({
       selectedServiceIds: assignedServiceIds.length
         ? assignedServiceIds
-        : serviceIdsForContext,
+        : serviceIdsForContext.filter(
+            (id) => decodeInventoryServiceId(id) == null,
+          ),
       servicesById: new Map(
         services.map((s) => [
           s.id_service,
@@ -1492,6 +1508,7 @@ export default function GroupReceiptForm({
   const debtSuffix = useMemo(() => {
     if (
       (!hasPassengerTotal && !serviceIdsForContext.length) ||
+      !Object.keys(salesByCurrency).length ||
       !contextReceiptsLoaded
     )
       return "";
@@ -1504,6 +1521,7 @@ export default function GroupReceiptForm({
   }, [
     serviceIdsForContext,
     hasPassengerTotal,
+    salesByCurrency,
     contextReceiptsLoaded,
     debtByCurrency,
     formatDebtLabel,
@@ -1634,10 +1652,16 @@ export default function GroupReceiptForm({
       if (!selectedContextId) e.context = "Elegi un contexto operativo.";
       if (requireServiceSelection && serviceIdsForContext.length === 0)
         e.services = "Selecciona al menos un servicio.";
+      if (
+        !editingReceiptId &&
+        needsCurrencySelection &&
+        !serviceIdsForContext.length
+      )
+        e.services = "Elegí los servicios de la moneda que querés cancelar.";
     }
 
     if (
-      !hasPassengerTotal &&
+      !editingReceiptId &&
       new Set(
         selectedServices.map((s) => normalizeCurrencyCodeLoose(s.currency)),
       ).size > 1
@@ -2089,12 +2113,19 @@ export default function GroupReceiptForm({
               onSubmit={onLocalSubmit}
               className="space-y-8 px-5 pb-8 pt-6 md:space-y-9 md:px-6"
             >
+              {hasUnassignedReference && (
+                <p role="status" className="text-sm font-medium">
+                  Este recibo incluye servicios que hoy no están asignados al
+                  pasajero. Revisá la asignación antes de aumentar el cobro.
+                </p>
+              )}
               <GroupContextSection
                 attachEnabled={attachEnabled}
                 action={action}
                 setAction={setAction}
                 hideContext={true}
                 requireServiceSelection={requireServiceSelection}
+                hasPassengerTotal={hasPassengerTotal}
                 canToggleAgency={canToggleAgency}
                 mode={mode}
                 setMode={setMode}
@@ -2113,7 +2144,7 @@ export default function GroupReceiptForm({
                 effectiveServiceIds={serviceIdsForContext}
                 toggleService={toggleService}
                 serviceDisabledReasons={{}}
-                lockedCurrency={lockedCurrency}
+                lockedCurrency={userSelectedServices[0]?.currency ?? null}
                 effectiveCurrency={effectiveCurrency}
                 errors={errors}
                 formatNum={formatNum}

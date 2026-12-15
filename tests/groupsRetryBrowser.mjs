@@ -593,6 +593,94 @@ async function presentReceipt(group, fixture) {
   return receipts[0].id_travel_group_receipt;
 }
 
+async function testBookingPrice(page, base, fixture) {
+  const agency = { id_agency: fixture.id_agency };
+  const date = new Date("2026-12-01T12:00:00Z");
+  await db.serviceCalcConfig.upsert({
+    where: agency,
+    create: {
+      ...agency,
+      agency_service_calc_config_id: 1,
+      use_booking_sale_total: true,
+    },
+    update: { use_booking_sale_total: true },
+  });
+  const operator = await db.operator.create({
+    data: { ...agency, agency_operator_id: 1, name: "Operador de prueba" },
+  });
+  const booking = await db.booking.create({
+    data: {
+      ...agency,
+      agency_booking_id: 1,
+      id_user: fixture.id_user,
+      titular_id: fixture.groups[0].client,
+      pax_count: 1,
+      status: "Abierta",
+      clientStatus: "Pendiente",
+      operatorStatus: "Pendiente",
+      details: "Paquete de prueba",
+      invoice_type: "",
+      departure_date: date,
+      return_date: date,
+      use_booking_sale_total_override: null,
+    },
+  });
+  await db.service.create({
+    data: {
+      ...agency,
+      booking_id: booking.id_booking,
+      id_operator: operator.id_operator,
+      type: "Traslado",
+      description: "Traslado de prueba",
+      destination: "Prueba",
+      reference: "",
+      currency: "ARS",
+      sale_price: 0,
+      cost_price: 900,
+      departure_date: date,
+      return_date: date,
+    },
+  });
+  const where = { id_booking: booking.id_booking };
+  const options = { waitUntil: "domcontentloaded", timeout: 90_000 };
+  await page.goto(base + "/balances", options);
+  await page.waitForFunction(() =>
+    document.querySelector("table")?.innerText.includes("Total sin cargar"),
+  );
+  // Tanto la herencia como la excepción explícita deben sobrevivir al guardado.
+  for (const override of [null, true]) {
+    if (override) {
+      await db.booking.update({
+        where,
+        data: { use_booking_sale_total_override: true, sale_totals: {} },
+      });
+    }
+    await page.goto(base + "/bookings/services/" + booking.id_booking, options);
+    await page.waitForFunction(() =>
+      document.body.innerText.includes("Falta cargar y guardar el precio pactado."),
+    );
+    await page.locator('input[placeholder="ARS 0,00"]').fill("123456");
+    await button(page, "button", "Guardar venta");
+    await until(async () => {
+      const saved = await db.booking.findUniqueOrThrow({ where });
+      return saved.sale_totals?.ARS === 123456;
+    }, "guardar precio del paquete");
+    const saved = await db.booking.findUniqueOrThrow({ where });
+    assert.equal(saved.use_booking_sale_total_override, override);
+  }
+  await db.serviceCalcConfig.update({
+    where: agency,
+    data: { use_booking_sale_total: false },
+  });
+  await page.reload(options);
+  await page.waitForFunction(() =>
+    document
+      .querySelector('input[placeholder="ARS 0,00"]')
+      ?.value.includes("123.456"),
+  );
+  console.log("Reserva local verificada con modalidad heredada y propia.");
+}
+
 async function testInvoiceIssuance({
   base,
   drops,
@@ -770,6 +858,7 @@ async function testInvoiceIssuance({
     ]);
     assert.equal(type, "confirm");
     assert.match(message, /Factura B/i);
+    assert.match(message, /Total manual · USD 121,00/);
     assert.ok(message.includes(today), message);
     return message;
   }
@@ -950,6 +1039,15 @@ async function testInvoiceIssuance({
     fixture.alternate.id_travel_group_passenger,
     "Pasajero Individual QA",
   );
+  await page.waitForFunction(() =>
+    document
+      .querySelector("#panel-facturacion")
+      ?.innerText.includes("Asignar servicios al pasajero para facturar"),
+  );
+  assert.equal(
+    await page.$('#panel-facturacion [aria-controls="invoice-form-body"]'),
+    null,
+  );
   assert.equal(
     await page.evaluate(() =>
       Array.from(document.querySelectorAll("#panel-facturacion button")).some(
@@ -995,9 +1093,60 @@ async function testInvoiceIssuance({
     "Respuesta cortada después del guardado: cambiar de pasajero conserva su contexto y volver a recuperar devuelve el mismo número y CAE.",
   );
 
+  // El inventario de la salida no es una venta del pasajero alternativo.
+  const alternateId = fixture.alternate.id_travel_group_passenger;
+  await selectPassenger(alternateId, "Pasajero Individual QA");
+  await button(page, "nav button, nav button span", "Cobros");
+  await button(
+    page,
+    "#panel-cobros button",
+    "Asignar servicios o definir el precio del pasajero para cobrar",
+  );
+  await page.waitForSelector("#group-passenger-sale", { visible: true });
+  assert.equal(
+    await page.$eval(
+      "#group-passenger-sale",
+      (el) => el === document.activeElement,
+    ),
+    true,
+  );
+  await db.travelGroupPassenger.update({
+    where: { id_travel_group_passenger: alternateId },
+    data: {
+      metadata: { use_sale_total_override: true, sale_totals: { USD: 300 } },
+    },
+  });
+  await open(loss);
+  await selectPassenger(alternateId, "Pasajero Individual QA");
+  await page.waitForFunction(() =>
+    document
+      .querySelector("#panel-facturacion")
+      ?.innerText.includes("Precio pactado con el pasajero"),
+  );
+  assert.equal(
+    await page.$('#panel-facturacion [aria-controls="invoice-form-body"]'),
+    null,
+  );
+  await button(page, "nav button, nav button span", "Cobros");
+  await button(page, "#panel-cobros button p", "Agregar recibo");
+  await page.waitForSelector("#panel-cobros form", { visible: true });
+  assert.doesNotMatch(
+    await page.$eval("#panel-cobros form", (el) => el.innerText),
+    /Servicio Lote pasajeros QA/,
+  );
+
+  await db.travelGroupPassenger.update({
+    where: { id_travel_group_passenger: deniedByProvider.passenger },
+    data: {
+      metadata: { use_sale_total_override: true, sale_totals: { USD: 300 } },
+    },
+  });
   await open(deniedByProvider);
   await fillInvoice();
-  await confirmInvoice(true);
+  assert.match(
+    await confirmInvoice(true),
+    /Precio total pactado con el pasajero · USD 300,00/,
+  );
   const rejected = await reportWrite(routes(deniedByProvider), 0);
   assert.ok(rejected.status >= 400, JSON.stringify(rejected.body));
   assert.equal(rejected.body.canStartAgain, true);
@@ -1434,6 +1583,7 @@ try {
       total: note.total_amount,
       pdf: pdfPath,
     });
+    await testBookingPrice(page, base, fixture);
   }
 } catch (error) {
   if (page) {
@@ -1465,6 +1615,7 @@ try {
       await tx.travelGroupInvoice.deleteMany({ where });
       await tx.travelGroupClientPayment.deleteMany({ where });
       await tx.travelGroupReceipt.deleteMany({ where });
+      await tx.booking.deleteMany({ where });
       await tx.travelGroup.deleteMany({ where });
       await tx.agency.delete({ where });
       if (fixture.foreignUser) {

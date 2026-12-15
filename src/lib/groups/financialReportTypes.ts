@@ -1,4 +1,6 @@
-export type GroupReportMoney = {
+import type { PassengerBalances } from "./passengerBalances";
+
+export type GroupReportMoney = Partial<PassengerBalances> & {
   currency: string;
   sale?: number;
   paid?: number;

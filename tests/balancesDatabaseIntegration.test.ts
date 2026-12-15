@@ -273,6 +273,64 @@ describe.skipIf(!databaseUrl)("recibos y saldos con PostgreSQL local", () => {
     ).services;
   }
 
+  it.each(["PATCH", "PUT"])(
+    "conserva los precios e intereses al cambiar de modo con %s",
+    async (method) => {
+      const update = (await import("@/pages/api/bookings/[id]")).default;
+      const { id, ids } = await seed(method === "PATCH" ? 950 : 951, [
+        ["ARS", 1200],
+        ["USD", 200],
+      ]);
+      const service = { where: { id_service: ids[0] } };
+      const original = {
+        sale_price: 1200,
+        card_interest: 121,
+        card_interest_21: 21,
+        taxableCardInterest: 100,
+        vatOnCardInterest: 21,
+        cost_price: 10,
+      };
+      await db.service.update({ ...service, data: original });
+      const save = async (changes: Record<string, unknown>) => {
+        const result = await call(update, token, { id: String(id) }, method, {
+          ...(method === "PUT"
+            ? {
+                clientStatus: "Pendiente",
+                operatorStatus: "Pendiente",
+                status: "Abierta",
+                details: "Local",
+                invoice_type: "B",
+                titular_id: clientId,
+                departure_date: "2026-12-01",
+                return_date: "2026-12-01",
+              }
+            : {}),
+          ...changes,
+        });
+        expect(result.status, JSON.stringify(result.body)).toBe(200);
+        expect(await db.service.findUniqueOrThrow(service)).toMatchObject(
+          original,
+        );
+      };
+      try {
+        await save({ use_booking_sale_total_override: true });
+        expect((await list(id)).saleNoInt).toEqual({ ARS: 1200, USD: 200 });
+        await save({ sale_totals: { ARS: " " } });
+        expect((await list(id)).saleNoInt).toEqual({ ARS: 1200, USD: 200 });
+        await save({ sale_totals: { ARS: 0 } });
+        expect((await list(id)).saleNoInt).toEqual({ ARS: 0, USD: 0 });
+        await save({ sale_totals: { USD: 250 } });
+        expect((await list(id)).saleWithInt).toEqual({ ARS: 0, USD: 250 });
+        await save({ use_booking_sale_total_override: false });
+        expect((await list(id)).saleWithInt).toEqual({ ARS: 1321, USD: 200 });
+      } finally {
+        await db.booking.delete({
+          where: { id_booking: id, id_agency: agencyId },
+        });
+      }
+    },
+  );
+
   it("reparte entre todos los destinatarios antes de buscar y respeta el total desactivado", async () => {
     const panel = (await import("@/pages/api/clients/panel")).default;
     const companion = await db.client.create({

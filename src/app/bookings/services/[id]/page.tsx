@@ -926,13 +926,6 @@ export default function ServicesPage() {
       : "";
     const paxLabel = clientCount === 1 ? "pax" : "pasajeros";
 
-    if (
-      !window.confirm(
-        `¿Emitir ${tipoLabel} para ${clientCount} ${paxLabel} y ${serviceCount} servicio(s)?${dateLabel}`,
-      )
-    ) {
-      return;
-    }
     if (!booking?.id_booking) {
       toast.error("No se pudo identificar la reserva.");
       return;
@@ -963,9 +956,11 @@ export default function ServicesPage() {
         .map((raw) => Number(raw))
         .filter((id) => Number.isFinite(id) && id > 0),
     );
+    const invoiceServices = services.filter((svc) =>
+      selectedServiceIds.has(svc.id_service),
+    );
     let distributionReferenceTotal = Number(
-      services
-        .filter((svc) => selectedServiceIds.has(svc.id_service))
+      invoiceServices
         .reduce(
           (sum, svc) =>
             sum +
@@ -1054,6 +1049,21 @@ export default function ServicesPage() {
         );
       }
     }
+
+    const currencies = new Set(
+      invoiceServices.map((s) => normalizeCurrencyCode(s.currency)),
+    );
+    const totalLabel =
+      currencies.size === 1 &&
+      invoiceServices.length === selectedServiceIds.size
+        ? `\nTotal ${manualBuild.manualTotals ? "manual" : "por servicios"} · ${[...currencies][0]} ${distributionReferenceTotal.toLocaleString("es-AR", { minimumFractionDigits: 2 })}`
+        : "";
+    if (
+      !window.confirm(
+        `¿Emitir ${tipoLabel} para ${clientCount} ${paxLabel} y ${serviceCount} servicio(s)?${totalLabel}${dateLabel}`,
+      )
+    )
+      return;
 
     const onlyDigits = (value?: string | null) =>
       String(value ?? "").replace(/\D/g, "");

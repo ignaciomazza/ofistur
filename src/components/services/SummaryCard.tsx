@@ -14,7 +14,10 @@ import type {
 } from "@/types";
 import { useAuth } from "@/context/AuthContext";
 import { outstandingOperatorAmount } from "@/lib/operatorPayments/outstanding";
-import { reconcileCustomer } from "@/utils/receipts/serviceScope";
+import {
+  isBookingSalePending,
+  reconcileCustomer,
+} from "@/utils/receipts/serviceScope";
 import {
   addMoney,
   transferredToClient,
@@ -685,6 +688,11 @@ export default function SummaryCard({
       ? useBookingSaleTotal
       : useBookingSaleTotalCfg;
   const manualMode = agencyMode === "manual" || bookingSaleMode;
+  const salePending = isBookingSalePending(
+    bookingSaleMode,
+    bookingSaleTotals,
+    services,
+  );
 
   /** Normaliza totales por moneda (clave) para evitar códigos no-ISO. */
   const totalsNorm = useMemo(() => {
@@ -2406,13 +2414,20 @@ export default function SummaryCard({
                     <Section title="Deuda del pax">
                       <Row
                         label={manualMode ? "Venta" : "Venta c/ interés"}
-                        value={fmt(debtSummary.saleForDebt, code)}
+                        value={
+                          salePending
+                            ? "Total sin cargar"
+                            : fmt(debtSummary.saleForDebt, code)
+                        }
                       />
                       <Row
                         label="Pagos aplicados"
                         value={fmt(debtSummary.paid, code)}
                       />
-                      <Row label="Deuda" value={fmt(debtSummary.debt, code)} />
+                      <Row
+                        label={salePending ? "Saldo a conciliar" : "Deuda"}
+                        value={fmt(debtSummary.debt, code)}
+                      />
                       {toCredit[code] > 0 && (
                         <p className="mt-2 text-xs">
                           Se acreditaron {fmt(toCredit[code], code)} en cuenta

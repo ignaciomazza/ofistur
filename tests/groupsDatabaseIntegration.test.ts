@@ -1310,6 +1310,287 @@ describe.runIf(!!url)(
         items: [{ money: [{ currency: "USD", paid: 100, balance: 121 }] }],
       });
     });
+    it("keeps a linked booking available only to its own passenger in the same group", async () => {
+      const context = (await import("@/pages/api/groups/[id]/finance/context"))
+        .default;
+      const dates = {
+        departure_date: new Date("2026-12-01T12:00:00Z"),
+        return_date: new Date("2026-12-10T12:00:00Z"),
+      };
+      const booking = await db.booking.create({
+        data: {
+          id_agency: agencyId,
+          id_user: userId,
+          titular_id: clientId,
+          agency_booking_id: 1,
+          travel_group_id: groupId,
+          ...dates,
+          clientStatus: "Pendiente",
+          operatorStatus: "Pendiente",
+          status: "ABIERTO",
+          details: "Reserva vinculada",
+          invoice_type: "B",
+          pax_count: 1,
+        },
+      });
+      const operator = await db.operator.create({
+        data: {
+          id_agency: agencyId,
+          agency_operator_id: 1,
+          name: "Operador local",
+        },
+      });
+      const service = await db.service.create({
+        data: {
+          id_agency: agencyId,
+          agency_service_id: 1,
+          booking_id: booking.id_booking,
+          id_operator: operator.id_operator,
+          type: "ALOJAMIENTO",
+          ...dates,
+          description: "Alojamiento",
+          sale_price: 120,
+          cost_price: 100,
+          currency: "USD",
+          destination: "Norte",
+          reference: "QA",
+        },
+      });
+      const linked = await db.travelGroupPassenger.create({
+        data: {
+          id_agency: agencyId,
+          agency_travel_group_passenger_id: 2,
+          travel_group_id: groupId,
+          booking_id: booking.id_booking,
+        },
+      });
+      const getContext = async (id: number, contextId?: number) => {
+        const result = response();
+        const req = request("GET");
+        req.query.passengerId = String(id);
+        if (contextId) req.query.contextId = String(contextId);
+        await context(req, result.http);
+        return result.res;
+      };
+      expect(
+        (await getContext(linked.id_travel_group_passenger)).body,
+      ).toMatchObject({
+        contextKind: "booking",
+        context: { id_booking: booking.id_booking },
+      });
+      expect((await getContext(passengerId)).body).toMatchObject({
+        contextKind: "group",
+      });
+      expect(
+        (await getContext(passengerId, booking.id_booking)).statusCode,
+      ).toBe(404);
+      const wrong = response();
+      await groupReceipts(
+        request("POST", receiptBody([service.id_service])),
+        wrong.http,
+      );
+      expect(wrong.res.statusCode).toBe(400);
+      const right = response();
+      await groupReceipts(
+        request(
+          "POST",
+          receiptBody([service.id_service], {
+            passengerId: linked.id_travel_group_passenger,
+          }),
+        ),
+        right.http,
+      );
+      expect(right.res.statusCode, JSON.stringify(right.res.body)).toBe(201);
+    });
+    it("does not turn inventory estimates into a sale and still accepts a passenger price without services", async () => {
+      const ref = 900000000 + inventoryId;
+      await db.travelGroupClientPayment.updateMany({
+        where: { id_agency: agencyId, travel_group_passenger_id: passengerId },
+        data: { status: "CANCELADA" },
+      });
+      await db.travelGroupInventory.update({
+        where: { id_travel_group_inventory: inventoryId },
+        data: { note: '[OFI_INV_META]{"saleUnitPrice":2570}[/OFI_INV_META]' },
+      });
+      const rejected = response();
+      await groupReceipts(request("POST", receiptBody([ref])), rejected.http);
+      expect(rejected.res.statusCode).toBe(400);
+      expect(rejected.res.body).toMatchObject({
+        code: "GROUP_FINANCE_SERVICE_NOT_ASSIGNED",
+      });
+      expect(
+        await db.travelGroupReceipt.count({ where: { id_agency: agencyId } }),
+      ).toBe(0);
+      await db.travelGroupPassenger.update({
+        where: { id_travel_group_passenger: passengerId },
+        data: {
+          metadata: {
+            use_sale_total_override: true,
+            sale_totals: { USD: 100 },
+          },
+        },
+      });
+      const accepted = response();
+      await groupReceipts(request("POST", receiptBody([])), accepted.http);
+      expect(accepted.res.statusCode).toBe(201);
+      const stored = await db.travelGroupReceipt.findMany({
+        where: { id_agency: agencyId },
+        select: { service_refs: true },
+      });
+      expect(stored).toEqual([{ service_refs: [] }]);
+    });
+
+    it("reports unpriced collections separately from another passenger's outstanding balance", async () => {
+      const secondClient = await db.client.create({
+        data: {
+          id_agency: agencyId,
+          id_user: userId,
+          agency_client_id: 2,
+          first_name: "Segundo",
+          last_name: "Pasajero de prueba",
+          phone: "",
+          dni_number: "99000456",
+          nationality: "Argentina",
+          gender: "X",
+        },
+      });
+      const second = await db.travelGroupPassenger.create({
+        data: {
+          id_agency: agencyId,
+          client_id: secondClient.id_client,
+          agency_travel_group_passenger_id: 2,
+          travel_group_id: groupId,
+        },
+      });
+      await db.travelGroupPassenger.update({
+        where: { id_travel_group_passenger: passengerId },
+        data: {
+          metadata: {
+            payload: {
+              use_sale_total_override: true,
+              sale_totals: { USD: 2570 },
+            },
+          },
+        },
+      });
+      for (const [index, id] of [
+        passengerId,
+        second.id_travel_group_passenger,
+      ].entries()) {
+        await db.travelGroupReceipt.create({
+          data: {
+            id_agency: agencyId,
+            agency_travel_group_receipt_id: index + 1,
+            travel_group_id: groupId,
+            travel_group_passenger_id: id,
+            client_id: index ? secondClient.id_client : clientId,
+            amount: index ? 2000 : 1070,
+            amount_string: "PRUEBA",
+            amount_currency: "USD",
+            currency: "USD",
+            concept: "Prueba",
+            service_refs: [900000000 + inventoryId],
+            client_ids: [index ? secondClient.id_client : clientId],
+          },
+        });
+      }
+      const req = request("GET");
+      req.query = { context: "balances" };
+      const out = response();
+      await financialReport(req, out.http);
+      expect(out.res.statusCode).toBe(200);
+      expect(out.res.body).toMatchObject({
+        items: [
+          {
+            id: groupId,
+            money: [
+              {
+                currency: "USD",
+                sale: 2570,
+                paid: 3070,
+                balance: -500,
+                passengerDebt: 1500,
+                passengerCredit: 0,
+                collectedWithoutSale: 2000,
+              },
+            ],
+          },
+        ],
+      });
+      const summary = (await import("@/pages/api/groups/[id]/finance/summary"))
+        .default;
+      const update = (
+        await import("@/pages/api/groups/[id]/passengers/single-update")
+      ).default;
+      const assign = (
+        await import("@/pages/api/groups/[id]/inventories/[inventoryId]/assign")
+      ).default;
+      const otherId = second.id_travel_group_passenger;
+      const receipts = () =>
+        db.travelGroupReceipt.findMany({
+          where: { id_agency: agencyId, travel_group_id: groupId },
+          orderBy: { id_travel_group_receipt: "asc" },
+        });
+      const original = await receipts();
+      const checkSummary = async (
+        sale: number,
+        debt: number,
+        withoutSale: number,
+      ) => {
+        const current = response();
+        await summary(request("GET"), current.http);
+        expect(current.res.statusCode, JSON.stringify(current.res.body)).toBe(
+          200,
+        );
+        expect(current.res.body).toMatchObject({
+          summary: {
+            currencies: [
+              {
+                currency: "USD",
+                assignedSale: sale,
+                collected: 3070,
+                passengerDebt: debt,
+                passengerBalance: sale - 3070,
+                passengerCredit: 0,
+                collectedWithoutSale: withoutSale,
+              },
+            ],
+          },
+        });
+      };
+      const setPersonalPrice = async (enabled: boolean) => {
+        const saved = response();
+        await update(
+          request("POST", {
+            passengerIds: [otherId],
+            metadata: {
+              use_sale_total_override: enabled,
+              sale_totals: { USD: 2450 },
+            },
+          }),
+          saved.http,
+        );
+        expect(saved.res.statusCode, JSON.stringify(saved.res.body)).toBe(200);
+      };
+      await checkSummary(2570, 1500, 2000);
+      await setPersonalPrice(true);
+      await checkSummary(5020, 1950, 0);
+      const assignment = request("POST", {
+        passengerId: otherId,
+        saleAmount: 2200,
+      });
+      assignment.query.inventoryId = String(inventoryId);
+      const assigned = response();
+      await assign(assignment, assigned.http);
+      expect(assigned.res.statusCode, JSON.stringify(assigned.res.body)).toBe(
+        201,
+      );
+      await checkSummary(5020, 1950, 0);
+      await setPersonalPrice(false);
+      await checkSummary(4770, 1700, 0);
+      expect(await receipts()).toEqual(original);
+    });
+
     it("rejects unassigned services, another group's inventory, and users without receipt permissions", async () => {
       const { refs } = await receiptFixture();
       const unassigned = await db.travelGroupInventory.create({

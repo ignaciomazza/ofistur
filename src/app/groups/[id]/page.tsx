@@ -18,7 +18,10 @@ import "react-toastify/dist/ReactToastify.css";
 import { AnimatePresence, motion } from "framer-motion";
 import { requestGroupApi } from "@/lib/groups/clientApi";
 import type { GroupFinancePermissions } from "@/lib/groups/financePermissions";
-import { decodeInventoryServiceId } from "@/lib/groups/inventoryServiceRefs";
+import {
+  decodeInventoryServiceId,
+  passengerServices,
+} from "@/lib/groups/inventoryServiceRefs";
 import { normalizeCurrencyCode as normalizeFiscalCurrency } from "@/lib/groups/currency";
 import { getInvoiceCae } from "@/utils/invoiceFiscalAuthorization";
 import { parseAmountInput } from "@/utils/receipts/receiptForm";
@@ -404,13 +407,18 @@ function formatPendingInstallmentAmount(
 }
 
 function formatPendingBreakdown(
-  breakdown: Array<{ currency: string; pending: number }> | null | undefined,
+  breakdown: NonNullable<PassengerItem["pending_payment"]["breakdown"]> = [],
 ): string {
-  if (!Array.isArray(breakdown) || breakdown.length === 0) return "";
-  const parts = breakdown
-    .filter((row) => Math.abs(Number(row.pending)) > 0.01)
-    .map((row) => formatMoney(Number(row.pending), row.currency || "ARS"));
-  return parts.join(" + ");
+  return breakdown
+    .filter((row) => Math.abs(row.pending) > 0.01)
+    .map((row) => {
+      const amount = formatMoney(Math.abs(row.pending), row.currency);
+      if (row.pending > 0) return amount;
+      return row.services > 0
+        ? amount + " a favor"
+        : amount + " sin venta registrada";
+    })
+    .join(" · ");
 }
 
 function formatPassengerBreakdownTotal(
@@ -451,15 +459,13 @@ function getPassengerPendingDisplay(
       ? "services_minus_receipts"
       : "installments_fallback";
   if (source === "services_minus_receipts") {
-    const breakdown = formatPendingBreakdown(
-      pending?.breakdown as
-        | Array<{ currency: string; pending: number }>
-        | undefined,
-    );
+    const breakdown = formatPendingBreakdown(pending?.breakdown);
     const amount =
       breakdown || formatPendingInstallmentAmount(pending?.amount ?? "0");
     return {
-      label: "Saldo pendiente",
+      label: pending?.breakdown?.some((row) => row.pending < -0.01)
+        ? "Saldo por moneda"
+        : "Saldo pendiente",
       summary: amount || "$ 0,00",
       source,
     };
@@ -1727,6 +1733,16 @@ function GroupDetail() {
     financePermissions && !visibleSectionFilters.some((section) => section.id === requestedSection)
       ? "GRUPAL"
       : requestedSection;
+  const focusPassengerSale = useRef(false);
+  useEffect(() => {
+    if (sectionFilter !== "GRUPAL" || !focusPassengerSale.current) return;
+    const heading = document.getElementById("group-passenger-sale");
+    if (heading) {
+      focusPassengerSale.current = false;
+      heading.focus({ preventScroll: true });
+      heading.scrollIntoView({ block: "center" });
+    }
+  }, [sectionFilter, expandedPassengerId]);
   useEffect(() => {
     if (sectionFilter !== "GRUPAL" || linkedInventoryId == null || !inventories.length) return;
     const inventory = document.getElementById(`group-inventory-${linkedInventoryId}`);
@@ -1737,6 +1753,9 @@ function GroupDetail() {
     useState<GroupFinanceSummaryPayload | null>(null);
   const [summaryLoading, setSummaryLoading] = useState(false);
   const [summaryLoadingError, setSummaryLoadingError] = useState<string | null>(
+    null,
+  );
+  const [collectPassengerId, setCollectPassengerId] = useState<number | null>(
     null,
   );
   const [collectContext, setCollectContext] =
@@ -2858,6 +2877,9 @@ function GroupDetail() {
   const fetchCollectFinanceData = useCallback(
     async (clientId: number | null, passengerId: number | null) => {
       const requestId = ++collectFinanceRequestIdRef.current;
+      setCollectPassengerId((previous) =>
+        previous === passengerId ? previous : null,
+      );
       collectPaymentSnapshotRef.current = null;
       if (
         !financePermissions ||
@@ -2977,6 +2999,7 @@ function GroupDetail() {
       }
 
       if (requestId !== collectFinanceRequestIdRef.current) return;
+      setCollectPassengerId(passengerId);
       setCollectLoadingError(errors.length > 0 ? errors[0] : null);
       setCollectLoading(false);
     },
@@ -3280,7 +3303,7 @@ function GroupDetail() {
     manualBase10_5: string;
     manualIva10_5: string;
     manualExempt: string;
-  }): { manualTotals?: ManualTotalsInput; error?: string } => {
+  }): { manualTotals?: ManualTotalsInput; total?: number; error?: string } => {
     if (!data.manualTotalsEnabled) return { manualTotals: undefined };
 
     const manualTotals: ManualTotalsInput = {
@@ -3305,7 +3328,7 @@ function GroupDetail() {
       return { error: validation.error };
     }
 
-    return { manualTotals };
+    return { manualTotals, total: validation.result.impTotal };
   };
 
   const getInvoiceErrorToast = (raw?: string): string => {
@@ -3557,6 +3580,16 @@ function GroupDetail() {
       toast.error("Seleccioná al menos un servicio válido.");
       return;
     }
+    if (
+      selectedServiceIds.some(
+        (id) => !financeContextServices.some((s) => s.id_service === id),
+      )
+    ) {
+      toast.error(
+        "Cambió la asignación. Volvé a elegir los servicios del pasajero.",
+      );
+      return;
+    }
     const selectedCurrencies = new Set(
       financeContextServices
         .filter((service) => selectedServiceIds.includes(service.id_service))
@@ -3653,9 +3686,25 @@ function GroupDetail() {
       },
     );
 
+    const totalLabel =
+      manualBuild.total == null
+        ? ""
+        : `\nTotal manual · ${selectedCurrencies.has("USD") ? "USD" : "ARS"} ${manualBuild.total.toLocaleString("es-AR", { minimumFractionDigits: 2 })}`;
+    const agreed = selectedFinanceInvoicePassenger.use_sale_total_override
+      ? Object.entries(selectedFinanceInvoicePassenger.sale_totals ?? {})
+      : [];
+    const agreedLabel = agreed.length
+      ? "\nPrecio total pactado con el pasajero · " +
+        agreed
+          .map(
+            ([code, amount]) =>
+              `${code} ${amount.toLocaleString("es-AR", { minimumFractionDigits: 2 })}`,
+          )
+          .join(" + ")
+      : "";
     if (
       !window.confirm(
-        `¿Solicitar a ARCA la autorización de ${tipoLabel} para ${paxName} y ${serviceCount} servicio(s)?${dateLabel}`,
+        `¿Solicitar a ARCA la autorización de ${tipoLabel} para ${paxName} y ${serviceCount} servicio(s)?${totalLabel}${agreedLabel}${dateLabel}`,
       )
     )
       return;
@@ -3701,70 +3750,56 @@ function GroupDetail() {
       ? collectContext.services
       : [];
   }, [collectContext?.services]);
-  const collectServicesByContextRef = useRef<Map<number, ServiceLite[]>>(
-    new Map(),
-  );
-
-  useEffect(() => {
-    collectServicesByContextRef.current.clear();
-  }, [groupId, selectedCollectPassenger?.id_travel_group_passenger]);
-
-  const loadCollectServicesForContext = useCallback(
-    async (contextId: number): Promise<ServiceLite[]> => {
-      const normalizedContextId = Number(contextId);
-      if (!Number.isFinite(normalizedContextId) || normalizedContextId <= 0) {
-        return [];
-      }
-
-      const cached =
-        collectServicesByContextRef.current.get(normalizedContextId);
-      if (cached) return cached;
-
-      if (
-        Number(
-          collectContext?.id_context ?? collectContext?.id_booking ?? 0,
-        ) === normalizedContextId &&
-        collectContextServices.length > 0
-      ) {
-        const local = collectContextServices.map(toReceiptServiceLite);
-        collectServicesByContextRef.current.set(normalizedContextId, local);
-        return local;
-      }
-
-      const payload = await requestGroupApi<{
-        context?: GroupFinanceContextPayload;
-        booking?: GroupFinanceContextPayload;
-      }>(
-        `/api/groups/${encodeURIComponent(groupId)}/finance/context?contextId=${normalizedContextId}&bookingId=${normalizedContextId}&passengerId=${encodeURIComponent(String(selectedCollectPassenger?.id_travel_group_passenger ?? ""))}`,
-        {
-          credentials: "include",
-          cache: "no-store",
-        },
-        "No pudimos cargar servicios del contexto financiero.",
-      );
-
-      const resolvedContext = pickFinanceContext(payload);
-      const remoteServices = Array.isArray(resolvedContext?.services)
-        ? resolvedContext.services
-        : [];
-      const mapped = remoteServices.map(toReceiptServiceLite);
-      collectServicesByContextRef.current.set(normalizedContextId, mapped);
-      return mapped;
-    },
-    [
-      collectContext?.id_context,
-      collectContext?.id_booking,
+  // El contexto ya se cargó para este pasajero. Otra caché por salida podría
+  // conservar un precio anterior o la asignación previa a una edición.
+  const receiptServices = useMemo(() => {
+    const assigned = selectedCollectPassenger?.assigned_inventory_ids ?? [];
+    return passengerServices(
       collectContextServices,
-      groupId,
-      selectedCollectPassenger?.id_travel_group_passenger,
+      assigned,
+      editingCollectReceipt?.serviceIds ?? [],
+    ).map((service) => {
+      const item = toReceiptServiceLite(service);
+      const inventoryId = decodeInventoryServiceId(item.id_service);
+      // Una referencia histórica permite editar el recibo, pero el importe
+      // estimado del inventario no es una sugerencia de cobro al pasajero.
+      if (inventoryId != null && !assigned.includes(inventoryId)) {
+        item.sale_price = undefined;
+        item.card_interest = undefined;
+      }
+      return item;
+    });
+  }, [
+    collectContextServices,
+    selectedCollectPassenger?.assigned_inventory_ids,
+    editingCollectReceipt?.serviceIds,
+  ]);
+
+  const financeContextServices = useMemo<Service[]>(
+    () =>
+      passengerServices(
+        financeContext?.services ?? [],
+        selectedFinancePassenger?.assigned_inventory_ids,
+      ),
+    [
+      financeContext?.services,
+      selectedFinancePassenger?.assigned_inventory_ids,
     ],
   );
 
-  const financeContextServices = useMemo<Service[]>(() => {
-    return Array.isArray(financeContext?.services)
-      ? financeContext.services
-      : [];
-  }, [financeContext?.services]);
+  const openPassengerSale = (passenger: PassengerItem) => {
+    focusPassengerSale.current = true;
+    if (!filteredPassengers.includes(passenger)) {
+      setPassengerSearch("");
+      setPassengerStatusFilter("ALL");
+    }
+    handleOpenPassengerValuePanel(passenger);
+    const next = new URLSearchParams(searchParams?.toString());
+    next.set("section", "group");
+    for (const key of ["operatorId", "dueId", "view", "inventoryId"])
+      next.delete(key);
+    window.history.pushState(null, "", "?" + next);
+  };
 
   const paymentsContextServices = useMemo<Service[]>(() => {
     return Array.isArray(paymentsContext?.services)
@@ -6319,7 +6354,9 @@ function GroupDetail() {
                 <p className={FLAT_NOTE_CLASS}>
                   El pasajero activo no tiene contexto financiero válido.
                 </p>
-              ) : !collectContext ? (
+              ) : !collectContext ||
+                collectPassengerId !==
+                  selectedCollectPassenger.id_travel_group_passenger ? (
                 <p className={FLAT_NOTE_CLASS}>
                   {collectLoading
                     ? "Cargando datos de cobro..."
@@ -6386,6 +6423,19 @@ function GroupDetail() {
                         <p className={FLAT_WARN_CLASS}>
                           No tenés permisos para crear o editar recibos.
                         </p>
+                      ) : !editingCollectReceipt &&
+                        !receiptServices.length &&
+                        !selectedCollectPassenger.use_sale_total_override ? (
+                        <button
+                          type="button"
+                          className="text-sm font-medium underline underline-offset-4"
+                          onClick={() =>
+                            openPassengerSale(selectedCollectPassenger)
+                          }
+                        >
+                          Asignar servicios o definir el precio del pasajero
+                          para cobrar
+                        </button>
                       ) : (
                         <GroupReceiptForm
                           key={`collect-receipt-${selectedCollectPassenger.id_travel_group_passenger}-${editingCollectReceipt?.id_receipt ?? "new"}`}
@@ -6486,8 +6536,7 @@ function GroupDetail() {
                                 ? `Cliente ${selectedCollectClientId}`
                                 : "Pasajero activo"
                           }
-                          loadServicesForContext={loadCollectServicesForContext}
-                          servicesCacheScope={`${groupId}:${selectedCollectPassenger.id_travel_group_passenger}`}
+                          availableServices={receiptServices}
                           onSubmit={async (payload) => {
                             const normalizedPayload = {
                               ...payload,
@@ -6834,7 +6883,31 @@ function GroupDetail() {
                   {invoiceAttempt.ready &&
                     (!invoiceAttempt.pending || invoiceAttempt.pending.canResubmit) && (
                       <section className="space-y-4">
-                        {token && selectedFinanceInvoiceClientId ? (
+                        {selectedFinancePassenger.use_sale_total_override && (
+                          <p className="mb-2 text-sm">
+                            Precio pactado con el pasajero{" "}
+                            <strong>
+                              {Object.entries(
+                                selectedFinancePassenger.sale_totals ?? {},
+                              )
+                                .map(([code, amount]) =>
+                                  formatMoney(amount, code),
+                                )
+                                .join(" + ")}
+                            </strong>
+                          </p>
+                        )}
+                        {!financeContextServices.length ? (
+                          <button
+                            type="button"
+                            className="text-sm font-medium underline underline-offset-4"
+                            onClick={() =>
+                              openPassengerSale(selectedFinancePassenger)
+                            }
+                          >
+                            Asignar servicios al pasajero para facturar
+                          </button>
+                        ) : token && selectedFinanceInvoiceClientId ? (
                           <GroupInvoiceForm
                             formData={financeInvoiceFormData}
                             availableServices={financeContextServices}
@@ -7283,7 +7356,11 @@ function GroupDetail() {
                               <div className="space-y-4 bg-sky-50/35 p-3 dark:bg-sky-950/10 md:px-4">
                                 <div className="rounded-2xl border border-sky-300/60 bg-white/80 p-3 dark:border-sky-600/30 dark:bg-sky-950/20">
                                   <div className="flex flex-wrap items-center justify-between gap-3">
-                                    <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                                    <p
+                                      id="group-passenger-sale"
+                                      tabIndex={-1}
+                                      className="text-sm font-semibold text-slate-900 dark:text-slate-100"
+                                    >
                                       Total venta del pasajero
                                     </p>
                                     <button

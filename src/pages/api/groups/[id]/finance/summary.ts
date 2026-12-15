@@ -251,6 +251,7 @@ export default async function handler(
           ...scopedWhere,
         },
         select: {
+          travel_group_passenger_id: true,
           amount: true,
           amount_currency: true,
           payment_fee_amount: true,
@@ -350,6 +351,7 @@ export default async function handler(
         status: item.status,
       })),
       receipts: receipts.map((receipt) => ({
+        travel_group_passenger_id: receipt.travel_group_passenger_id,
         amount: receipt.amount,
         amount_currency: receipt.amount_currency,
         payment_fee_amount: receipt.payment_fee_amount,

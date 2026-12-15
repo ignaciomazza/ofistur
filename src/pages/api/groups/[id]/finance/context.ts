@@ -291,15 +291,13 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
 
   let bookingIds: number[] = [];
   if (contextId && !isSyntheticContextBookingId(contextId)) {
-    bookingIds = [contextId];
+    if (!passenger || passenger.booking_id === contextId)
+      bookingIds = [contextId];
   } else if (syntheticContextRequested) {
     bookingIds = [];
-  } else if (
-    passenger &&
-    typeof passenger.booking_id === "number" &&
-    passenger.booking_id > 0
-  ) {
-    bookingIds = [passenger.booking_id];
+  } else if (passenger) {
+    // Solo las consultas generales de la salida pueden tomar otra reserva.
+    if (passenger.booking_id) bookingIds = [passenger.booking_id];
   } else {
     bookingIds = await findBookingIdsForScope({
       agencyId: ctx.auth.id_agency,

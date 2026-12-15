@@ -132,8 +132,26 @@ export default function GroupFinancialReport({
     : [
         { key: "sale", label: "Venta asignada" },
         { key: "paid", label: "Cobrado" },
-        { key: "balance", label: "Saldo de pasajeros" },
+        { key: "balance", label: "Saldo neto" },
       ];
+  if (
+    !operator &&
+    rows.some((row) =>
+      row.money.some(
+        (money) => money.passengerCredit || money.collectedWithoutSale,
+      ),
+    )
+  ) {
+    const scope = origin === "all" ? " (grupales)" : "";
+    fields.push(
+      { key: "passengerDebt", label: "Pendiente de cobro" + scope },
+      { key: "passengerCredit", label: "A favor de pasajeros" + scope },
+      {
+        key: "collectedWithoutSale",
+        label: "Cobrado sin venta en esta moneda" + scope,
+      },
+    );
+  }
   const totals = useMemo(() => {
     const result: StandardReportMoney = {};
     if (origin === "all")
@@ -146,6 +164,9 @@ export default function GroupFinancialReport({
           "sale",
           "paid",
           "balance",
+          "passengerDebt",
+          "passengerCredit",
+          "collectedWithoutSale",
           "operatorCollected",
           "operatorPaid",
           "operatorDue",
