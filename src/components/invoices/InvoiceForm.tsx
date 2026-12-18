@@ -370,6 +370,9 @@ interface InvoiceFormProps {
   lockClientSelection?: boolean;
   lockedClientLabel?: string | null;
   requireManualTotals?: boolean;
+  manualReason?: string;
+  automaticInventory?: boolean;
+  blockedByInternalRecord?: boolean;
   fiscalAction?: boolean;
 }
 
@@ -388,6 +391,9 @@ export default function InvoiceForm({
   lockClientSelection = false,
   lockedClientLabel = null,
   requireManualTotals = false,
+  manualReason,
+  automaticInventory = false,
+  blockedByInternalRecord = false,
   fiscalAction = false,
 }: InvoiceFormProps) {
   const showForm = collapsible ? isFormVisible : true;
@@ -398,65 +404,7 @@ export default function InvoiceForm({
     }
   }, [formData.tipoFactura, updateFormData]);
 
-  /* ========= Cotización (lazy con cache TTL) ========= */
-  const [fetchedExchangeRate, setFetchedExchangeRate] = useState<string>("");
-  const [rateStatus, setRateStatus] = useState<
-    "idle" | "loading" | "ok" | "error"
-  >("idle");
-
-  // Cache en memoria para evitar re-fetch por 5 min sin depender de estado
-  const rateCacheRef = useRef<{ ts: number; value: string } | null>(null);
   const itemsSeededRef = useRef(false);
-
-  useEffect(() => {
-    if (!token || !isFormVisible) return; // solo cuando se abre el form
-    if (formData.exchangeRate && formData.exchangeRate.trim() !== "") return; // si el usuario la completó manualmente, no fetchear
-
-    const TTL_MS = 5 * 60 * 1000;
-    const now = Date.now();
-
-    // Cache hit dentro del TTL
-    const cached = rateCacheRef.current;
-    if (cached && now - cached.ts < TTL_MS) {
-      setFetchedExchangeRate(cached.value);
-      setRateStatus("ok");
-      return;
-    }
-
-    const ac = new AbortController();
-    (async () => {
-      try {
-        setRateStatus("loading");
-        const res = await authFetch(
-          `/api/exchangeRate?ts=${Date.now()}`,
-          { cache: "no-store", signal: ac.signal },
-          token || undefined,
-        );
-        const raw = await res.text();
-        if (!res.ok) throw new Error("Exchange rate fetch failed");
-        const data = JSON.parse(raw);
-
-        if (data?.success && data.rate != null) {
-          const val = String(data.rate);
-          setFetchedExchangeRate(val);
-          setRateStatus("ok");
-          rateCacheRef.current = { ts: now, value: val };
-        } else {
-          setFetchedExchangeRate("");
-          setRateStatus("error");
-          rateCacheRef.current = null;
-        }
-      } catch {
-        if (!ac.signal.aborted) {
-          setFetchedExchangeRate("");
-          setRateStatus("error");
-          rateCacheRef.current = null;
-        }
-      }
-    })();
-
-    return () => ac.abort();
-  }, [token, isFormVisible, formData.exchangeRate]);
 
   /* ========= Helpers ========= */
   const arraysEqual = (a: string[], b: string[]) =>
@@ -909,16 +857,77 @@ export default function InvoiceForm({
   const hasMultipleCurrencies = selectedCurrencies.size > 1;
   const invalidGroupCurrency = fiscalAction && (hasMultipleCurrencies ||
     [...selectedCurrencies].some((currency) => currency !== "ARS" && currency !== "USD"));
-  const groupServicesReady = selectedServices.length > 0 && !invalidGroupCurrency;
+  const groupServicesReady =
+    selectedServices.length > 0 && !invalidGroupCurrency && !blockedByInternalRecord;
   const showInvoiceDetails = !fiscalAction || groupServicesReady;
+  const showExchangeRate =
+    !fiscalAction || (groupServicesReady && selectedCurrencies.has("USD"));
+  const [fetchedExchangeRate, setFetchedExchangeRate] = useState("");
+  const [rateStatus, setRateStatus] = useState<
+    "idle" | "loading" | "ok" | "error"
+  >("idle");
+  const rateCacheRef = useRef<{ ts: number; value: string } | null>(null);
+
+  useEffect(() => {
+    if (!token || !isFormVisible || !showExchangeRate || formData.exchangeRate?.trim()) {
+      setRateStatus("idle");
+      setFetchedExchangeRate("");
+      return;
+    }
+    const cached = rateCacheRef.current;
+    if (cached && Date.now() - cached.ts < 5 * 60 * 1000) {
+      setFetchedExchangeRate(cached.value);
+      setRateStatus("ok");
+      return;
+    }
+
+    // Esta consulta es orientativa. Nunca cambia el dato ingresado ni emite.
+    const ac = new AbortController();
+    setFetchedExchangeRate("");
+    setRateStatus("loading");
+    const timeout = window.setTimeout(() => {
+      ac.abort();
+      setRateStatus("error");
+    }, 10_000);
+    void (async () => {
+      try {
+        const res = await authFetch(
+          `/api/exchangeRate?ts=${Date.now()}`,
+          { cache: "no-store", signal: ac.signal },
+          token,
+        );
+        const data = await res.json();
+        if (ac.signal.aborted) return;
+        if (!res.ok || !data?.success || !(Number(data.rate) > 0)) {
+          setRateStatus("error");
+          return;
+        }
+        const value = String(data.rate);
+        rateCacheRef.current = { ts: Date.now(), value };
+        setFetchedExchangeRate(value);
+        setRateStatus("ok");
+      } catch {
+        if (!ac.signal.aborted) setRateStatus("error");
+      } finally {
+        window.clearTimeout(timeout);
+      }
+    })();
+    return () => {
+      window.clearTimeout(timeout);
+      ac.abort();
+    };
+  }, [token, isFormVisible, showExchangeRate, formData.exchangeRate]);
+
   const manualEnabled = formData.manualTotalsEnabled;
   const manualToggleDisabled = hasMultipleCurrencies;
 
   useEffect(() => {
     if (manualEnabled && manualToggleDisabled) {
       updateFormData("manualTotalsEnabled", false);
+    } else if (!manualEnabled && !manualToggleDisabled && requireManualTotals) {
+      updateFormData("manualTotalsEnabled", true);
     }
-  }, [manualEnabled, manualToggleDisabled, updateFormData]);
+  }, [manualEnabled, manualToggleDisabled, requireManualTotals, updateFormData]);
 
   const parseManualValue = (value?: string) => {
     const parsed = parseAmountInput(value || "");
@@ -954,7 +963,7 @@ export default function InvoiceForm({
     return computeManualTotals(manualTotalsDraft);
   }, [manualEnabled, manualInputTouched, manualTotalsDraft]);
 
-  const groupAmountsReady = !manualEnabled || manualValidation?.ok === true;
+  const groupAmountsReady = manualEnabled ? manualValidation?.ok === true : !requireManualTotals;
   const manualValidationError = useMemo(() => {
     if (!manualValidation || manualValidation.ok) return null;
     return manualValidation.error;
@@ -1015,7 +1024,7 @@ export default function InvoiceForm({
           preferDotDecimal: shouldPreferDotDecimal(e),
         });
         updateFormData(field, formatted);
-        if (requireManualTotals && (field === "manualBase21" || field === "manualBase10_5")) {
+        if ((requireManualTotals || automaticInventory) && (field === "manualBase21" || field === "manualBase10_5")) {
           const standardRate = field === "manualBase21";
           const base = parseAmountInput(formatted);
           const vat = base == null ? "" : (base * (standardRate ? 0.21 : 0.105)).toFixed(2);
@@ -1025,7 +1034,7 @@ export default function InvoiceForm({
           );
         }
       },
-    [manualCurrency, requireManualTotals, updateFormData],
+    [manualCurrency, requireManualTotals, automaticInventory, updateFormData],
   );
 
   const selectedClientEntries = useMemo(
@@ -2335,7 +2344,12 @@ export default function InvoiceForm({
                     })}
                   </div>
                 )}
-                {invalidGroupCurrency ? (
+                {blockedByInternalRecord ? (
+                  <p role="alert" className="mt-2 text-sm text-amber-800 dark:text-amber-200">
+                    Hay un registro interno anterior para este pasajero que puede incluir estos servicios.
+                    La emisión está bloqueada para evitar duplicados. Revisá los registros internos históricos y verificá en ARCA si ya se facturó.
+                  </p>
+                ) : invalidGroupCurrency ? (
                   <p role="alert" className="mt-2 text-sm text-amber-700">
                     Elegí servicios de una sola moneda, ARS o USD.
                   </p>
@@ -2354,11 +2368,33 @@ export default function InvoiceForm({
               </div>
             </Section>
 
-            {requireManualTotals && groupServicesReady && (
-              <Section title="Desglose fiscal">
+            {automaticInventory && groupServicesReady && (
+              <Section
+                title={manualEnabled ? "Importes manuales" : "Desglose fiscal automático"}
+                desc={manualEnabled
+                  ? "Completá los importes a facturar para este pasajero."
+                  : "Se usa la venta completa de los servicios elegidos. Para facturar una parte, usá importes manuales."}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 text-sm md:col-span-2">
+                  <span>Venta seleccionada <strong>{manualFormatter.format(selectedServicesTotal)}</strong></span>
+                  <button type="button" disabled={isSubmitting}
+                    className="rounded-full border px-4 py-1 text-xs font-medium"
+                    onClick={() => updateFormData("manualTotalsEnabled", !manualEnabled)}>
+                    {manualEnabled ? "Volver al cálculo automático" : "Usar importes manuales"}
+                  </button>
+                </div>
+              </Section>
+            )}
+            {(requireManualTotals || (automaticInventory && manualEnabled)) && groupServicesReady && (
+              <Section
+                title="Desglose fiscal"
+                desc={`${manualReason ?? ""} Ingresá las bases o el importe exento que correspondan. El IVA se calcula al completar cada base.`.trim()}
+              >
+                {!automaticInventory && (
                 <div className="text-sm md:col-span-2">
                   Venta seleccionada <strong>{manualFormatter.format(selectedServicesTotal)}</strong>
                 </div>
+                )}
                 {taxFields}
                 <div className="flex items-end justify-between gap-2 border-t border-sky-200/60 pt-3 text-sm font-semibold md:col-span-2">
                   <span>Total a facturar</span>
@@ -2475,7 +2511,7 @@ export default function InvoiceForm({
             </Section>
 
             <Section
-              visible={!requireManualTotals && showInvoiceDetails}
+              visible={!requireManualTotals && !automaticInventory && showInvoiceDetails}
               title="Importes manuales"
               desc="Opcional: sobrescribe el desglose automático de los servicios."
             >
@@ -2586,7 +2622,7 @@ export default function InvoiceForm({
             </Section>
 
             <Section
-              visible={!fiscalAction || (groupServicesReady && selectedCurrencies.has("USD"))}
+              visible={showExchangeRate}
               title="Cotización"
               desc="Completá solo si la factura se emite en USD."
             >
@@ -2607,9 +2643,14 @@ export default function InvoiceForm({
                   className={inputBase}
                 />
                 {rateStatus === "loading" && (
-                  <div className="ml-1 mt-1 text-xs opacity-70">
-                    <Spinner />
-                  </div>
+                  <p role="status" className="ml-1 mt-1 text-xs opacity-70">
+                    Consultando la cotización del dólar…
+                  </p>
+                )}
+                {rateStatus === "error" && (
+                  <p role="status" className="ml-1 mt-1 text-xs">
+                    No pudimos mostrar la cotización. Podés ingresarla o dejar el campo vacío para consultarla al emitir.
+                  </p>
                 )}
                 {rateStatus === "ok" && fetchedExchangeRate && (
                   <div className="ml-1 mt-1 text-xs opacity-70">
@@ -2843,7 +2884,12 @@ export default function InvoiceForm({
               </div>
             </Section>
 
-            <div className="sticky bottom-2 z-10 flex justify-end">
+            <div className="sticky bottom-2 z-10 flex items-center justify-end gap-3">
+              {fiscalAction && groupServicesReady && !groupAmountsReady && (
+                <p role="status" className="rounded-xl bg-amber-50 px-3 py-2 text-sm text-amber-950 dark:bg-amber-950 dark:text-amber-100">
+                  {manualValidationError || "Completá el desglose fiscal para habilitar la emisión."}
+                </p>
+              )}
               <button
                 type="submit"
                 disabled={
@@ -2851,7 +2897,7 @@ export default function InvoiceForm({
                   (fiscalAction && (!groupServicesReady || !groupAmountsReady))
                 }
                 aria-busy={isSubmitting}
-                className={`rounded-full px-6 py-2 disabled:cursor-not-allowed disabled:opacity-50 shadow-sm shadow-sky-950/20 transition active:scale-[0.98] ${
+                className={`rounded-full px-6 py-2 shadow-sm shadow-sky-950/20 transition active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 ${
                   isSubmitting
                     ? "cursor-not-allowed bg-sky-950/20 text-white/60 dark:bg-white/5 dark:text-white/40"
                     : "bg-sky-100 text-sky-950 dark:bg-white/10 dark:text-white"

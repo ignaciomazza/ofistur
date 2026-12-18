@@ -1,6 +1,7 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import { Prisma } from "@prisma/client";
 import prisma from "@/lib/prisma";
+import { inventoryNoteLimit } from "@/lib/groups/inventoryInvoiceTax";
 import {
   canWriteGroups,
   isLockedGroupStatus,
@@ -410,7 +411,7 @@ export default async function handler(
     }
 
     if (body.note !== undefined) {
-      const note = parseOptionalString(body.note, 1000);
+      const note = parseOptionalString(body.note, inventoryNoteLimit(body.note));
       if (note === undefined) {
         return groupApiError(res, 400, "La nota del servicio es inválida.", {
           code: "GROUP_INVENTORY_NOTE_INVALID",

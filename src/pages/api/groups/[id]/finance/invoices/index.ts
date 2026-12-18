@@ -162,6 +162,7 @@ export default async function handler(
         ...internal.map((invoice) => ({
           id_invoice: -invoice.id_travel_group_invoice,
           internal_group_invoice_id: invoice.id_travel_group_invoice,
+          internal_service_refs: invoice.service_refs,
           agency_invoice_id: invoice.agency_travel_group_invoice_id,
           id_agency: invoice.id_agency,
           public_id: null,
@@ -243,6 +244,7 @@ export default async function handler(
       ctx,
       passengerId,
       serviceIds,
+      body.manualTotals == null ? { revisions: body.inventoryTaxRevisions } : undefined,
     );
     if (body.clientId != null && Number(body.clientId) !== source.clientId)
       return groupApiError(

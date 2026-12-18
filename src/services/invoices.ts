@@ -113,6 +113,7 @@ export interface GroupInvoiceSource {
   clientId: number;
   serviceDetails: ServiceDetail[];
   inventoryServiceIds: number[];
+  inventoryTaxVerified?: boolean;
 }
 
 interface CreateResult {
@@ -383,7 +384,7 @@ export async function createInvoices(
   if (groupSource && (clientIds.length !== 1 || clientIds[0] !== groupSource.clientId)) {
     return {success:false,message:"El receptor no corresponde al pasajero de la grupal."};
   }
-  if (groupSource?.inventoryServiceIds.length && !manualTotals) {
+  if (groupSource?.inventoryServiceIds.length && !manualTotals && !groupSource.inventoryTaxVerified) {
     return {success:false,message:"Completá los importes manuales y su desglose fiscal antes de emitir los servicios grupales."};
   }
   const rawServices = groupSource ? [] : await prisma.service.findMany({

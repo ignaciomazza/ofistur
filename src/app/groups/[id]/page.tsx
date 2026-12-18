@@ -16,8 +16,20 @@ import { useParams, useSearchParams } from "next/navigation";
 import { toast, ToastContainer } from "react-toastify";
 import "react-toastify/dist/ReactToastify.css";
 import { AnimatePresence, motion } from "framer-motion";
-import { requestGroupApi } from "@/lib/groups/clientApi";
+import { GroupApiRequestError, requestGroupApi } from "@/lib/groups/clientApi";
 import type { GroupFinancePermissions } from "@/lib/groups/financePermissions";
+import {
+  matchesInventoryTaxReference,
+  inventoryItemTaxCategory,
+  inventoryNoteLimit,
+  readInventoryTaxInput,
+  type InventoryInvoiceTax,
+  type InventoryTaxInput,
+} from "@/lib/groups/inventoryInvoiceTax";
+import InventoryTaxFields, {
+  inventoryTaxDraft,
+  previewInventoryTax,
+} from "@/components/groups/billing/InventoryTaxFields";
 import {
   decodeInventoryServiceId,
   passengerServices,
@@ -222,11 +234,13 @@ type FinanceCurrencyOption = {
 };
 
 type ServiceCalcConfigPayload = {
+  billing_breakdown_mode?: string;
   transfer_fee_pct?: number | string | null;
 };
 
 type InventoryFinancialMeta = {
   v: 1;
+  invoiceTax?: InventoryTaxInput | null;
   pricingMode?: "MANUAL" | "VENTA_TOTAL";
   billingMode?: "AUTO" | "MANUAL";
   operatorId?: number | null;
@@ -321,6 +335,7 @@ type ClientConfigPayload = {
 } | null;
 
 type InventoryDraft = {
+  tax: ReturnType<typeof inventoryTaxDraft>;
   departure_id: string;
   inventory_type: string;
   service_type: string;
@@ -650,6 +665,7 @@ function parseInventoryNote(note: string | null | undefined): {
       exemptAmount: normalizeMoneyValue(parsed.exemptAmount),
       otherTaxes: normalizeMoneyValue(parsed.otherTaxes),
       transferFeePct: normalizeMoneyValue(parsed.transferFeePct),
+      invoiceTax: readInventoryTaxInput(parsed.invoiceTax),
     };
     return { noteText: text, meta };
   } catch {
@@ -676,6 +692,7 @@ function buildInventoryNote(
     exemptAmount: normalizeMoneyValue(meta.exemptAmount),
     otherTaxes: normalizeMoneyValue(meta.otherTaxes),
     transferFeePct: normalizeMoneyValue(meta.transferFeePct),
+    invoiceTax: meta.invoiceTax ?? undefined,
   };
   const hasMeaningfulValue = Object.entries(compact).some(([key, value]) => {
     if (key === "v") return false;
@@ -807,8 +824,24 @@ const emptyInvoiceAmounts = {
   manualExempt: "",
 };
 
-function includesInventoryService(services: string[]) {
-  return services.some((id) => decodeInventoryServiceId(Number(id)) != null);
+type InvoiceService = Service & { inventoryTax?: InventoryInvoiceTax };
+
+function inventoryBilling(services: string[], available: InvoiceService[]) {
+  const ids = services.map(Number);
+  if (!ids.some((id) => decodeInventoryServiceId(id) != null)) return {};
+  const revisions: Record<number, string> = {};
+  let total = 0;
+  for (const id of ids) {
+    const service = available.find((item) => item.id_service === id);
+    const tax = service?.inventoryTax;
+    if (!service || !tax || "reason" in tax) {
+      const reason = tax && "reason" in tax ? tax.reason : "Falta un desglose fiscal confirmado.";
+      return { reason: service?.description ? `${service.description} · ${reason}` : reason };
+    }
+    revisions[id] = tax.revision;
+    total += Number(service.sale_price);
+  }
+  return { revisions, total };
 }
 
 const createEmptyInvoiceFormData = (): InvoiceFormData => ({
@@ -1428,7 +1461,7 @@ function defaultDepartureDraft(
 }
 
 function defaultInventoryDraft(
-  source?: Partial<GroupInventoryItem>,
+  source?: GroupInventoryItem,
   options?: {
     defaultTransferFeePct?: number;
     operators?: OperatorOption[];
@@ -1469,8 +1502,12 @@ function defaultInventoryDraft(
     label: source?.label ?? "",
     provider: source?.provider ?? "",
     locator: source?.locator ?? "",
-    pricing_mode: "MANUAL",
-    billing_mode: "AUTO",
+    pricing_mode: meta?.pricingMode ?? "MANUAL",
+    billing_mode: meta?.billingMode ?? "AUTO",
+    tax: {
+      ...inventoryTaxDraft(meta?.invoiceTax),
+      confirmed: Boolean(source && meta?.invoiceTax && matchesInventoryTaxReference(source, meta.invoiceTax)),
+    },
     total_qty: source?.total_qty != null ? String(source.total_qty) : "",
     assigned_qty:
       source?.assigned_qty != null ? String(source.assigned_qty) : "0",
@@ -1696,6 +1733,7 @@ function GroupDetail() {
     null,
   );
   const [defaultTransferFeePct, setDefaultTransferFeePct] = useState(2.4);
+  const [billingMode, setBillingMode] = useState<string | null>(null);
   const [showInventoryForm, setShowInventoryForm] = useState(false);
   const [showInventoryInternalNote, setShowInventoryInternalNote] =
     useState(false);
@@ -1712,9 +1750,10 @@ function GroupDetail() {
       useSaleTotalOverride: false,
       saleTotals: {},
     });
-  const [inventoryDraft, setInventoryDraft] = useState<InventoryDraft>(() =>
-    defaultInventoryDraft(undefined, { defaultTransferFeePct: 2.4 }),
-  );
+  const [inventoryDraft, setInventoryDraft] = useState<InventoryDraft>(() => ({
+    ...defaultInventoryDraft(),
+    transfer_fee_pct: "", // Filled when the agency settings arrive.
+  }));
   const visibleSectionFilters = useMemo(
     () =>
       SECTION_FILTERS.filter((section) => {
@@ -2014,14 +2053,18 @@ function GroupDetail() {
           const parsedTransferFeePct = Number(
             String(calcConfigData?.transfer_fee_pct ?? "2.4").replace(",", "."),
           );
-          const transferFeePct = Number.isFinite(parsedTransferFeePct)
-            ? parsedTransferFeePct
+          // The agency API supplies a ratio. Inventory stores a percentage.
+          const transferFeePct = Number.isFinite(parsedTransferFeePct) && parsedTransferFeePct >= 0
+            ? parsedTransferFeePct <= 1
+              ? Number((parsedTransferFeePct * 100).toFixed(4))
+              : parsedTransferFeePct
             : 2.4;
 
           setServiceTypes(validServiceTypes);
           setOperatorOptions(validOperators);
           setFinanceCurrencies(validCurrencies);
           setDefaultTransferFeePct(transferFeePct);
+          setBillingMode(calcConfigData.billing_breakdown_mode ?? null);
           setServiceOptionsError(null);
 
           setInventoryDraft((prev) => {
@@ -2048,6 +2091,7 @@ function GroupDetail() {
           setOperatorOptions([]);
           setFinanceCurrencies([]);
           setDefaultTransferFeePct(2.4);
+          setBillingMode(null);
           setServiceOptionsError(
             toFriendlyServiceOptionsError(serviceOptionsMessage),
           );
@@ -2067,6 +2111,7 @@ function GroupDetail() {
         setFinanceCurrencies([]);
         setServiceOptionsError(null);
         setDefaultTransferFeePct(2.4);
+        setBillingMode(null);
         setClientProfiles([
           {
             key: DEFAULT_CLIENT_PROFILE_KEY,
@@ -2131,6 +2176,8 @@ function GroupDetail() {
     selectedFinancePassengerId,
   );
   const invoiceOutcomeKey = `${groupId}:${selectedFinancePassengerId}`;
+  const invoiceFeedbackRef = useRef<HTMLDivElement>(null);
+  const submittedForRef = useRef<string | null>(null);
   const financeSelectionRef = useRef({
     groupId,
     passengerId: selectedFinancePassengerId,
@@ -2641,15 +2688,17 @@ function GroupDetail() {
     const qtyConfirmed = Number(inventoryDraft.confirmed_qty || 0);
     const qtyBlocked = Number(inventoryDraft.blocked_qty || 0);
     const qtyAvailable = Math.max(qtyTotal - qtyAssigned - qtyBlocked, 0);
-    const costTotal = toAmountNumber(inventoryDraft.unit_cost);
+    const costTotal = normalizeMoneyValue(inventoryDraft.unit_cost) ?? 0;
     const unitCost = qtyTotal > 0 ? costTotal / qtyTotal : costTotal;
-    const saleTotal = toAmountNumber(inventoryDraft.sale_unit_price) * qtyTotal;
+    const saleTotal = inventoryDraft.pricing_mode === "VENTA_TOTAL"
+      ? normalizeMoneyValue(inventoryDraft.sale_total_price) ?? 0
+      : (normalizeMoneyValue(inventoryDraft.sale_unit_price) ?? 0) * qtyTotal;
     const taxes =
-      toAmountNumber(inventoryDraft.taxable_21) +
-      toAmountNumber(inventoryDraft.taxable_105) +
-      toAmountNumber(inventoryDraft.exempt_amount) +
-      toAmountNumber(inventoryDraft.other_taxes);
-    const transferFeePct = toAmountNumber(inventoryDraft.transfer_fee_pct);
+      (normalizeMoneyValue(inventoryDraft.taxable_21) ?? 0) +
+      (normalizeMoneyValue(inventoryDraft.taxable_105) ?? 0) +
+      (normalizeMoneyValue(inventoryDraft.exempt_amount) ?? 0) +
+      (normalizeMoneyValue(inventoryDraft.other_taxes) ?? 0);
+    const transferFeePct = normalizeMoneyValue(inventoryDraft.transfer_fee_pct) ?? 0;
     const transferFeeAmount =
       saleTotal > 0 ? (saleTotal * transferFeePct) / 100 : 0;
     const margin = saleTotal - costTotal - taxes - transferFeeAmount;
@@ -3149,7 +3198,7 @@ function GroupDetail() {
           context?: GroupFinanceContextPayload;
           booking?: GroupFinanceContextPayload;
         }>(
-          `/api/groups/${encodeURIComponent(groupId)}/finance/context?passengerId=${passengerId}`,
+          `/api/groups/${encodeURIComponent(groupId)}/finance/context?passengerId=${passengerId}&invoiceTax=1`,
           {
             credentials: "include",
             cache: "no-store",
@@ -3288,7 +3337,7 @@ function GroupDetail() {
         ...prev,
         ...emptyInvoiceAmounts,
         services,
-        manualTotalsEnabled: includesInventoryService(services),
+        manualTotalsEnabled: Boolean(inventoryBilling(services, invoiceServices).reason),
       }));
       return;
     }
@@ -3456,6 +3505,7 @@ function GroupDetail() {
   async function submitGroupInvoice(
     data?: Parameters<typeof invoiceAttempt.submit>[0],
   ) {
+    submittedForRef.current = invoiceOutcomeKey;
     setInvoiceOutcomes((previous) => ({
       ...previous,
       [invoiceOutcomeKey]: null,
@@ -3467,9 +3517,11 @@ function GroupDetail() {
         ? result.invoices.length === 1
           ? "Factura autorizada por ARCA."
           : "Facturas autorizadas por ARCA."
-        : getInvoiceErrorToast(
-            result.message || "La emisión sigue pendiente de confirmación.",
-          );
+        : result.attemptStatus === "NOT_FOUND"
+          ? "No encontramos un registro de esta solicitud en Ofistur."
+          : getInvoiceErrorToast(
+              result.message || "La emisión sigue pendiente de confirmación.",
+            );
       setInvoiceOutcomes((previous) => ({
         ...previous,
         [invoiceOutcomeKey]: {
@@ -3513,9 +3565,10 @@ function GroupDetail() {
         [invoiceOutcomeKey]: {
           invoices: [],
           complete: false,
-          message: getInvoiceErrorToast(
-            error instanceof Error ? error.message : undefined,
-          ),
+          message:
+            error instanceof GroupApiRequestError
+              ? getInvoiceErrorToast(error.message)
+              : "No pudimos confirmar el resultado. No inicies otra emisión. Usá Recuperar factura para seguir con la misma solicitud.",
         },
       }));
     }
@@ -3648,8 +3701,17 @@ function GroupDetail() {
       },
     ];
 
+    const automaticItems = new Map<string, InventoryInvoiceTax | undefined>(
+      invoiceBilling.revisions && !manualBuild.manualTotals
+        ? invoiceServices.map((service) => [
+            `svc-${service.id_service}`,
+            service.inventoryTax,
+          ] as const)
+        : [],
+    );
     const customItems = (financeInvoiceFormData.customItems || [])
       .map((item) => {
+        const tax = automaticItems.get(item.id);
         const description = String(item.description || "").trim();
         const amountRaw = String(item.amount || "").trim();
         const amountParsed = amountRaw
@@ -3657,7 +3719,7 @@ function GroupDetail() {
           : undefined;
         return {
           description,
-          taxCategory: item.taxCategory,
+          taxCategory: (tax && inventoryItemTaxCategory(tax)) ?? item.taxCategory,
           amount:
             typeof amountParsed === "number" &&
             Number.isFinite(amountParsed) &&
@@ -3686,9 +3748,15 @@ function GroupDetail() {
       },
     );
 
+    if (invoiceBilling.reason && !manualBuild.manualTotals) {
+      toast.error(invoiceBilling.reason);
+      return;
+    }
     const totalLabel =
       manualBuild.total == null
-        ? ""
+        ? invoiceBilling.total != null
+          ? `\nTotal automático · ${selectedCurrencies.has("USD") ? "USD" : "ARS"} ${invoiceBilling.total.toLocaleString("es-AR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+          : ""
         : `\nTotal manual · ${selectedCurrencies.has("USD") ? "USD" : "ARS"} ${manualBuild.total.toLocaleString("es-AR", { minimumFractionDigits: 2 })}`;
     const agreed = selectedFinanceInvoicePassenger.use_sale_total_override
       ? Object.entries(selectedFinanceInvoicePassenger.sale_totals ?? {})
@@ -3738,6 +3806,7 @@ function GroupDetail() {
       customItems,
       invoiceDate: financeInvoiceFormData.invoiceDate,
       manualTotals: manualBuild.manualTotals,
+      inventoryTaxRevisions: manualBuild.manualTotals ? undefined : invoiceBilling.revisions,
     };
 
     await submitGroupInvoice(payload);
@@ -3786,6 +3855,13 @@ function GroupDetail() {
       selectedFinancePassenger?.assigned_inventory_ids,
     ],
   );
+
+  const invoiceServices = useMemo(() =>
+    financeContextServices.map((service: InvoiceService) => {
+      const tax = service.inventoryTax;
+      return tax && "fields" in tax ? { ...service, ...tax.fields } : service;
+    }), [financeContextServices]);
+  const invoiceBilling = inventoryBilling(financeInvoiceFormData.services, invoiceServices);
 
   const openPassengerSale = (passenger: PassengerItem) => {
     focusPassengerSale.current = true;
@@ -3894,7 +3970,30 @@ function GroupDetail() {
   const showFacturacionPanel =
     sectionFilter === "FACTURACION" && financePermissions?.billing;
   const currentInvoiceOutcome = invoiceOutcomes[invoiceOutcomeKey];
+  // La respuesta está arriba de un formulario largo. Mostrarla solo a quien
+  // sigue en el mismo pasajero y sección, incluso si el formulario reaparece.
+  useEffect(() => {
+    if (!showFacturacionPanel || submittedForRef.current !== invoiceOutcomeKey) {
+      submittedForRef.current = null;
+      return;
+    }
+    if (invoiceAttempt.submitting || currentInvoiceOutcome) {
+      invoiceFeedbackRef.current?.scrollIntoView({ block: "center" });
+      if (currentInvoiceOutcome) submittedForRef.current = null;
+    }
+  }, [showFacturacionPanel, invoiceOutcomeKey, invoiceAttempt.submitting, currentInvoiceOutcome]);
   const financeDataMatchesPassenger = financeDataScope === invoiceOutcomeKey;
+  // Anticipar la protección de resolveGroupInvoiceSource. El servidor vuelve
+  // a verificar todo el historial aunque la lista local esté incompleta.
+  const selectedInvoiceServices = financeInvoiceFormData.services.map(Number);
+  const matchingInternalInvoice = financeDataMatchesPassenger &&
+    selectedInvoiceServices.length > 0 && financeInvoices.find((invoice) =>
+      invoice.is_internal &&
+      invoice.travel_group_passenger_id === selectedFinancePassengerId &&
+      Array.isArray(invoice.internal_service_refs) &&
+      (invoice.internal_service_refs.length === 0 ||
+        invoice.internal_service_refs.some((ref) => selectedInvoiceServices.includes(ref))),
+    );
   const singleDeparture = sortedDepartures.length === 1 ? sortedDepartures[0] : null;
   const showDepartureSection =
     !isSingleDepartureMode ||
@@ -4224,14 +4323,34 @@ function GroupDetail() {
       costTotalPrice != null && totalQtyNumber > 0
         ? Number((costTotalPrice / totalQtyNumber).toFixed(2))
         : null;
+    const totalPricing = inventoryDraft.pricing_mode === "VENTA_TOTAL";
+    let invoiceTax = inventoryDraft.tax.saved;
+    if (billingMode === "auto") {
+      invoiceTax = null;
+      if (inventoryDraft.tax.enabled) {
+        const preview = previewInventoryTax(inventoryDraft);
+        if (!preview.input || !inventoryDraft.tax.confirmed) {
+          const msg = preview.error || "Confirmá el desglose por pasajero o desactivá el cálculo automático para este servicio.";
+          setError(msg);
+          toast.error(msg);
+          return;
+        }
+        invoiceTax = preview.input;
+      }
+    }
     const financialMeta: InventoryFinancialMeta = {
       v: 1,
-      pricingMode: "MANUAL",
-      billingMode: "AUTO",
+      pricingMode: inventoryDraft.pricing_mode,
+      billingMode: invoiceTax && billingMode === "auto"
+        ? "AUTO"
+        : !editingInventoryId && billingMode === "manual"
+          ? "MANUAL"
+          : inventoryDraft.billing_mode,
+      invoiceTax,
       operatorId: parsedOperatorId ?? null,
       costTotalPrice,
       saleUnitPrice: normalizeMoneyValue(inventoryDraft.sale_unit_price),
-      saleTotalPrice: null,
+      saleTotalPrice: totalPricing ? normalizeMoneyValue(inventoryDraft.sale_total_price) : null,
       taxable21: normalizeMoneyValue(inventoryDraft.taxable_21),
       taxable105: normalizeMoneyValue(inventoryDraft.taxable_105),
       exemptAmount: normalizeMoneyValue(inventoryDraft.exempt_amount),
@@ -4240,16 +4359,16 @@ function GroupDetail() {
     };
 
     const payload = {
-      departure_id: scopedDepartureForPayload,
+      // Editing fiscal details must not move shared inventory to the active departure.
+      departure_id: editingInventoryId ? undefined : scopedDepartureForPayload,
       inventory_type: inventoryDraft.inventory_type.trim(),
       service_type: inventoryDraft.service_type.trim() || null,
       label: inventoryDraft.label.trim(),
       provider: providerValue || null,
       locator: inventoryDraft.locator.trim() || null,
       total_qty: inventoryDraft.total_qty.trim(),
-      assigned_qty: inventoryDraft.assigned_qty.trim() || "0",
-      confirmed_qty: inventoryDraft.confirmed_qty.trim() || "0",
-      blocked_qty: inventoryDraft.blocked_qty.trim() || "0",
+      // The service form cannot edit these counts. Keep concurrent assignments.
+      ...(editingInventoryId ? {} : { assigned_qty: "0", confirmed_qty: "0", blocked_qty: "0" }),
       currency: inventoryDraft.currency.trim().toUpperCase() || null,
       unit_cost: derivedUnitCost != null ? String(derivedUnitCost) : null,
       note: buildInventoryNote(inventoryDraft.note, financialMeta),
@@ -4273,7 +4392,7 @@ function GroupDetail() {
       toast.error(msg);
       return;
     }
-    if (payload.note && payload.note.length > 1000) {
+    if (payload.note && payload.note.length > inventoryNoteLimit(payload.note)) {
       const msg =
         "La nota del servicio supera el límite permitido. Reducí texto o datos adicionales.";
       setError(msg);
@@ -5845,7 +5964,9 @@ function GroupDetail() {
                           className={FIELD_INPUT_CLASS}
                         />
                       </label>
-                      {!isSingleDepartureMode ? (
+                      {editingInventoryId && !inventoryDraft.departure_id ? (
+                        <p className="text-sm">Servicio compartido entre las salidas de la grupal.</p>
+                      ) : !isSingleDepartureMode ? (
                         <label className="flex flex-col gap-1 text-sm">
                           Salida activa
                           <select
@@ -5924,6 +6045,7 @@ function GroupDetail() {
                             setInventoryDraft((prev) => ({
                               ...prev,
                               total_qty: e.target.value,
+                              tax: { ...prev.tax, confirmed: false },
                             }))
                           }
                           inputMode="numeric"
@@ -5954,7 +6076,9 @@ function GroupDetail() {
                       Precios e impuestos
                     </p>
                     <p className="mt-2 text-xs text-slate-600 dark:text-slate-400">
-                      Modo de venta: por unidad.
+                      {inventoryDraft.pricing_mode === "VENTA_TOTAL"
+                        ? "La venta total se distribuye entre los cupos comprados."
+                        : "La venta se carga por unidad."}
                     </p>
 
                     <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
@@ -5966,6 +6090,7 @@ function GroupDetail() {
                             setInventoryDraft((prev) => ({
                               ...prev,
                               currency: e.target.value.toUpperCase(),
+                              tax: { ...prev.tax, confirmed: false },
                             }))
                           }
                           disabled={submitting}
@@ -5986,6 +6111,7 @@ function GroupDetail() {
                             setInventoryDraft((prev) => ({
                               ...prev,
                               unit_cost: e.target.value,
+                              tax: { ...prev.tax, confirmed: false },
                             }))
                           }
                           inputMode="decimal"
@@ -5998,13 +6124,15 @@ function GroupDetail() {
                         </span>
                       </label>
                       <label className="flex flex-col gap-1 text-sm">
-                        Venta unitaria estimada
+                        {inventoryDraft.pricing_mode === "VENTA_TOTAL" ? "Venta total estimada" : "Venta unitaria estimada"}
                         <input
-                          value={inventoryDraft.sale_unit_price}
+                          value={inventoryDraft.pricing_mode === "VENTA_TOTAL"
+                            ? inventoryDraft.sale_total_price : inventoryDraft.sale_unit_price}
                           onChange={(e) =>
                             setInventoryDraft((prev) => ({
                               ...prev,
-                              sale_unit_price: e.target.value,
+                              [prev.pricing_mode === "VENTA_TOTAL" ? "sale_total_price" : "sale_unit_price"]: e.target.value,
+                              tax: { ...prev.tax, confirmed: false },
                             }))
                           }
                           inputMode="decimal"
@@ -6013,70 +6141,90 @@ function GroupDetail() {
                           className={FIELD_INPUT_CLASS}
                         />
                       </label>
-                      <label className="flex flex-col gap-1 text-sm">
-                        Base/importe 21% (opcional)
-                        <input
-                          value={inventoryDraft.taxable_21}
-                          onChange={(e) =>
-                            setInventoryDraft((prev) => ({
-                              ...prev,
-                              taxable_21: e.target.value,
-                            }))
-                          }
-                          inputMode="decimal"
-                          placeholder="0,00"
+                      {billingMode === "auto" ? (
+                        <InventoryTaxFields
+                          draft={inventoryDraft}
+                          inputClass={FIELD_INPUT_CLASS}
                           disabled={submitting}
-                          className={FIELD_INPUT_CLASS}
+                          onChange={(tax) => setInventoryDraft((prev) => ({ ...prev, tax }))}
                         />
-                      </label>
-                      <label className="flex flex-col gap-1 text-sm">
-                        Base/importe 10,5% (opcional)
-                        <input
-                          value={inventoryDraft.taxable_105}
-                          onChange={(e) =>
-                            setInventoryDraft((prev) => ({
-                              ...prev,
-                              taxable_105: e.target.value,
-                            }))
-                          }
-                          inputMode="decimal"
-                          placeholder="0,00"
-                          disabled={submitting}
-                          className={FIELD_INPUT_CLASS}
-                        />
-                      </label>
-                      <label className="flex flex-col gap-1 text-sm">
-                        Exento (opcional)
-                        <input
-                          value={inventoryDraft.exempt_amount}
-                          onChange={(e) =>
-                            setInventoryDraft((prev) => ({
-                              ...prev,
-                              exempt_amount: e.target.value,
-                            }))
-                          }
-                          inputMode="decimal"
-                          placeholder="0,00"
-                          disabled={submitting}
-                          className={FIELD_INPUT_CLASS}
-                        />
-                      </label>
-                      <label className="flex flex-col gap-1 text-sm">
-                        Otros impuestos (opcional)
-                        <input
-                          value={inventoryDraft.other_taxes}
-                          onChange={(e) =>
-                            setInventoryDraft((prev) => ({
-                              ...prev,
-                              other_taxes: e.target.value,
-                            }))
-                          }
-                          inputMode="decimal"
-                          placeholder="0,00"
-                          disabled={submitting}
-                          className={FIELD_INPUT_CLASS}
-                        />
-                      </label>
+                      ) : (
+                        <p className="text-xs md:col-span-2">
+                          {billingMode === "manual"
+                            ? "La agencia usa importes manuales. Completá el desglose al facturar."
+                            : "No se pudo verificar el modo de facturación. Podés guardar los costos y revisar el desglose al facturar."}
+                        </p>
+                      )}
+                      <details className="md:col-span-2">
+                        <summary className="cursor-pointer text-sm font-medium">Estimaciones de margen (opcional)</summary>
+                        <p className="my-2 text-xs">Estos importes se descuentan del margen estimado. No se usan para facturar.</p>
+                        <div className="grid gap-3 md:grid-cols-2">
+                          <label className="flex flex-col gap-1 text-sm">
+                            Base/importe 21% (opcional)
+                            <input
+                              value={inventoryDraft.taxable_21}
+                              onChange={(e) =>
+                                setInventoryDraft((prev) => ({
+                                  ...prev,
+                                  taxable_21: e.target.value,
+                                }))
+                              }
+                              inputMode="decimal"
+                              placeholder="0,00"
+                              disabled={submitting}
+                              className={FIELD_INPUT_CLASS}
+                            />
+                          </label>
+                          <label className="flex flex-col gap-1 text-sm">
+                            Base/importe 10,5% (opcional)
+                            <input
+                              value={inventoryDraft.taxable_105}
+                              onChange={(e) =>
+                                setInventoryDraft((prev) => ({
+                                  ...prev,
+                                  taxable_105: e.target.value,
+                                }))
+                              }
+                              inputMode="decimal"
+                              placeholder="0,00"
+                              disabled={submitting}
+                              className={FIELD_INPUT_CLASS}
+                            />
+                          </label>
+                          <label className="flex flex-col gap-1 text-sm">
+                            Exento (opcional)
+                            <input
+                              value={inventoryDraft.exempt_amount}
+                              onChange={(e) =>
+                                setInventoryDraft((prev) => ({
+                                  ...prev,
+                                  exempt_amount: e.target.value,
+                                }))
+                              }
+                              inputMode="decimal"
+                              placeholder="0,00"
+                              disabled={submitting}
+                              className={FIELD_INPUT_CLASS}
+                            />
+                          </label>
+                          <label className="flex flex-col gap-1 text-sm">
+                            Otros impuestos (opcional)
+                            <input
+                              value={inventoryDraft.other_taxes}
+                              onChange={(e) =>
+                                setInventoryDraft((prev) => ({
+                                  ...prev,
+                                  other_taxes: e.target.value,
+                                }))
+                              }
+                              inputMode="decimal"
+                              placeholder="0,00"
+                              disabled={submitting}
+                              className={FIELD_INPUT_CLASS}
+                            />
+                          </label>
+                        </div>
+                      </details>
                       <label className="flex flex-col gap-1 text-sm">
                         Costo de transferencia (%)
                         <input
@@ -6786,11 +6934,16 @@ function GroupDetail() {
                 </a>
               )}
               {invoiceAttempt.pending && (
-                <div className="space-y-2 rounded-2xl border border-amber-500/35 bg-amber-500/10 p-4">
+                <div
+                  ref={invoiceFeedbackRef}
+                  className="space-y-2 rounded-2xl border border-amber-500/35 bg-amber-500/10 p-4"
+                >
                   <p role="status" className="font-medium">
                     {invoiceAttempt.submitting
-                      ? "Confirmando emisión con ARCA…"
-                      : "Emisión pendiente de confirmación"}
+                      ? "Verificando la emisión. Esperá la respuesta sin volver a emitir…"
+                      : invoiceAttempt.pending.canResubmit
+                        ? "Solicitud sin registro en Ofistur"
+                        : "Emisión pendiente de confirmación"}
                   </p>
                   {!invoiceAttempt.submitting && (
                     <p className="text-sm">
@@ -6798,8 +6951,8 @@ function GroupDetail() {
                         ? `${selectedFinancePassenger.client.first_name} ${selectedFinancePassenger.client.last_name}. `
                         : ""}
                       {invoiceAttempt.pending.canResubmit
-                        ? "Ofistur todavía no encontró esta solicitud. Si la reenviás, usá los mismos datos. Se conservará la clave de emisión."
-                        : "Recuperá esta solicitud para consultar su resultado con la misma clave."}
+                        ? "Si la reenviás, usá los mismos datos. Se conservará la clave de emisión."
+                        : "Recuperar factura verifica el resultado y puede completar la emisión original con la misma clave."}
                     </p>
                   )}
                   <button
@@ -6812,8 +6965,11 @@ function GroupDetail() {
                   </button>
                 </div>
               )}
-              {currentInvoiceOutcome && (
-                <div className="space-y-2">
+              {currentInvoiceOutcome && !invoiceAttempt.pending?.canResubmit && (
+                <div
+                  ref={invoiceAttempt.pending ? undefined : invoiceFeedbackRef}
+                  className="space-y-2"
+                >
                   <p
                     role={currentInvoiceOutcome.complete ? "status" : "alert"}
                     className={
@@ -6910,7 +7066,7 @@ function GroupDetail() {
                         ) : token && selectedFinanceInvoiceClientId ? (
                           <GroupInvoiceForm
                             formData={financeInvoiceFormData}
-                            availableServices={financeContextServices}
+                            availableServices={invoiceServices}
                             handleChange={handleFinanceInvoiceChange}
                             handleSubmit={handleFinanceInvoiceSubmit}
                             isFormVisible={financeInvoiceFormVisible}
@@ -6920,10 +7076,11 @@ function GroupDetail() {
                             token={token}
                             collapsible
                             fiscalAction
+                            blockedByInternalRecord={Boolean(matchingInternalInvoice)}
                             lockClientSelection={true}
-                            requireManualTotals={includesInventoryService(
-                              financeInvoiceFormData.services,
-                            )}
+                            requireManualTotals={Boolean(invoiceBilling.reason)}
+                            manualReason={invoiceBilling.reason}
+                            automaticInventory={Boolean(invoiceBilling.revisions)}
                             lockedClientLabel={
                               selectedFinancePassenger.client
                                 ? `${selectedFinancePassenger.client.first_name} ${selectedFinancePassenger.client.last_name}`.trim()

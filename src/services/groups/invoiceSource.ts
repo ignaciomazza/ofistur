@@ -1,4 +1,5 @@
 import prisma from "@/lib/prisma";
+import { inventoryTaxPreview } from "./inventoryInvoiceTax";
 import type { GroupFinanceContext } from "@/lib/groups/financeShared";
 import { GroupFinanceRequestError } from "@/lib/groups/groupFinanceMutationGuards";
 import {
@@ -21,6 +22,7 @@ export async function resolveGroupInvoiceSource(
   ctx: GroupFinanceContext,
   passengerId: number,
   requestedIds: number[],
+  automatic?: { revisions: unknown },
 ): Promise<GroupInvoiceSource> {
   const passenger = await prisma.travelGroupPassenger.findFirst({
     where: {
@@ -121,11 +123,13 @@ export async function resolveGroupInvoiceSource(
         })
       : Promise.resolve([]),
   ]);
+  const activeAssignments = assignments.filter(isGroupServiceAssignment);
   const assigned = new Map(
-    assignments
-      .filter(isGroupServiceAssignment)
-      .map((row) => [Number(row.service_ref), row]),
+    activeAssignments.map((row) => [Number(row.service_ref), row]),
   );
+  const taxes = automatic && inventoryIds.length
+    ? await inventoryTaxPreview(ctx.auth.id_agency, passenger, inventories, activeAssignments)
+    : null;
   const virtual: ServiceDetail[] = inventories.map((row) => {
     const serviceId = encodeInventoryServiceId(row.id_travel_group_inventory);
     const assignment = assigned.get(serviceId);
@@ -133,6 +137,16 @@ export async function resolveGroupInvoiceSource(
       return fail(
         "Hay servicios que no están asignados al pasajero seleccionado.",
       );
+    const tax = taxes?.get(serviceId);
+    if (taxes && (regularIds.length || !tax || !("revision" in tax) ||
+        !automatic?.revisions || typeof automatic.revisions !== "object" ||
+        (automatic.revisions as Record<string, unknown>)[serviceId] !== tax.revision)) {
+      return fail(
+        tax && "reason" in tax ? tax.reason :
+          "El desglose de la venta cambió o falta la vista previa. Volvé a abrir la factura y revisá los importes.",
+        "GROUP_BILLING_TAX_REVIEW",
+      );
+    }
     const departure =
       row.travelGroupDeparture?.departure_date ??
       passenger.travelGroupDeparture?.departure_date ??
@@ -158,8 +172,7 @@ export async function resolveGroupInvoiceSource(
       description: String(service.description),
       departure_date: departure,
       return_date: arrival,
-      // Inventory estimates do not contain the same fiscal breakdown as a reservation service.
-      // createInvoices requires the existing manual-tax mode for this source.
+      // Keep manual issuance independent of any stored automatic breakdown.
       taxableBase21: 0,
       commission21: 0,
       tax_21: 0,
@@ -172,6 +185,7 @@ export async function resolveGroupInvoiceSource(
       vatOnCardInterest: 0,
       nonComputable: 0,
       exempt: 0,
+      ...(tax && "fields" in tax ? tax.fields : {}),
     };
   });
   const details = [
@@ -212,5 +226,6 @@ export async function resolveGroupInvoiceSource(
       },
     ),
     inventoryServiceIds: virtual.map((row) => row.id_service),
+    inventoryTaxVerified: Boolean(taxes && virtual.length === serviceIds.length),
   };
 }

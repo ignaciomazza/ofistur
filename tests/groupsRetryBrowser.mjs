@@ -38,6 +38,7 @@ const workspace = await mkdtemp(path.join(tmpdir(), "ofistur-groups-retry-"));
 const app = path.join(workspace, "app");
 const fiscalTraceFile = path.join(workspace, "fiscal.jsonl");
 const invoicesOnly = process.argv.includes("--invoices-only");
+const fixtureRole = invoicesOnly ? "administrativo" : "gerente";
 const db = new PrismaClient({ datasources: { db: { url: env.DATABASE_URL } } });
 const fixtureMarker = `QA REINTENTOS ${randomUUID()}`;
 const today = new Date().toLocaleDateString("sv-SE", {
@@ -63,7 +64,7 @@ async function seed() {
         last_name: "Reintentos",
         email: `${randomUUID()}@example.invalid`,
         password: "NOT-A-LOGIN-CREDENTIAL",
-        role: "gerente",
+        role: fixtureRole,
       },
     });
     await tx.agencyBillingConfig.create({
@@ -109,6 +110,9 @@ async function seed() {
         currency: "USD",
       },
     });
+    const supplier = invoicesOnly ? await tx.operator.create({
+      data: { ...agency, agency_operator_id: 1, name: "Operador QA de inventario" },
+    }) : null;
     const groups = [];
     for (const [index, label, amount] of [
       [1, "Individual", 40],
@@ -116,6 +120,8 @@ async function seed() {
       [3, "Lote cuotas", 20],
       ...(invoicesOnly ? [[4, "Histórico", 10]] : []),
     ]) {
+      // Shared inventory, with dates only on the passenger's departure.
+      const datesOnDeparture = invoicesOnly && index === 1;
       const { id_travel_group } = await tx.travelGroup.create({
         data: {
           ...agency,
@@ -125,10 +131,21 @@ async function seed() {
           type: "AGENCIA",
           status: "ACTIVO",
           currency: "USD",
-          start_date: new Date("2026-12-01T12:00:00Z"),
-          end_date: new Date("2026-12-06T12:00:00Z"),
+          start_date: datesOnDeparture ? null : new Date("2026-12-01T12:00:00Z"),
+          end_date: datesOnDeparture ? null : new Date("2026-12-06T12:00:00Z"),
         },
       });
+      const departure = datesOnDeparture
+        ? await tx.travelGroupDeparture.create({
+            data: {
+              ...agency,
+              travel_group_id: id_travel_group,
+              name: "Salida compartida QA",
+              departure_date: new Date("2026-12-20T12:00:00Z"),
+              return_date: new Date("2026-12-28T12:00:00Z"),
+            },
+          })
+        : null;
       const { id_client } = await tx.client.create({
         data: {
           ...agency,
@@ -149,6 +166,7 @@ async function seed() {
             travel_group_id: id_travel_group,
             agency_travel_group_passenger_id: index,
             client_id: id_client,
+            travel_group_departure_id: departure?.id_travel_group_departure,
             status: "CONFIRMADO",
           },
         });
@@ -159,7 +177,11 @@ async function seed() {
             travel_group_id: id_travel_group,
             agency_travel_group_inventory_id: index,
             inventory_type: "CUPO",
+            provider: supplier?.name,
             label: `Servicio ${label} QA`,
+            note: datesOnDeparture
+              ? '[OFI_INV_META]{"v":1,"pricingMode":"MANUAL","saleUnitPrice":121,"taxable21":13}[/OFI_INV_META]'
+              : null,
             total_qty: 8,
             unit_cost: 20,
             currency: "USD",
@@ -203,6 +225,14 @@ async function seed() {
       });
     }
     if (invoicesOnly) {
+      await tx.serviceCalcConfig.create({
+        data: {
+          ...agency,
+          agency_service_calc_config_id: 1,
+          billing_breakdown_mode: "auto",
+          use_booking_sale_total: false,
+        },
+      });
       const alternate = await tx.travelGroupPassenger.create({
         data: {
           ...agency,
@@ -221,6 +251,7 @@ async function seed() {
           client_id: groups[3].client,
           issue_date: new Date("2026-03-01T12:00:00Z"),
           invoice_number: "INTERNO-ANTERIOR-QA",
+          service_refs: [groups[3].service],
           total_amount: 50.25,
           currency: "USD",
           status: "Autorizada",
@@ -715,14 +746,25 @@ async function testInvoiceIssuance({
   await page.setViewport({ width: 1440, height: 1080 });
   await page.emulateTimezone("America/Argentina/Buenos_Aires");
   await page.setRequestInterception(true);
-  page.on(
-    "request",
-    (request) =>
-      void (request.url().startsWith(`${base}/`) ||
-      request.url().startsWith("data:")
-        ? request.continue()
-        : request.abort()),
-  );
+  let stalledRates = 0;
+  let holdSubmission = false;
+  let heldKey;
+  page.on("request", (request) => {
+    if (holdSubmission && request.method() === "POST" &&
+        request.url() === base + routes(fixture.groups[0])) {
+      heldKey = JSON.parse(request.postData()).idempotencyKey;
+      holdSubmission = false;
+      return;
+    }
+    if (request.url().startsWith(`${base}/api/exchangeRate?`)) {
+      // A stalled quote must not block or overwrite a value typed by the user.
+      stalledRates++;
+      return;
+    }
+    if (request.url().startsWith(`${base}/`) || request.url().startsWith("data:"))
+      void request.continue();
+    else void request.abort();
+  });
   const failures = [];
   page.on("requestfailed", (request) => {
     if (request.method() === "POST")
@@ -776,17 +818,29 @@ async function testInvoiceIssuance({
     );
   }
 
-  async function fillInvoice() {
+  const service = '#invoice-form-body button[title^="Servicio N°"]';
+  const submit = '#invoice-form-body button[type="submit"]';
+  async function selectInvoiceService() {
     await page
       .locator('#panel-facturacion [aria-controls="invoice-form-body"]')
       .click();
-    const service = '#invoice-form-body button[title^="Servicio N°"]';
-    const submit = '#invoice-form-body button[type="submit"]';
     await page.waitForSelector(service, { visible: true });
     assert.equal(await page.$("#manualBase21"), null);
     await page.locator(service).click();
+  }
+
+  async function fillInvoice({ waitForRateTimeout = false } = {}) {
+    await selectInvoiceService();
     await page.waitForSelector("#manualBase21", { visible: true });
     assert.equal(await page.$eval(submit, (button) => button.disabled), true);
+    assert.equal(await page.$eval("#manualBase21", (input) => input.value), "");
+    assert.match(await page.$eval("#invoice-form-body", (el) => el.innerText), /Completá el desglose fiscal/);
+    if (waitForRateTimeout) {
+      await page.waitForFunction(
+        () => document.querySelector("#invoice-form-body").innerText.includes("No pudimos mostrar la cotización"),
+        { timeout: 16_000 },
+      );
+    }
     assert.equal(
       await page.$eval(
         '#invoice-form-body input[name="tipoFactura"]',
@@ -819,6 +873,13 @@ async function testInvoiceIssuance({
     await page.waitForFunction(() => document.querySelector("#manualIva21")?.value === "US$ 21,00");
     assert.match(await page.$eval("#invoice-form-body output", (output) => output.value), /121,00/);
     await page.locator("#invoice-form-body #exchangeRate").fill("1500");
+    assert.ok(stalledRates > 0);
+    await page.waitForFunction(
+      () => document.querySelector("#exchangeRate")?.value === "1500" &&
+        !document.querySelector("#invoice-form-body .animate-spin") &&
+        !/Consultando la cotización|Completá el desglose fiscal/.test(document.querySelector("#invoice-form-body").innerText),
+      { timeout: 2500 },
+    );
     const invalid = await page.$$eval(
       "#invoice-form-body input:invalid",
       (inputs) => inputs.map((input) => [input.name, input.validationMessage]),
@@ -826,8 +887,7 @@ async function testInvoiceIssuance({
     assert.deepEqual(invalid, []);
   }
 
-  async function confirmInvoice(accept) {
-    const submit = '#invoice-form-body button[type="submit"]';
+  async function confirmInvoice(accept, automatic = false) {
     await page.focus(submit);
     assert.ok(
       await page.$eval(
@@ -858,12 +918,12 @@ async function testInvoiceIssuance({
     ]);
     assert.equal(type, "confirm");
     assert.match(message, /Factura B/i);
-    assert.match(message, /Total manual · USD 121,00/);
+    assert.match(message, automatic ? /Total automático · USD 121,00/ : /Total manual · USD 121,00/);
     assert.ok(message.includes(today), message);
     return message;
   }
 
-  async function savedInvoice(group, expectedNumber) {
+  async function savedInvoice(group, expectedNumber, expectedRate = 1500) {
     const invoice = await db.invoice.findFirstOrThrow({
       where: { ...where, travel_group_id: group.id },
       include: { InvoiceItem: true },
@@ -881,7 +941,7 @@ async function testInvoiceIssuance({
     assert.equal(String(voucher.CbteFch), today.replace(/-/g, ""));
     assert.equal(voucher.CbteDesde, expectedNumber);
     assert.equal(voucher.MonId, "DOL");
-    assert.equal(voucher.MonCotiz, 1500);
+    assert.equal(voucher.MonCotiz, expectedRate);
     assert.equal(voucher.PtoVta, 1);
     assert.equal(voucher.ImpNeto, 100);
     assert.equal(voucher.ImpIVA, 21);
@@ -916,12 +976,22 @@ async function testInvoiceIssuance({
     null,
   );
   assert.deepEqual(await trace(), []);
-  await fillInvoice();
-  assert.match(await confirmInvoice(true), /Pasajero Histórico QA/);
-  const historicalAttempt = await reportWrite(routes(historicalGroup), 0);
+  await selectInvoiceService();
+  await page.waitForFunction(() =>
+    document.querySelector("#invoice-form-body")?.innerText.includes("bloqueada para evitar duplicados"),
+  );
+  assert.equal(await page.$eval(submit, (button) => button.disabled), true);
+  assert.equal(await page.$("#manualBase21"), null);
+  assert.equal(writes.length, 0);
+  // A stale tab or direct request must still be rejected by the API.
+  const historicalAttempt = await call(routes(historicalGroup), cookie, {
+    passengerId: historicalGroup.passenger,
+    services: [historicalGroup.service],
+    idempotencyKey: randomUUID(),
+  });
   assert.equal(historicalAttempt.status, 409);
   assert.equal(
-    historicalAttempt.body.code,
+    (await historicalAttempt.json()).code,
     "GROUP_BILLING_INTERNAL_HISTORY_REVIEW",
   );
   assert.deepEqual(await trace(), []);
@@ -933,18 +1003,104 @@ async function testInvoiceIssuance({
   );
 
   await open(normal);
-  await fillInvoice();
+  await fillInvoice({ waitForRateTimeout: true });
   assert.match(await confirmInvoice(false), /Pasajero Individual QA/);
+  // A legacy margin estimate alone must never populate the invoice. Edit the
+  // actual inventory form, then reload and issue from a fresh passenger context.
+  await button(page, "nav button, nav button span", "Pasajeros y servicios");
+  await page.locator(`#group-inventory-${normal.service - 900000000} [aria-label="Editar servicio"]`).click();
+  const toggle = '#panel-servicios fieldset input[type="checkbox"]';
+  await page.locator(toggle).click();
+  await page.locator('#panel-servicios input[name="vat21"]').fill("10,50");
+  const cost = await page.waitForFunction(() =>
+    [...document.querySelectorAll("#panel-servicios label")].find(
+      (el) => el.innerText.includes("Costo total de reserva"),
+    )?.querySelector("input"),
+  );
+  await cost.asElement().click({ clickCount: 3 });
+  await page.keyboard.type("484");
+  await page.waitForFunction(() => document.querySelector("#panel-servicios fieldset")
+    ?.innerText.includes("Base 21% 100,00 · IVA 21,00"));
+  // Same total, this time all VAT comes from cost and commission is zero.
+  // The PDF must still show the service label against the taxable amount.
+  await cost.asElement().click({ clickCount: 3 });
+  await page.keyboard.type("968");
+  await page.locator('#panel-servicios input[name="vat21"]').fill("21");
+  await page.waitForFunction(() => document.querySelector("#panel-servicios fieldset")
+    ?.innerText.includes("Base 21% 100,00 · IVA 21,00"));
+  const checks = await page.$$(toggle);
+  assert.equal(checks.length, 2);
+  await checks[1].click();
+  const inventoryWrite = page.waitForResponse((r) =>
+    r.request().method() === "PATCH" && r.url().includes("/inventories/"));
+  await button(page, "#panel-servicios button", "Guardar servicio");
+  const saved = await inventoryWrite;
+  assert.ok(saved.ok(), await saved.text());
+  const inventory = await db.travelGroupInventory.findUniqueOrThrow({
+    where: { id_travel_group_inventory: normal.service - 900000000 },
+  });
+  assert.match(inventory.note, /"taxable21":13/);
+  assert.match(inventory.note, /"transferFeePct":2\.4\b/);
+  assert.equal(inventory.travel_group_departure_id, null);
+  assert.equal(JSON.parse(saved.request().postData()).assigned_qty, undefined);
+  assert.match(inventory.note, /"vat21":21\b/);
+  await open(normal);
+  await selectInvoiceService();
+  await page.waitForFunction(() => document.querySelector("#invoice-form-body")
+    ?.innerText.includes("Desglose fiscal automático"));
+  assert.equal(await page.$("#manualBase21"), null);
+  await button(page, "#invoice-form-body button", "Usar importes manuales");
+  await page.locator("#manualBase21").fill("50");
+  await page.waitForFunction(() => document.querySelector("#manualIva21")?.value === "US$ 10,50");
+  await button(page, "#invoice-form-body button", "Volver al cálculo automático");
+  await page.$eval("#invoice-form-body #invoiceDate", (input, value) => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  }, today);
+  await page.locator("#invoice-form-body #exchangeRate").fill("1500");
+  assert.match(await confirmInvoice(false, true), /Pasajero Individual QA/);
+  console.log("Desglose confirmado al editar el servicio, recarga y alternancia entre cálculo automático y manual verificadas.");
   assert.equal(
     writes.filter(({ pathname }) => pathname === routes(normal)).length,
     0,
   );
   assert.deepEqual(await trace(), []);
-  assert.match(await confirmInvoice(true), /Pasajero Individual QA/);
-  const normalCommit = await reportWrite(routes(normal), 0);
+  // Simulate a request that never reaches the server. Wait for the actual
+  // client deadline, then verify same-key recovery without a second issuance.
+  holdSubmission = true;
+  assert.match(await confirmInvoice(true, true), /Pasajero Individual QA/);
+  await page.waitForFunction(
+    () => document.querySelector("#panel-facturacion")?.innerText.includes("Verificando la emisión"),
+  );
+  await page.waitForFunction(
+    () => document.querySelector("#panel-facturacion")?.innerText.includes("No inicies otra emisión"),
+    { timeout: 75_000 },
+  );
+  assert.ok(heldKey);
+  assert.equal(await page.$("#invoice-form-body"), null);
+  assert.deepEqual(await trace(), []);
+  await button(page, "#panel-facturacion button", "Recuperar factura");
+  const missing = await reportWrite(routes(normal), 0);
+  assert.equal(missing.payload.requestKey, heldKey);
+  assert.equal(missing.body.attemptStatus, "NOT_FOUND");
+  await page.waitForFunction(() => document.querySelector("#invoice-form-body")
+    ?.innerText.includes("Desglose fiscal automático"));
+  assert.equal(await page.$("#manualBase21"), null);
+  assert.deepEqual(await trace(), []);
+  assert.match(await confirmInvoice(true, true), /Pasajero Individual QA/);
+  const normalCommit = await reportWrite(routes(normal), 1);
+  assert.equal(normalCommit.payload.manualTotals, undefined);
+  assert.deepEqual(normalCommit.payload.description21, ["Servicio Individual QA"]);
+  assert.deepEqual(normalCommit.payload.descriptionNonComputable, []);
+  assert.ok(normalCommit.payload.inventoryTaxRevisions[normal.service]);
+  assert.equal(normalCommit.payload.idempotencyKey, heldKey);
   assert.ok(normalCommit.status < 300, JSON.stringify(normalCommit.body));
   assert.equal(normalCommit.body.invoices.length, 1);
   const first = await savedInvoice(normal, 1);
+  assert.equal(Number(first.payloadAfip.voucherData.FchServDesde), 20261220);
+  assert.equal(Number(first.payloadAfip.voucherData.FchServHasta), 20261228);
+  console.log("Cotización lenta, espera agotada, misma clave, fechas de salida y una sola factura verificadas.");
   assert.equal(normalCommit.body.invoices[0].id_invoice, first.id_invoice);
   const fiscalLedger = await call(
     `/api/invoices?from=${today}&to=${today}&origin=groups&fiscal=1`,
@@ -999,15 +1155,33 @@ async function testInvoiceIssuance({
   assert.ok(pdfText.includes(localDate), pdfText);
   assert.match(pdfText, /Moneda:\s*DOL\b/);
   assert.ok(pdfText.includes("Pasajero Individual QA"), pdfText);
+  assert.match(pdfText, /Servicio\s+Individual\s+QA/);
   assert.ok(pdfText.includes(cae), pdfText);
   assert.match(pdfText, /Vto\. CAE:\s*01\/01\/2099/);
   console.log(
     "Factura nueva en Chrome: confirmación, autorización, número, CAE y contenido del PDF USD verificados.",
   );
 
+  await db.travelGroupInventory.update({
+    where: { id_travel_group_inventory: loss.service - 900000000 },
+    data: { note: inventory.note, unit_cost: inventory.unit_cost },
+  });
+  await db.serviceCalcConfig.update({
+    where,
+    data: { billing_breakdown_mode: "manual", use_booking_sale_total: true },
+  });
   await open(loss);
   await selectPassenger(loss.passenger, "Pasajero Lote pasajeros QA");
   await fillInvoice();
+  assert.match(await page.$eval("#invoice-form-body", el => el.innerText), /agencia usa el desglose manual/);
+  // The optional quote can still be pending when requesting authorization.
+  await page.click("#invoice-form-body #exchangeRate", { clickCount: 3 });
+  await page.keyboard.press("Backspace");
+  await page.waitForFunction(
+    () => document.querySelector("#exchangeRate")?.value === "" &&
+      document.querySelector("#invoice-form-body")?.innerText.includes("Consultando la cotización"),
+    { timeout: 4000 },
+  );
   drops.add(routes(loss));
   await confirmInvoice(true);
   const lost = await reportWrite(routes(loss), 0);
@@ -1016,7 +1190,8 @@ async function testInvoiceIssuance({
     () => failures.includes(routes(loss)),
     "respuesta de emisión truncada en Chrome",
   );
-  const second = await savedInvoice(loss, 2);
+  assert.equal(lost.payload.exchangeRate, undefined);
+  const second = await savedInvoice(loss, 2, 1); // FEParamGetCotizacion in the simulator
   const attemptStatus = async (passengerId) => {
     const query = new URLSearchParams({
       passengerId: String(passengerId),
@@ -1260,7 +1435,7 @@ try {
   const token = await new SignJWT({
     id_user: fixture.id_user,
     id_agency: fixture.id_agency,
-    role: "gerente",
+    role: fixtureRole,
   })
     .setProtectedHeader({ alg: "HS256" })
     .setExpirationTime("1h")

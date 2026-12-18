@@ -2220,6 +2220,169 @@ describe.runIf(!!url)(
       return bytes;
     }
 
+    async function enableAutomaticInventory() {
+      const tax = {
+        v: 1, currency: "USD", quantity: 10, costTotal: 605, sale: 121,
+        vat21: 10.5, vat105: 0, exempt: 0, other: 0, commission: "automatic",
+      };
+      const meta = {
+        v: 1, billingMode: "AUTO", pricingMode: "MANUAL",
+        costTotalPrice: 605, saleUnitPrice: 121, taxable21: 13, invoiceTax: tax,
+      };
+      await db.travelGroupInventory.update({
+        where: { id_travel_group_inventory: inventoryId },
+        data: { unit_cost: 60.5, note: `[OFI_INV_META]${JSON.stringify(meta)}[/OFI_INV_META]` },
+      });
+      const context = (await import("@/pages/api/groups/[id]/finance/context")).default;
+      const result = response();
+      const req = request("GET");
+      req.query.passengerId = String(passengerId);
+      req.query.invoiceTax = "1";
+      await context(req, result.http);
+      expect(result.res.body).toMatchObject({
+        context: { services: [expect.objectContaining({
+          tax_21: 0,
+          inventoryTax: { revision: expect.any(String), fields: expect.objectContaining({
+            tax_21: 10.5, taxableBase21: 50, commission21: 50, vatOnCommission21: 10.5,
+          }) },
+        })] },
+      });
+      const preview = result.res.body as { context: { services: { inventoryTax: { revision: string } }[] } };
+      return {
+        ...invoiceBody(), manualTotals: undefined,
+        inventoryTaxRevisions: { [900000000 + inventoryId]: preview.context.services[0].inventoryTax.revision },
+      };
+    }
+
+    it("recomputes the approved sale, recovers the same attempt and avoids repeating a full sale", async () => {
+      const body = await enableAutomaticInventory();
+      const first = response();
+      await groupInvoices(request("POST", { ...body, tax_21: 999 }), first.http);
+      expect(first.res.statusCode, JSON.stringify(first.res.body)).toBe(201);
+      expect(fiscal.voucher.mock.calls[0][4][0]).toMatchObject({
+        sale_price: 121, taxableBase21: 50, commission21: 50, tax_21: 10.5, vatOnCommission21: 10.5,
+      });
+      expect(fiscal.voucher.mock.calls[0][8]).toBeUndefined();
+      const retry = response();
+      await groupInvoices(request("POST", body), retry.http);
+      expect(retry.res.statusCode).toBe(201);
+      const again = response();
+      await groupInvoices(request("POST", { ...body, idempotencyKey: randomUUID() }), again.http);
+      expect(again.res.statusCode).toBe(409);
+      expect(fiscal.voucher).toHaveBeenCalledTimes(1);
+    });
+
+    it("checks the passenger, assignment and agency again before issuance and keeps manual billing available", async () => {
+      const body = await enableAutomaticInventory();
+      async function rejectAutomatic(overrides: Record<string, unknown> = {}) {
+        const blocked = response();
+        await groupInvoices(request("POST", { ...body, ...overrides }), blocked.http);
+        expect(blocked.res.statusCode, JSON.stringify(blocked.res.body)).toBe(409);
+        expect(blocked.res.body).toMatchObject({ code: "GROUP_BILLING_TAX_REVIEW" });
+        expect(fiscal.voucher).not.toHaveBeenCalled();
+      }
+      await rejectAutomatic({ inventoryTaxRevisions: {} });
+      const current = await db.travelGroupInventory.findUniqueOrThrow({
+        where: { id_travel_group_inventory: inventoryId },
+      });
+      const inventoryWhere = { id_travel_group_inventory: inventoryId };
+      await db.travelGroupInventory.update({
+        where: inventoryWhere,
+        data: { note: current.note!.replace('"commission":"automatic"', '"commission":"exempt"') },
+      });
+      await rejectAutomatic();
+      await db.travelGroupInventory.update({
+        where: inventoryWhere, data: { note: current.note },
+      });
+      const where = { id_agency: agencyId, travel_group_passenger_id: passengerId };
+      await db.travelGroupClientPayment.updateMany({ where, data: { amount: 95 } });
+      await rejectAutomatic();
+      await db.travelGroupClientPayment.updateMany({ where, data: { amount: 121 } });
+      await db.travelGroupPassenger.update({
+        where: { id_travel_group_passenger: passengerId },
+        data: { metadata: { use_sale_total_override: true, sale_totals: { USD: 300 } } },
+      });
+      await rejectAutomatic();
+      await db.travelGroupPassenger.update({
+        where: { id_travel_group_passenger: passengerId }, data: { metadata: {} },
+      });
+      await db.serviceCalcConfig.create({
+        data: { id_agency: agencyId, agency_service_calc_config_id: 1, billing_breakdown_mode: "manual" },
+      });
+      await rejectAutomatic();
+      const manual = response();
+      await groupInvoices(request("POST", invoiceBody()), manual.http);
+      expect(manual.res.statusCode, JSON.stringify(manual.res.body)).toBe(201);
+      expect(fiscal.voucher).toHaveBeenCalledTimes(1);
+    });
+
+    it("requires every service to be confirmed and keeps booking settings and collections separate", async () => {
+      const body = await enableAutomaticInventory();
+      const firstRef = 900000000 + inventoryId;
+      const current = await db.travelGroupInventory.findUniqueOrThrow({
+        where: { id_travel_group_inventory: inventoryId },
+      });
+      await db.serviceCalcConfig.create({
+        data: {
+          id_agency: agencyId, agency_service_calc_config_id: 1,
+          billing_breakdown_mode: "auto", use_booking_sale_total: true,
+        },
+      });
+      const second = await db.travelGroupInventory.create({
+        data: {
+          id_agency: agencyId, agency_travel_group_inventory_id: 2,
+          travel_group_id: groupId, label: "Segundo servicio", inventory_type: "CUPO",
+          total_qty: 10, currency: "USD", unit_cost: 60.5,
+          note: '[OFI_INV_META]{"v":1,"saleUnitPrice":121,"taxable21":13}[/OFI_INV_META]',
+        },
+      });
+      const secondRef = 900000000 + second.id_travel_group_inventory;
+      await db.travelGroupClientPayment.create({
+        data: {
+          id_agency: agencyId, agency_travel_group_client_payment_id: 2,
+          travel_group_id: groupId, travel_group_passenger_id: passengerId, client_id: clientId,
+          service_ref: String(secondRef), concept: "Asignación: Segundo servicio",
+          amount: 121, currency: "USD", due_date: new Date(),
+          metadata: { record_type: "SERVICE_ASSIGNMENT" },
+        },
+      });
+      const context = (await import("@/pages/api/groups/[id]/finance/context")).default;
+      async function services(billing: boolean) {
+        const result = response();
+        const req = request("GET");
+        req.query.passengerId = String(passengerId);
+        if (billing) req.query.invoiceTax = "1";
+        await context(req, result.http);
+        expect(result.res.statusCode).toBe(200);
+        return (result.res.body as { context: { services: {
+          id_service: number; inventoryTax?: { reason?: string; revision?: string }
+        }[] } }).context.services;
+      }
+      expect((await services(false)).every(s => !s.inventoryTax)).toBe(true);
+      const preview = await services(true);
+      expect(preview.find(s => s.id_service === secondRef)?.inventoryTax?.reason).toContain("Falta confirmar");
+      expect(preview.find(s => s.id_service === firstRef)?.inventoryTax?.revision).toBe(body.inventoryTaxRevisions[firstRef]);
+      const both = { ...body, services: [firstRef, secondRef] };
+      const rejected = response();
+      await groupInvoices(request("POST", both), rejected.http);
+      expect(rejected.res.statusCode).toBe(409);
+      expect(fiscal.voucher).not.toHaveBeenCalled();
+      await db.travelGroupInventory.update({
+        where: { id_travel_group_inventory: second.id_travel_group_inventory },
+        data: { note: current.note },
+      });
+      const updated = await services(true);
+      const revisions = Object.fromEntries(updated.map(s => [s.id_service, s.inventoryTax?.revision]));
+      expect(revisions[secondRef]).toBeTruthy();
+      expect(revisions[firstRef]).not.toBe(revisions[secondRef]);
+      const { resolveGroupInvoiceSource } = await import("@/services/groups/invoiceSource");
+      const { requireGroupFinanceContext } = await import("@/lib/groups/financeShared");
+      const ctx = await requireGroupFinanceContext(request("GET"), response().http, { operation: "billing" });
+      const resolved = await resolveGroupInvoiceSource(ctx!, passengerId, both.services, { revisions });
+      expect(resolved.inventoryTaxVerified).toBe(true);
+      expect(resolved.serviceDetails.map(s => s.tax_21 + s.vatOnCommission21)).toEqual([21, 21]);
+    });
+
     it("creates and recovers a real group invoice through the ordinary ledger without creating a booking", async () => {
       const first = response();
       await groupInvoices(request("POST", invoiceBody()), first.http);

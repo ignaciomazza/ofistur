@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { NextApiRequest } from "next";
+import { calculateInventoryTax } from "@/lib/groups/inventoryInvoiceTax";
 
 const mocks = vi.hoisted(() => {
   const afipClient = {
@@ -103,6 +104,31 @@ describe("createVoucherService tax mapping", () => {
     mocks.afipClient.ElectronicBilling.createVoucher.mockResolvedValue({
       CAE: "12345678901234",
       CAEFchVto: "20260531",
+    });
+  });
+
+  it("maps a group sale in pesos with both rates, exempt commission and non-taxable costs", async () => {
+    const common = { v: 1, quantity: 10, currency: "ARS" } as const;
+    const mixed = calculateInventoryTax({
+      ...common, costTotal: 2315, sale: 463, vat21: 21, vat105: 10.5,
+      exempt: 0, other: 0, commission: "automatic",
+    });
+    const exempt = calculateInventoryTax({
+      ...common, costTotal: 1000, sale: 110, vat21: 0, vat105: 0,
+      exempt: 15, other: 5, commission: "exempt",
+    });
+    const response = await createVoucherService(reqStub, 6, "12345678", 96, [
+      baseServiceDetail({ sale_price: 463, ...mixed.fields }),
+      baseServiceDetail({ sale_price: 110, ...exempt.fields }),
+    ], "PES", undefined, "2026-05-10");
+    expect(response.success).toBe(true);
+    const payload = mocks.afipClient.ElectronicBilling.createVoucher.mock.calls[0][0];
+    expect(payload).toMatchObject({
+      ImpTotal: 573, ImpNeto: 400, ImpIVA: 63, ImpOpEx: 30, ImpTotConc: 80,
+      Iva: expect.arrayContaining([
+        { Id: 5, BaseImp: 200, Importe: 42 },
+        { Id: 4, BaseImp: 200, Importe: 21 },
+      ]),
     });
   });
 

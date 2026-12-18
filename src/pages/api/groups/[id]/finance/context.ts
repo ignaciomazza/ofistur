@@ -1,5 +1,6 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import prisma from "@/lib/prisma";
+import { inventoryTaxPreview } from "@/services/groups/inventoryInvoiceTax";
 import { groupApiError } from "@/lib/groups/apiErrors";
 import {
   normalizeCurrencyCode,
@@ -51,6 +52,7 @@ type ContextClientRow = {
 };
 
 type ContextPassengerRow = {
+  metadata: unknown;
   id_travel_group_passenger: number;
   booking_id: number | null;
   travel_group_departure_id: number | null;
@@ -206,7 +208,10 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     return res.status(405).end(`Method ${req.method} Not Allowed`);
   }
 
-  const ctx = await requireGroupFinanceContext(req, res);
+  const invoicePreview = pickQueryValue(req.query.invoiceTax) === "1";
+  const ctx = await requireGroupFinanceContext(req, res, {
+    operation: invoicePreview ? "billing" : "context",
+  });
   if (!ctx) return;
 
   const rawContextId = pickQueryValue(req.query.contextId);
@@ -248,6 +253,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       },
       select: {
         id_travel_group_passenger: true,
+        metadata: true,
         booking_id: true,
         travel_group_departure_id: true,
         client_id: true,
@@ -466,22 +472,27 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
           },
         })
       : [];
+  const activeAssignments = passengerAssignments.filter(isGroupServiceAssignment);
   const assignmentByServiceRef = new Map(
-    passengerAssignments
-      .filter(isGroupServiceAssignment)
-      .map((item) => [String(item.service_ref || ""), item] as const),
+    activeAssignments.map((item) => [String(item.service_ref || ""), item] as const),
   );
+  const preview = invoicePreview && passenger && !booking?.services?.length
+    ? await inventoryTaxPreview(ctx.auth.id_agency, passenger, inventories, activeAssignments)
+    : null;
   const inventoryServices = inventories.map((row) => {
     const assignment = assignmentByServiceRef.get(
       String(encodeInventoryServiceId(row.id_travel_group_inventory)),
     );
-    return mapInventoryToServiceLike(row, {
+    const service = mapInventoryToServiceLike(row, {
       bookingId: resolvedContextId,
       fallbackCurrency,
       fallbackDestination: ctx.group.name,
       salePriceOverride: assignment?.amount,
       currencyOverride: assignment?.currency,
     });
+    return preview
+      ? { ...service, inventoryTax: preview.get(Number(service.id_service)) }
+      : service;
   });
 
   const bookingServices = Array.isArray(booking?.services)

@@ -106,6 +106,8 @@ export type InventoryContextServiceRow = {
 
 type InventoryFinancialMeta = {
   v?: unknown;
+  billingMode?: unknown;
+  invoiceTax?: unknown;
   operatorId?: unknown;
   pricingMode?: unknown;
   costTotalPrice?: unknown;
@@ -140,7 +142,7 @@ function readStoredCost(value: unknown): number | null {
     : null;
 }
 
-function parseInventoryFinancialMeta(
+export function parseInventoryFinancialMeta(
   note: string | null | undefined,
 ): InventoryFinancialMeta | null {
   const raw = String(note || "");

@@ -330,6 +330,7 @@ export interface Invoice {
   travel_group_id?: number | null;
   travel_group_passenger_id?: number | null;
   is_internal?: boolean;
+  internal_service_refs?: number[];
   currency: Currency;
   recipient: string;
   client_id: number;
