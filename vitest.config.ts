@@ -1,7 +1,7 @@
 import path from "path";
-import { defineConfig } from "vitest/config";
+import type { ViteUserConfig } from "vitest/config";
 
-export default defineConfig({
+export default {
   test: {
     environment: "node",
   },
@@ -10,4 +10,4 @@ export default defineConfig({
       "@": path.resolve(__dirname, "src"),
     },
   },
-});
+} satisfies ViteUserConfig;

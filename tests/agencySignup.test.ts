@@ -171,6 +171,42 @@ describe("agency registration transaction", () => {
     );
   });
 
+  it.each([
+    [200, "PruebaÑ2026!"],
+    [401, "PruebaN2026!"],
+  ] as const)(
+    "returns %i for a pre-upgrade account",
+    async (status, password) => {
+      // Synthetic bcrypt 5.1.1 hash. Do not regenerate it with the current library.
+      mocks.db.user.findUnique.mockResolvedValue({
+        id_user: 7,
+        id_agency: 42,
+        role: "gerente",
+        email: input.email,
+        password:
+          "$2b$05$trMRLpstJr9hVYHrCem4C.JKHbF4VS1fDrbbqPZLt0IXzoAU3h.EG",
+      });
+      mocks.db.user.update.mockResolvedValue({});
+      const res = {
+        status: vi.fn().mockReturnThis(),
+        json: vi.fn(),
+        setHeader: vi.fn(),
+      };
+      await login(
+        {
+          method: "POST",
+          body: { email: input.email, password },
+        } as NextApiRequest,
+        res as unknown as NextApiResponse,
+      );
+      expect(res.status).toHaveBeenCalledWith(status);
+      expect(res.setHeader).toHaveBeenCalledTimes(status === 200 ? 1 : 0);
+      expect(mocks.db.user.update).toHaveBeenCalledTimes(
+        status === 200 ? 1 : 0,
+      );
+    },
+  );
+
   it("fails before opening a transaction if hashing fails", async () => {
     vi.spyOn(bcrypt, "hash").mockRejectedValueOnce(
       new Error("hash failed") as never,

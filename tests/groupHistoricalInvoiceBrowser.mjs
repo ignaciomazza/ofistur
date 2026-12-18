@@ -1,8 +1,7 @@
 // Use the local Grupales lab prepared by scripts/groups-local.mjs --setup-only.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { startBrowserServer } from "./fixtures/nextBrowserServer.mjs";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
 import {
   cp,
   mkdir,
@@ -302,31 +301,12 @@ subscribe("http.server.request.start", ({ request }) => {
 });
 `,
   );
-  return spawn(
-    process.execPath,
-    [
-      path.join(root, "node_modules/next/dist/bin/next"),
-      "dev",
-      "--hostname",
-      "127.0.0.1",
-      "--port",
-      String(port),
-    ],
-    {
-      cwd: app,
-      env: {
-        ...env,
-        NEXT_FONT_GOOGLE_MOCKED_RESPONSES: fonts,
-        NODE_OPTIONS: [
-          path.join(root, "tests/fixtures/groupRetryLoopbackOnly.cjs"),
-          traceModule,
-        ]
-          .map((module) => `--require=${JSON.stringify(module)}`)
-          .join(" "),
-      },
-      stdio: "inherit",
-    },
-  );
+  return startBrowserServer({
+    cwd: app,
+    port,
+    env: { ...env, NEXT_FONT_GOOGLE_MOCKED_RESPONSES: fonts },
+    preload: [traceModule],
+  });
 }
 
 async function ready(server) {
@@ -771,11 +751,7 @@ try {
   throw error;
 } finally {
   await browser?.close();
-  if (server?.exitCode === null && server.signalCode === null) {
-    const stopped = once(server, "exit");
-    server.kill();
-    await stopped;
-  }
+  await server?.stop();
   if (fixture) {
     await db.$transaction(async (tx) => {
       for (const [agency, name] of [

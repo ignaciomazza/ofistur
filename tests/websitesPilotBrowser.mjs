@@ -1,8 +1,7 @@
 // Run after `node scripts/websites-local.mjs --setup-only --isolated`.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { startBrowserServer } from "./fixtures/nextBrowserServer.mjs";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
 import { cp, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { tmpdir, userInfo } from "node:os";
@@ -123,32 +122,19 @@ async function prepareApp() {
 }
 
 function startServer(fonts, pilotAgency) {
-  const sandbox = path.join(root, "tests/fixtures/groupRetryLoopbackOnly.cjs");
   const runtimeEnv = { ...env };
   delete runtimeEnv.OFISTUR_WEBSITES_PILOT_AGENCY_ID;
   if (pilotAgency !== undefined)
     runtimeEnv.OFISTUR_WEBSITES_PILOT_AGENCY_ID = String(pilotAgency);
-  return spawn(
-    process.execPath,
-    [
-      path.join(root, "node_modules/next/dist/bin/next"),
-      "dev",
-      "--hostname",
-      "127.0.0.1",
-      "--port",
-      String(port),
-    ],
-    {
-      cwd: app,
-      env: {
-        ...runtimeEnv,
-        OFISTUR_WEBSITES_DOMAIN_LOCAL_PORT: String(port),
-        NEXT_FONT_GOOGLE_MOCKED_RESPONSES: fonts,
-        NODE_OPTIONS: `--require=${JSON.stringify(sandbox)}`,
-      },
-      stdio: "inherit",
+  return startBrowserServer({
+    cwd: app,
+    port,
+    env: {
+      ...runtimeEnv,
+      OFISTUR_WEBSITES_DOMAIN_LOCAL_PORT: String(port),
+      NEXT_FONT_GOOGLE_MOCKED_RESPONSES: fonts,
     },
-  );
+  });
 }
 
 async function ready(server) {
@@ -166,14 +152,6 @@ async function ready(server) {
     await delay(200);
   }
   throw new Error("El servidor local no respondió");
-}
-
-async function stopServer(server) {
-  if (server?.exitCode === null && server.signalCode === null) {
-    const stopped = once(server, "exit");
-    server.kill();
-    await stopped;
-  }
 }
 
 function http(route, { token, method = "GET", body } = {}) {
@@ -284,7 +262,7 @@ try {
     seedPublished(pilot),
     seedPublished(other),
   ]);
-  await stopServer(server);
+  await server?.stop();
   server = startServer(fonts, pilot.id_agency);
   await ready(server);
 
@@ -392,7 +370,7 @@ try {
   passed = true;
 } finally {
   await browser?.close();
-  await stopServer(server);
+  await server?.stop();
   for (const agency of agencies) {
     const where = { id_agency: agency.id_agency };
     assert.equal(

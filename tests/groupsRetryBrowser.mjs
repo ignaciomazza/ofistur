@@ -3,7 +3,8 @@
 // issuance, recovery after a dropped response and PDF verification.
 // All fixtures and network traffic are local.
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
+import { startBrowserServer } from "./fixtures/nextBrowserServer.mjs";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
@@ -416,27 +417,7 @@ export default async function config(...args) {
     env.NEXT_FONT_GOOGLE_MOCKED_RESPONSES,
     `module.exports = ${JSON.stringify({ [googleUrl]: css })};`,
   );
-  return spawn(
-    process.execPath,
-    [
-      "--require",
-      path.join(fixtureDir, "groupRetryLoopbackOnly.cjs"),
-      path.join(root, "node_modules/next/dist/bin/next"),
-      "dev",
-      "--hostname",
-      "127.0.0.1",
-      "--port",
-      String(port),
-    ],
-    {
-      cwd: app,
-      env: {
-        ...env,
-        NODE_OPTIONS: `--require=${path.join(fixtureDir, "groupRetryLoopbackOnly.cjs")}`,
-      },
-      stdio: "inherit",
-    },
-  );
+  return startBrowserServer({ cwd: app, port, env });
 }
 
 const responsePdfs = new Map();
@@ -1778,7 +1759,7 @@ try {
     transport.proxy.closeAllConnections();
     transport.proxy.close();
   }
-  if (server?.exitCode === null) server.kill();
+  await server?.stop();
   if (fixture) {
     await db.$transaction(async (tx) => {
       const where = { id_agency: fixture.id_agency };

@@ -1,8 +1,7 @@
 // Run after preparing the marked lab with `node scripts/groups-local.mjs --setup-only`.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { startBrowserServer } from "./fixtures/nextBrowserServer.mjs";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
 import { cp, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir, userInfo } from "node:os";
 import path from "node:path";
@@ -142,27 +141,11 @@ async function startServer() {
     fonts,
     `module.exports = ${JSON.stringify({ [googleUrl]: css })};`,
   );
-  const loopback = path.join(root, "tests/fixtures/groupRetryLoopbackOnly.cjs");
-  return spawn(
-    process.execPath,
-    [
-      path.join(root, "node_modules/next/dist/bin/next"),
-      "dev",
-      "--hostname",
-      "127.0.0.1",
-      "--port",
-      String(port),
-    ],
-    {
-      cwd: app,
-      env: {
-        ...env,
-        NEXT_FONT_GOOGLE_MOCKED_RESPONSES: fonts,
-        NODE_OPTIONS: `--require=${loopback}`,
-      },
-      stdio: "inherit",
-    },
-  );
+  return startBrowserServer({
+    cwd: app,
+    port,
+    env: { ...env, NEXT_FONT_GOOGLE_MOCKED_RESPONSES: fonts },
+  });
 }
 
 async function ready(server) {
@@ -587,15 +570,17 @@ try {
     "195,00 USD",
   ]);
   await write(`/operator-payments/${usd.id_investment}`, "DELETE", null, 204);
-  await page.reload({ waitUntil: "domcontentloaded", timeout: 90_000 });
+  // The deep link loads the group and then the departure. Let both requests
+  // settle and locate the live select, since the cards remount between them.
+  await page.reload({ waitUntil: "networkidle2", timeout: 90_000 });
   await tableRow(page, "Servicios y costos", "Hotel Norte QA", [
     "30,00 USD",
     "270,00 USD",
   ]);
-  const dueStatusControl = await page.waitForFunction(() =>
+  const dueStatusControl = page.locator(() =>
     Array.from(document.querySelectorAll("#panel-finanzas p"))
       .find((line) => line.textContent.trim() === "Hotel próximo QA")
-      ?.parentElement.parentElement.querySelector("footer select"),
+      ?.parentElement.parentElement.querySelector("footer select:not(:disabled)"),
   );
   const [cancelResponse] = await Promise.all([
     page.waitForResponse(
@@ -604,7 +589,7 @@ try {
           `${financePath}/operator-dues/${fixture.dues.upcoming.id_travel_group_operator_due}` &&
         response.request().method() === "PUT",
     ),
-    dueStatusControl.asElement().select("CANCELADA"),
+    dueStatusControl.fill("CANCELADA"),
   ]);
   assert.equal(cancelResponse.status(), 200);
   await tableRow(page, "Vencimientos programados", "Hotel próximo QA", [
@@ -692,11 +677,7 @@ try {
   throw error;
 } finally {
   await browser?.close();
-  if (server?.exitCode === null && server.signalCode === null) {
-    const stopped = once(server, "exit");
-    server.kill();
-    await stopped;
-  }
+  await server?.stop();
   if (fixture) {
     const where = { id_agency: fixture.agencyId };
     await db.$transaction(async (tx) => {
