@@ -50,11 +50,11 @@
     "eslint": "^8",
     "eslint-config-next": "15.5.31",
     "eslint-plugin-tailwindcss": "^3.17.5",
-    "postcss": "^8",
+    "postcss": "8.5.35",
     "prettier": "^3.5.3",
     "prettier-plugin-tailwindcss": "^0.6.11",
     "prisma": "^5.22.0",
-    "puppeteer": "^24.7.2",
+    "puppeteer": "24.43.1",
     "tailwindcss": "^3.4.1",
     "typescript": "^5",
     "vite": "6.4.6",
@@ -67,6 +67,9 @@
     },
     "@workflow/next": {
       "semver": "7.8.6"
+    },
+    "next": {
+      "postcss": "8.5.35"
     }
   }
 }

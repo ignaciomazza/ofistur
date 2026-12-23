@@ -915,6 +915,9 @@ try {
     await page.select("select", "standard");
     await clickText("Mes");
     await clickText("Ocultar filtros avanzados");
+    // On mobile the visual viewport can still be moving after the filters
+    // collapse, even when the calendar's layout coordinates are stable.
+    await page.waitForFunction(() => (window.visualViewport?.offsetTop ?? 0) === 0);
     await clickVisible(`.fc-dayGridMonth-view ${overflow}`);
     await expectDay(peakDate, expectedPeakTitles);
     await close();
