@@ -152,6 +152,16 @@ describe("prepared credit-note recovery", () => {
     expect(submit.mock.calls).toEqual([[prepared]]);
   });
 
+  it("recovers an authorized credit note after a lost response without sending twice", async () => {
+    lookup.mockResolvedValueOnce(null).mockResolvedValueOnce(authorized);
+    submit.mockRejectedValueOnce(new Error("socket hang up"));
+    await expect(settlePreparedCreditNote(1, issuer, prepared, { initialSubmission: true }))
+      .rejects.toThrow("mismo intento");
+    await expect(settlePreparedCreditNote(1, issuer, prepared)).resolves.toEqual(expectedResult);
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(lastVoucher).not.toHaveBeenCalled();
+  });
+
   it("does not send if the provider lookup failed or the series has advanced", async () => {
     lookup.mockRejectedValueOnce(new Error("timeout"));
     await expect(settlePreparedCreditNote(1, issuer, prepared)).rejects.toThrow(

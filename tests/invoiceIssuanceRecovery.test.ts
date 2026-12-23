@@ -235,6 +235,63 @@ describe("durable invoice issuance shared by Reservas and Grupales", () => {
     expect(mocked.db.invoice.create).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    { source: "reservation", body: reservation, origin: undefined },
+    { source: "group", body: groupRequest, origin: group },
+  ])("keeps the same $source attempt through a lost CAE and a failed lookup", async ({ body, origin }) => {
+    // Exercise the real preparation, submission and recovery paths together.
+    const fiscal = await vi.importActual<typeof import("@/services/afip/createVoucherService")>(
+      "@/services/afip/createVoucherService",
+    );
+    mocked.createVoucher.mockImplementation(fiscal.createVoucherService);
+    mocked.recoverVoucher.mockImplementation(fiscal.recoverPreparedVoucherService);
+    mocked.submitPrepared.mockImplementation(fiscal.submitPreparedInvoiceVoucher);
+    const lookup = vi.fn()
+      .mockResolvedValueOnce({ CbteFch: "20260909" }) // previous voucher
+      .mockRejectedValueOnce(new Error("socket hang up")) // reserved number, before sending
+      .mockResolvedValue(null);
+    const send = vi.fn().mockRejectedValue(new Error("socket hang up"));
+    mocked.getSession.mockResolvedValue({
+      issuer,
+      client: { ElectronicBilling: {
+        getServerStatus: async () => ({ AppServer: "OK", DbServer: "OK", AuthServer: "OK" }),
+        getSalesPoints: async () => [{ Nro: 12 }],
+        getLastVoucher: async () => 107,
+        getVoucherInfo: lookup,
+      } },
+      submitInvoice: send,
+    });
+    const submit = () => createInvoices(req, {
+      ...body, invoiceDate: "2026-09-10", exchangeRate: 1500,
+    }, origin, 52);
+    const pending = {
+      success: false, canStartAgain: false, attemptStatus: "PROCESSING",
+      requestKey: body.idempotencyKey, message: expect.stringContaining("mismo intento"),
+    };
+    expect(await submit()).toMatchObject(pending);
+    expect(attempt.status).toBe("PREPARED");
+    expect(send).not.toHaveBeenCalled();
+    expect(await submit()).toMatchObject(pending);
+    expect(attempt.status).toBe("PROCESSING");
+    expect(attempt.active_series).toBeTruthy();
+    expect(attempt.prepared_payload).toEqual(send.mock.calls[0][0]);
+
+    // Even beyond the retry window, a failed consultation cannot allow a resend.
+    attempt = { ...attempt, updated_at: new Date(Date.now() - 120_000) };
+    lookup.mockRejectedValueOnce(new Error("timeout of 30000ms exceeded"));
+    expect(await submit()).toMatchObject(pending);
+    expect(invoice).toBeNull();
+    lookup.mockResolvedValue({
+      ...send.mock.calls[0][0], Resultado: "A",
+      CodAutorizacion: authorization.CAE, FchVto: "20260920",
+    });
+    expect(await submit()).toMatchObject({ complete: true, attemptStatus: "PERSISTED" });
+    expect(await submit()).toMatchObject({ complete: true, attemptStatus: "PERSISTED" });
+    expect(invoice).toMatchObject({ payloadAfip: { voucherData: { CAE: authorization.CAE, CbteDesde: 108 } } });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(mocked.db.invoice.create).toHaveBeenCalledTimes(1);
+  });
+
   it("recovers an unsent reservation through the initial preflight, never by adopting its number", async () => {
     mocked.createVoucher.mockImplementation(issue({ stopAfterReserve: true }));
     expect(await createInvoices(req, groupRequest, group, 52)).toMatchObject({ success: false });

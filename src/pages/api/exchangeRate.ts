@@ -4,6 +4,7 @@ import {
   getAfipFromRequest,
   type AfipClient,
 } from "@/services/afip/afipConfig";
+import { arcaRequest, ArcaConnectionError } from "@/services/afip/arcaRequest";
 import {
   addDaysToDateKey,
   todayDateKeyInBuenosAires,
@@ -83,14 +84,18 @@ async function getValidExchangeRate(
     }
     const yyyymmdd = dateKey.replace(/-/g, "");
     try {
-      const resp = await client.ElectronicBilling.executeRequest(
-        "FEParamGetCotizacion",
-        { MonId: currency, FchCotiz: yyyymmdd },
+      const resp = await arcaRequest(
+        client.ElectronicBilling.executeRequest(
+          "FEParamGetCotizacion",
+          { MonId: currency, FchCotiz: yyyymmdd },
+        ),
+        "prepare",
       );
       const rateStr = resp?.ResultGet?.MonCotiz;
       const rate = rateStr ? parseFloat(rateStr) : NaN;
       if (!Number.isNaN(rate) && rate > 0) return rate;
     } catch (err) {
+      if (err instanceof ArcaConnectionError) throw err;
       const msg = toErrorMessage(err);
       if (!isNoResultsError(msg)) lastError = msg;
     }
@@ -134,6 +139,12 @@ export default async function handler(
     res.setHeader("ETag", `${Date.now()}`);
     return res.status(200).json({ success: true, rate });
   } catch (error: unknown) {
+    if (error instanceof ArcaConnectionError) {
+      return res.status(503).json({
+        success: false,
+        message: "No pudimos consultar la cotización en ARCA. Volvé a intentarlo en unos minutos.",
+      });
+    }
     const message =
       error instanceof Error ? error.message : "Error desconocido.";
     // Si falla por no tener x-user-id, devolvemos 401 para que el front no lo reintente en loop.

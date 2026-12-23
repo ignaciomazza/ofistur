@@ -1,5 +1,6 @@
 // src/services/afip/salesPoints.ts
 import type { AfipClient } from "@/services/afip/afipConfig";
+import { arcaRequest, ArcaConnectionError } from "@/services/afip/arcaRequest";
 
 type SalesPoint = { Nro: number };
 
@@ -7,9 +8,13 @@ export async function resolveSalesPoint(
   afipClient: AfipClient,
   preferred?: number | null,
 ): Promise<number> {
-  const points = (await afipClient.ElectronicBilling.getSalesPoints().catch(
-    () => [],
-  )) as SalesPoint[];
+  const points: SalesPoint[] = await arcaRequest(
+    afipClient.ElectronicBilling.getSalesPoints(),
+    "prepare",
+  ).catch((error) => {
+    if (error instanceof ArcaConnectionError) throw error;
+    return [];
+  });
 
   if (!points.length) {
     throw new Error(

@@ -8,6 +8,7 @@ import {
   type AfipIssuanceSession,
 } from "@/services/afip/afipConfig";
 import { resolveSalesPoint } from "@/services/afip/salesPoints";
+import { arcaRequest, ArcaConnectionError } from "@/services/afip/arcaRequest";
 import qrcode from "qrcode";
 import { Prisma } from "@prisma/client";
 import {
@@ -193,15 +194,14 @@ export async function recoverPreparedVoucherService(
     }
 
     const afipClient = session?.client ?? await getAfipFromRequest(req);
-    const existing = (await afipClient.ElectronicBilling.getVoucherInfo(
-      voucherNumber,
-      ptoVta,
-      cbteTipo,
+    const existing = (await arcaRequest(
+      afipClient.ElectronicBilling.getVoucherInfo(voucherNumber, ptoVta, cbteTipo),
+      "pending",
     )) as Record<string, unknown> | null;
 
     if (existing === null) {
       const lastVoucher = Number(
-        await afipClient.ElectronicBilling.getLastVoucher(ptoVta, cbteTipo),
+        await arcaRequest(afipClient.ElectronicBilling.getLastVoucher(ptoVta, cbteTipo), "pending"),
       );
       if (Number.isInteger(lastVoucher) && lastVoucher === voucherNumber - 1) {
         return { status: "NOT_FOUND" };
@@ -277,7 +277,7 @@ export async function submitPreparedInvoiceVoucher(
   }
 
   await beforeSubmit?.();
-  const raw = await session.submitInvoice(prepared) as {
+  const raw = await arcaRequest(session.submitInvoice(prepared), "pending") as {
     FECAESolicitarResult?: {
       FeCabResp?: Record<string, unknown>;
       FeDetResp?: { FECAEDetResponse?: unknown };
@@ -438,14 +438,18 @@ async function getValidExchangeRate(
     }
     const formatted = (toDateKeyInBuenosAires(date) ?? "").replace(/-/g, "");
     try {
-      const resp = await client.ElectronicBilling.executeRequest(
-        "FEParamGetCotizacion",
-        { MonId: currency, FchCotiz: formatted },
+      const resp = await arcaRequest(
+        client.ElectronicBilling.executeRequest(
+          "FEParamGetCotizacion",
+          { MonId: currency, FchCotiz: formatted },
+        ),
+        "prepare",
       );
       const rateStr = resp?.ResultGet?.MonCotiz;
       const rate = rateStr ? parseFloat(rateStr) : NaN;
       if (!Number.isNaN(rate) && rate > 0) return rate;
-    } catch {
+    } catch (error) {
+      if (error instanceof ArcaConnectionError) throw error;
       // intento siguiente día
     }
     date.setDate(date.getDate() - 1);
@@ -652,7 +656,7 @@ export async function createVoucherService(
 
     // 4) Estado AFIP / pto. de venta / numeración
     const status =
-      (await afipClient.ElectronicBilling.getServerStatus()) as ServerStatus;
+      (await arcaRequest(afipClient.ElectronicBilling.getServerStatus(), "prepare")) as ServerStatus;
     if (
       status.AppServer !== "OK" ||
       status.DbServer !== "OK" ||
@@ -671,9 +675,9 @@ export async function createVoucherService(
       pref?.selectedSalesPoint ?? null,
     );
 
-    const lastVoucherRaw = await afipClient.ElectronicBilling.getLastVoucher(
-      ptoVta,
-      tipoFactura,
+    const lastVoucherRaw = await arcaRequest(
+      afipClient.ElectronicBilling.getLastVoucher(ptoVta, tipoFactura),
+      "prepare",
     );
     const lastVoucherNumber = Number(lastVoucherRaw);
     if (!Number.isFinite(lastVoucherNumber) || lastVoucherNumber < 0) {
@@ -688,10 +692,9 @@ export async function createVoucherService(
 
     const lastInfo =
       lastVoucherNumber > 0
-        ? ((await afipClient.ElectronicBilling.getVoucherInfo(
-            lastVoucherNumber,
-            ptoVta,
-            tipoFactura,
+        ? ((await arcaRequest(
+            afipClient.ElectronicBilling.getVoucherInfo(lastVoucherNumber, ptoVta, tipoFactura),
+            "prepare",
           )) as LastInfo)
         : null;
     const lastDate = lastInfo ? parseInt(String(lastInfo.CbteFch), 10) : null;
@@ -760,7 +763,7 @@ export async function createVoucherService(
     }
 
     const created =
-      await afipClient.ElectronicBilling.createVoucher(voucherData);
+      await arcaRequest(afipClient.ElectronicBilling.createVoucher(voucherData), "pending");
     const authorization = readAuthorization(created.CAE, created.CAEFchVto);
     if (!authorization || (created.Resultado != null && created.Resultado !== "A")) {
       return { success: false, message: "ARCA no devolvió un CAE válido." };

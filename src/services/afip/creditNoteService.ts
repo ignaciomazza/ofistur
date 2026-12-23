@@ -8,6 +8,7 @@ import {
   type AfipClient,
 } from "@/services/afip/afipConfig";
 import { resolveSalesPoint } from "@/services/afip/salesPoints";
+import { arcaRequest, ArcaConnectionError } from "@/services/afip/arcaRequest";
 import prisma from "@/lib/prisma";
 import {
   isDateKey,
@@ -45,7 +46,7 @@ export async function getCreditNoteVoucherContext(
   agencyId: number,
 ): Promise<CreditNoteVoucherContext> {
   const session = await getAfipIssuanceSession(agencyId);
-  const status = await session.client.ElectronicBilling.getServerStatus();
+  const status = await arcaRequest(session.client.ElectronicBilling.getServerStatus(), "prepare");
   if (
     status.AppServer !== "OK" ||
     status.DbServer !== "OK" ||
@@ -116,16 +117,20 @@ async function getValidExchangeRate(
     }
     const formatted = (toDateKeyInBuenosAires(date) ?? "").replace(/-/g, "");
     try {
-      const resp = (await client.ElectronicBilling.executeRequest(
-        "FEParamGetCotizacion",
-        { MonId: currency, FchCotiz: formatted },
+      const resp = (await arcaRequest(
+        client.ElectronicBilling.executeRequest(
+          "FEParamGetCotizacion",
+          { MonId: currency, FchCotiz: formatted },
+        ),
+        "prepare",
       )) as CotizResp;
 
       const mon = resp?.ResultGet?.MonCotiz;
       const rate = mon != null ? Number(mon) : NaN;
 
       if (Number.isFinite(rate) && rate > 0) return rate;
-    } catch {
+    } catch (error) {
+      if (error instanceof ArcaConnectionError) throw error;
       // ignoramos y retrocedemos un día
     }
     date.setDate(date.getDate() - 1);
@@ -252,9 +257,9 @@ export async function prepareCreditNoteVoucher(
   );
   const neto = netoGravado;
 
-  const lastRaw = await afipClient.ElectronicBilling.getLastVoucher(
-    ptoVta,
-    tipoNota,
+  const lastRaw = await arcaRequest(
+    afipClient.ElectronicBilling.getLastVoucher(ptoVta, tipoNota),
+    "prepare",
   );
   const last = Number(lastRaw);
   if (lastRaw == null || !Number.isInteger(last) || last < 0) {
@@ -269,7 +274,7 @@ export async function prepareCreditNoteVoucher(
 
   const needsLastDate = last > 0 && !invoiceDate;
   const lastInfo = needsLastDate
-    ? await afipClient.ElectronicBilling.getVoucherInfo(last, ptoVta, tipoNota)
+    ? await arcaRequest(afipClient.ElectronicBilling.getVoucherInfo(last, ptoVta, tipoNota), "prepare")
     : null;
   if (needsLastDate && !lastInfo?.CbteFch) {
     throw new Error("ARCA no devolvió la fecha del último comprobante.");
@@ -547,7 +552,7 @@ export async function settlePreparedCreditNote(
     await options.beforeResend?.();
   }
 
-  const raw = (await session.submitCreditNote(voucher)) as {
+  const raw = (await arcaRequest(session.submitCreditNote(voucher), "pending")) as {
     FECAESolicitarResult?: {
       FeCabResp?: Record<string, unknown>;
       FeDetResp?: { FECAEDetResponse?: unknown };

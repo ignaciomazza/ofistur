@@ -107,6 +107,21 @@ describe("createVoucherService tax mapping", () => {
     });
   });
 
+  it("stops before reserving a number if ARCA disconnects during the exchange rate lookup", async () => {
+    const billing = mocks.afipClient.ElectronicBilling;
+    const onPrepared = vi.fn();
+    billing.executeRequest.mockRejectedValueOnce(new Error("socket hang up"));
+    const result = await createVoucherService(
+      reqStub, 6, "12345678", 96,
+      [baseServiceDetail({ sale_price: 1000, exempt: 1000 })],
+      "DOL", undefined, "2026-05-10", undefined, { onPrepared },
+    );
+    expect(result).toMatchObject({ success: false, message: expect.stringContaining("preparar") });
+    expect(billing.executeRequest).toHaveBeenCalledTimes(1);
+    expect(onPrepared).not.toHaveBeenCalled();
+    expect(billing.createVoucher).not.toHaveBeenCalled();
+  });
+
   it("maps a group sale in pesos with both rates, exempt commission and non-taxable costs", async () => {
     const common = { v: 1, quantity: 10, currency: "ARS" } as const;
     const mixed = calculateInventoryTax({
