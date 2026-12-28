@@ -5,6 +5,7 @@ import { useAuth } from "@/context/AuthContext";
 import type { WebsiteState } from "@/types/websites";
 import { loadWebsite } from "@/utils/websitesApi";
 import { WebsiteDeviceSwitch } from "./WebsiteControls";
+import { WebsiteSharePreview } from "./WebsiteSharePreview";
 import { WebsiteRenderer } from "./WebsiteRenderer";
 import styles from "./WebsiteEditor.module.css";
 
@@ -153,6 +154,9 @@ export function WebsitePreview() {
                     </option>
                   ))}
                 </WebsiteSelect>
+              )}
+              {site.canPublish && (
+                <WebsiteSharePreview version={site.version} />
               )}
             </div>
           </>

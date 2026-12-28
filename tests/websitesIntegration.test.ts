@@ -50,6 +50,13 @@ import {
 } from "@/services/websites/media";
 import { createWebsiteElement } from "@/lib/websites/elements";
 import handler from "@/pages/api/websites";
+import shareHandler from "@/pages/api/websites/preview-link";
+import openHandler from "@/pages/api/public/websites/preview";
+import {
+  openPreviewLink,
+  readSharedPreview,
+  sharedPreviewAsset,
+} from "@/services/websites/preview-links";
 import {
   listPackages,
   mutatePackage,
@@ -812,6 +819,124 @@ describe.skipIf(!testUrl)("website persistence and API with PostgreSQL", () => {
         })
       ).data,
     ).toHaveProperty("package.content");
+  });
+
+  it("restricts preview links to publishers and keeps drafts out of public routes", async () => {
+    const site = (await createWebsite(manager))!;
+    const body = { version: site.version };
+    for (const [actor, status] of [
+      [undefined, 401],
+      [administrator, 403],
+      [seller, 403],
+    ] as const) {
+      expect(
+        (await call("POST", body, actor, undefined, shareHandler)).status,
+      ).toBe(status);
+    }
+    expect(
+      (await call("POST", body, manager, "https://other.example", shareHandler))
+        .status,
+    ).toBe(403);
+    expect(
+      (
+        await call(
+          "POST",
+          { version: site.version + 1 },
+          manager,
+          undefined,
+          shareHandler,
+        )
+      ).status,
+    ).toBe(409);
+    const created = await call("POST", body, manager, undefined, shareHandler);
+    expect(created.status).toBe(201);
+    const { id } = created.data.link as { id: string };
+    const key = String(created.data.path).split("#")[1];
+    expect(key).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(
+      (await call("GET", undefined, manager, undefined, shareHandler)).data,
+    ).toEqual({ link: created.data.link });
+    expect(
+      (await call("POST", body, manager, undefined, shareHandler)).status,
+    ).toBe(409);
+    expect(
+      (await call("GET", undefined, other, undefined, shareHandler)).data.link,
+    ).toBeNull();
+    await call("DELETE", { id }, other, undefined, shareHandler);
+    const opened = await call(
+      "POST",
+      { key },
+      undefined,
+      undefined,
+      openHandler,
+    );
+    expect(opened.headers["Set-Cookie"]).toContain(`Path=/vista-previa/${id};`);
+    expect(opened.headers["Set-Cookie"]).toContain("HttpOnly");
+    expect(opened.data).toEqual({ path: `/vista-previa/${id}` });
+    expect(await readSharedPreview(id, key)).toMatchObject({
+      document: site.document,
+      packages: [],
+    });
+    expect(await readSharedPreview(id)).toBeNull();
+    expect(await readSharedPreview(site.id, key)).toBeNull();
+    expect(
+      await readSharedPreview(id, key.split("").reverse().join("")),
+    ).toBeNull();
+    expect(await readPublishedWebsite(site.id)).toBeNull();
+    expect((await readWebsite(manager))?.version).toBe(site.version);
+    await call("DELETE", { id }, manager, undefined, shareHandler);
+    expect(await openPreviewLink(key)).toBeNull();
+    expect(await readSharedPreview(id, key)).toBeNull();
+  });
+
+  it("pins the reviewed versions, scopes images to the site and expires existing sessions", async () => {
+    const { site, item, content, asset } = await packageWorkspace();
+    const otherSite = await packageWorkspace(other);
+    const created = await call(
+      "POST",
+      { version: site.version },
+      manager,
+      undefined,
+      shareHandler,
+    );
+    const { id } = created.data.link as { id: string };
+    const key = String(created.data.path).split("#")[1];
+    const newPhoto = await registerWebsiteLibraryImage(manager, {
+      libraryKey: "brasil",
+    });
+    await mutatePackage(manager, {
+      action: "save",
+      id: item.id,
+      expectedVersion: item.version,
+      content: {
+        ...content,
+        title: "Solo el editor",
+        coverAssetId: newPhoto.id,
+      },
+    });
+    await mutateWebsite(manager, {
+      action: "save",
+      expectedVersion: site.version,
+      document: { ...site.document, name: "Nuevo diseño privado" },
+    });
+    const shared = await readSharedPreview(id, key);
+    expect(shared?.document.name).toBe(site.document.name);
+    expect(shared?.packages[0].content.title).toBe(content.title);
+    expect(shared?.packages[0].status).toBe("DRAFT");
+    expect(await sharedPreviewAsset(id, key, asset.id)).toMatchObject({
+      library_key: "patagonia",
+    });
+    expect(await sharedPreviewAsset(id, undefined, asset.id)).toBeNull();
+    expect(await sharedPreviewAsset(id, key, newPhoto.id)).toBeNull();
+    expect(await sharedPreviewAsset(id, key, otherSite.asset.id)).toBeNull();
+    expect(await readPublicMedia(site.id, asset.id)).toBeNull();
+    await prisma.websitePreviewLink.update({
+      where: { id },
+      data: { expires_at: new Date(0) },
+    });
+    expect(await openPreviewLink(key)).toBeNull();
+    expect(await readSharedPreview(id, key)).toBeNull();
+    expect(await sharedPreviewAsset(id, key, asset.id)).toBeNull();
   });
 
   it("immediately updates public pages and media after package publication changes", async () => {

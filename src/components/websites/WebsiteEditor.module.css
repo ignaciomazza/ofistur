@@ -1298,6 +1298,24 @@
 .previewPages [data-website-select] {
   max-width: 260px;
 }
+.previewPages > .button {
+  color: var(--accent);
+  border-color: #cfdbf4;
+}
+.previewUrl {
+  display: block;
+  width: 100%;
+  margin: 8px 0 20px;
+  padding: 10px;
+  border: 1px solid #dbe3ee;
+  border-radius: 6px;
+  font-size: 12px;
+}
+@media (max-width: 1100px) {
+  .previewPages > .button span {
+    display: none;
+  }
+}
 .previewCanvas [id] {
   scroll-margin-top: calc(
     var(--website-sticky-top, 0px) + var(--website-header-height, 0px) + 24px
@@ -1535,7 +1553,7 @@
   .previewBar .devices {
     display: none;
   }
-  .previewBar:has(.previewPages > :nth-child(2)) {
+  .previewBar:has(.previewPages > [data-website-select]:nth-child(2)) {
     grid-template-columns: minmax(0, 1fr);
   }
   .previewCanvas,

@@ -353,6 +353,57 @@ try {
   );
   await active.setViewport({ width: 1440, height: 1000 });
   await checkPreview("Celular", 390);
+  await active.click('button[aria-label="Compartir vista previa"]');
+  const dialogAction = async (name) => {
+    const selector = `dialog[open] button::-p-text(${name})`;
+    await active.waitForSelector(selector, { visible: true });
+    await active.click(selector);
+  };
+  await dialogAction("Crear enlace");
+  const linkInput = 'input[aria-label="Enlace de vista previa"]';
+  await active.waitForSelector(linkInput);
+  const shareUrl = await active.$eval(linkInput, (input) => input.value);
+  assert.ok(shareUrl.startsWith(base + "/vista-previa#"));
+  const guest = await (await browser.createBrowserContext()).newPage();
+  await guest.setViewport({ width: 390, height: 844 });
+  const guestRequests = [];
+  guest.on("request", (req) => {
+    // Chromium can report the navigation fragment in the browser. Only the
+    // path, query and referrer should be inspected for data sent over HTTP.
+    const { pathname, search } = new URL(req.url());
+    guestRequests.push(pathname + search, req.headers().referer ?? "");
+  });
+  const landing = await guest.goto(shareUrl, { waitUntil: "domcontentloaded" });
+  assert.match(landing.headers()["x-robots-tag"], /noindex/);
+  await guest.waitForSelector("[data-website-viewport]");
+  const guestPath = new URL(guest.url()).pathname;
+  assert.match(guestPath, /^\/vista-previa\/[a-f0-9-]{36}$/);
+  assert.equal(
+    guestRequests.some((url) => url.includes(shareUrl.split("#")[1])),
+    false,
+    "Link key visible in path, query or referrer",
+  );
+  assert.equal(
+    guestRequests.some((url) => url.includes("/api/auth/")),
+    false,
+    "Guest triggered Ofistur authentication",
+  );
+  assert.equal(await guest.$("[data-website-editor]"), null);
+  assert.ok(
+    (await guest.evaluate(() => document.body.innerText)).includes(pilot.name),
+  );
+  const noKey = await http(guestPath);
+  assert.equal(noKey.status, 404);
+  const allowed = await guest.reload({ waitUntil: "domcontentloaded" });
+  assert.match(allowed.headers()["cache-control"], /no-store/);
+  assert.equal(allowed.headers()["referrer-policy"], "no-referrer");
+  await dialogAction("Desactivar enlace");
+  await dialogAction("Sí, desactivar");
+  await active.waitForSelector("dialog[open] button::-p-text(Crear enlace)");
+  const revoked = await guest.reload({ waitUntil: "domcontentloaded" });
+  assert.equal(revoked.status(), 404);
+  assert.equal(await guest.$("[data-website-viewport]"), null);
+  await guest.close();
   await go(active, "/profile");
   await active.waitForSelector('a[href="/websites/packages"]', {
     visible: true,

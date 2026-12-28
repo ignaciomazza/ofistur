@@ -123,7 +123,7 @@ export async function readPublicMedia(lookup: PublishedWebsiteLookup, assetId: s
   return { data, mimeType: "image/jpeg" as const };
 }
 
-async function resolveWebsiteMedia(asset: PublishedMediaAsset | null) {
+export async function resolveWebsiteMedia(asset: PublishedMediaAsset | null) {
   if (asset?.source === "LIBRARY" && asset.library_key)
     return getWebsiteLibraryImage(asset.library_key)?.path ?? null;
   if (asset?.source !== "LOCAL_UPLOAD" || !asset.storage_key) return null;

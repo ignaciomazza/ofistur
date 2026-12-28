@@ -49,7 +49,10 @@ export function bindPackageElement(
       href:
         field === "detailLink"
           ? packagePath(item)
-          : packageInquiry(item, `${canonicalBase}${packagePath(item)}`),
+          : packageInquiry(
+              item,
+              canonicalBase ? `${canonicalBase}${packagePath(item)}` : "",
+            ),
     };
   if (node.type === "text") {
     const values: Record<string, string> = {

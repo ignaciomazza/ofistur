@@ -21,7 +21,7 @@ function isWebsiteOptimizerSource(req: NextRequest) {
   if (!source) return false;
   try {
     const url = new URL(decodeURIComponent(source), req.url);
-    return /^\/api\/(?:public\/)?websites(?:\/|$)/i.test(url.pathname);
+    return /^\/(?:api\/(?:public\/)?websites|vista-previa)(?:\/|$)/i.test(url.pathname);
   } catch {
     return false;
   }
@@ -69,6 +69,16 @@ export function middleware(req: NextRequest) {
   }
   if (host.kind === "website") {
     return serveWebsiteHostname(req, host.hostname, headers);
+  }
+
+  if (/^\/vista-previa(?:\/|$)/.test(pathname)) {
+    if (!READ_METHODS.has(req.method)) return websiteNotFound();
+    headers.set(WEBSITE_PUBLIC_LAYOUT_HEADER, "1");
+    const response = withoutCaching(NextResponse.next({ request: { headers } }));
+    response.headers.set("X-Robots-Tag", "noindex, nofollow, noarchive");
+    response.headers.set("Referrer-Policy", "no-referrer");
+    response.headers.set("X-Frame-Options", "DENY");
+    return response;
   }
 
   const publishedWebsite = /^\/w\/[^/]+(?:\/|$)/.test(pathname);

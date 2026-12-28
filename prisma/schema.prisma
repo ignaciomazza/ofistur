@@ -2917,8 +2917,22 @@ model Website {
   media                 WebMediaAsset[]
   packages              WebPackage[]
   domain                WebsiteDomain?
+  previewLink           WebsitePreviewLink?
   created_at            DateTime          @default(now())
   updated_at            DateTime          @updatedAt
+}
+
+model WebsitePreviewLink {
+  website_id  Int      @id
+  website     Website  @relation(fields: [website_id], references: [id_website], onDelete: Cascade)
+  id          String   @unique @default(uuid())
+  token_hash  String   @unique
+  revision_id Int
+  packages    Json
+  asset_ids   String[]
+  created_by  Int
+  created_at  DateTime @default(now())
+  expires_at  DateTime
 }
 
 model WebsiteRevision {
