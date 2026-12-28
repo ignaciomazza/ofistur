@@ -313,6 +313,46 @@ try {
     {},
     pilot.name,
   );
+  const checkPreview = async (label, width) => {
+    await active.waitForSelector(
+      `button[aria-label="${label}"][aria-pressed="true"]`,
+      { visible: true },
+    );
+    assert.equal(
+      await active.$eval("[data-website-viewport]", (el) => el.clientWidth),
+      width,
+    );
+  };
+  await checkPreview("Computadora", 1280);
+  await active.click('button[aria-label="Celular"]');
+  await checkPreview("Celular", 390);
+  await active.click('button[aria-label="Computadora"]');
+  await checkPreview("Computadora", 1280);
+  await go(active, "/websites");
+  const phoneButton = '[data-website-toolbar] button[aria-label="Celular"]';
+  await active.waitForSelector(phoneButton, { visible: true });
+  await active.click(phoneButton);
+  await active.waitForFunction(
+    () => document.querySelector("[data-website-canvas]")?.clientWidth === 390,
+  );
+  const mobileHref = await active.$eval(
+    'a[aria-label="Vista previa guardada"]',
+    (link) => link.getAttribute("href"),
+  );
+  assert.equal(mobileHref, "/websites/preview?device=mobile");
+  await go(active, mobileHref);
+  await checkPreview("Celular", 390);
+  await active.setViewport({ width: 320, height: 700 });
+  assert.equal(
+    await active.$eval("[data-website-viewport]", (el) => el.clientWidth),
+    320,
+  );
+  assert.equal(
+    await active.evaluate(() => document.documentElement.scrollWidth),
+    320,
+  );
+  await active.setViewport({ width: 1440, height: 1000 });
+  await checkPreview("Celular", 390);
   await go(active, "/profile");
   await active.waitForSelector('a[href="/websites/packages"]', {
     visible: true,

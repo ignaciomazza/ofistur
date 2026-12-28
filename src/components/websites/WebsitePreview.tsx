@@ -4,12 +4,14 @@ import { useEffect, useRef, useState } from "react";
 import { useAuth } from "@/context/AuthContext";
 import type { WebsiteState } from "@/types/websites";
 import { loadWebsite } from "@/utils/websitesApi";
+import { WebsiteDeviceSwitch } from "./WebsiteControls";
 import { WebsiteRenderer } from "./WebsiteRenderer";
 import styles from "./WebsiteEditor.module.css";
 
 export function WebsitePreview() {
   const { token } = useAuth();
   const [site, setSite] = useState<WebsiteState | null>(null);
+  const [mobile, setMobile] = useState(false);
   const [destination, setDestination] = useState({
     path: "/",
     anchor: "",
@@ -74,9 +76,9 @@ export function WebsitePreview() {
       .then((value) => {
         if (!controller.signal.aborted) {
           setSite(value);
-          const requested = new URL(window.location.href).searchParams.get(
-            "package",
-          );
+          const params = new URLSearchParams(window.location.search);
+          setMobile(params.get("device") === "mobile");
+          const requested = params.get("package");
           const item = value?.packages?.find((p) => p.id === requested);
           if (
             requested &&
@@ -110,42 +112,50 @@ export function WebsitePreview() {
   return (
     <div className={styles.preview}>
       <div ref={barRef} className={styles.previewBar}>
-        <a href="/websites">← Volver al editor</a>
-        <span>
-          {site?.packages?.some((p) => p.status === "DRAFT")
-            ? "Vista previa · Incluye paquetes en borrador"
-            : "Vista previa del borrador guardado"}
-        </span>
+        <div className={styles.previewContext}>
+          <a href="/websites">← Volver al editor</a>
+          <span>
+            {site?.packages?.some((p) => p.status === "DRAFT")
+              ? "Vista previa · Incluye paquetes en borrador"
+              : "Vista previa del borrador guardado"}
+          </span>
+        </div>
         {site && (
-          <WebsiteSelect
-            aria-label="Página de vista previa"
-            value={path}
-            onValueChange={(nextValue) => navigate(nextValue)}
-          >
-            {site.packages?.map((p) => (
-              <option key={p.id} value={`/viajes/${p.slug}`}>
-                Paquete · {p.content.title}
-              </option>
-            ))}
-            {site.document.pages.map((p) => (
-              <option key={p.id} value={p.path}>
-                {p.title}
-              </option>
-            ))}
-          </WebsiteSelect>
-        )}
-        {site?.document.pages.find((p) => p.packageTemplate)?.path === path && (
-          <WebsiteSelect
-            aria-label="Paquete de vista previa"
-            value={previewPackageId || site?.packages?.[0]?.id || ""}
-            onValueChange={(nextValue) => setPreviewPackageId(nextValue)}
-          >
-            {site.packages?.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.content.title}
-              </option>
-            ))}
-          </WebsiteSelect>
+          <>
+            <WebsiteDeviceSwitch mobile={mobile} onChange={setMobile} preview />
+            <div className={styles.previewPages}>
+              <WebsiteSelect
+                aria-label="Página de vista previa"
+                value={path}
+                onValueChange={(nextValue) => navigate(nextValue)}
+              >
+                {site.packages?.map((p) => (
+                  <option key={p.id} value={`/viajes/${p.slug}`}>
+                    Paquete · {p.content.title}
+                  </option>
+                ))}
+                {site.document.pages.map((p) => (
+                  <option key={p.id} value={p.path}>
+                    {p.title}
+                  </option>
+                ))}
+              </WebsiteSelect>
+              {site.document.pages.find((p) => p.packageTemplate)?.path ===
+                path && (
+                <WebsiteSelect
+                  aria-label="Paquete de vista previa"
+                  value={previewPackageId || site.packages?.[0]?.id || ""}
+                  onValueChange={(nextValue) => setPreviewPackageId(nextValue)}
+                >
+                  {site.packages?.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.content.title}
+                    </option>
+                  ))}
+                </WebsiteSelect>
+              )}
+            </div>
+          </>
         )}
       </div>
       {error && (
@@ -158,7 +168,11 @@ export function WebsitePreview() {
           Cargando vista previa…
         </p>
       ) : site ? (
-        <div className={styles.previewCanvas} ref={canvasRef}>
+        <div
+          className={styles.previewCanvas}
+          data-mobile={mobile}
+          ref={canvasRef}
+        >
           <WebsiteRenderer
             document={site.document}
             packages={site.packages}

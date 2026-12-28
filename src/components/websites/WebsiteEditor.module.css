@@ -1141,6 +1141,14 @@
   color: var(--accent);
   background: #eaf1ff;
 }
+.canvas,
+.previewCanvas {
+  max-width: 1280px;
+}
+.canvas[data-mobile="true"],
+.previewCanvas[data-mobile="true"] {
+  max-width: 390px;
+}
 .canvas {
   margin: 0 auto;
   min-height: 560px;
@@ -1241,19 +1249,54 @@
   background: #f2f4f7;
 }
 .previewBar {
+  --accent: #3869d9;
+  --line: #e8ebf0;
   position: sticky;
   top: 0;
   z-index: 5;
-  display: flex;
-  justify-content: space-between;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
-  gap: 15px;
+  gap: 16px;
   min-height: 56px;
-  padding: 12px 24px;
+  padding: 10px 24px;
   background: white;
-  border-bottom: 1px solid #e8ebf0;
-  color: #7f8a9c;
+  border-bottom: 1px solid var(--line);
+  color: #5b6778;
   font-size: 11px;
+}
+.previewContext {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+.previewContext a {
+  color: #283344;
+  font-size: 12px;
+  font-weight: 500;
+}
+.previewContext a:hover {
+  color: var(--accent);
+}
+.previewBar .iconButton {
+  width: auto;
+  min-height: 32px;
+  padding-inline: 12px;
+  font-size: 12px;
+}
+.previewBar :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.previewPages {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  min-width: 0;
+}
+.previewPages [data-website-select] {
+  max-width: 260px;
 }
 .previewCanvas [id] {
   scroll-margin-top: calc(
@@ -1284,7 +1327,6 @@
   line-height: 1.6;
 }
 .previewCanvas {
-  max-width: 1280px;
   margin: 24px auto;
 }
 .drawerClose,
@@ -1334,6 +1376,13 @@
   }
 }
 @media (max-width: 900px) {
+  .previewBar {
+    padding-inline: 12px;
+    gap: 10px;
+  }
+  .previewBar .iconButton > span {
+    display: none;
+  }
   .layout {
     display: block;
   }
@@ -1477,12 +1526,22 @@
     padding: 9px 14px;
     flex-wrap: wrap;
   }
+}
+@media (max-width: 639px) {
   .previewBar {
-    padding: 12px;
-    flex-wrap: wrap;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   }
-  .previewCanvas {
-    margin: 12px;
+  /* The website already uses its mobile layout at the available screen width. */
+  .previewBar .devices {
+    display: none;
+  }
+  .previewBar:has(.previewPages > :nth-child(2)) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .previewCanvas,
+  .previewCanvas[data-mobile="true"] {
+    margin: 0 auto;
+    max-width: none;
   }
 }
 @media (prefers-reduced-motion: reduce) {

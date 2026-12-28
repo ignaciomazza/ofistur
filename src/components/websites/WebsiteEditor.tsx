@@ -239,7 +239,7 @@ export function WebsiteEditor() {
             className={styles.canvas}
             ref={canvasRef}
             data-website-canvas
-            style={{ maxWidth: mobile ? 390 : 1280 }}
+            data-mobile={mobile}
           >
             {canvasContent}
           </div>

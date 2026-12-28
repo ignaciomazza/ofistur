@@ -29,6 +29,43 @@ export function WebsiteIconButton({
   );
 }
 
+export function WebsiteDeviceSwitch({
+  mobile,
+  onChange,
+  preview = false,
+}: {
+  mobile: boolean;
+  onChange: (mobile: boolean) => void;
+  preview?: boolean;
+}) {
+  return (
+    <div
+      className={styles.devices}
+      role="group"
+      aria-label={preview ? "Dispositivo de vista previa" : "Tamaño del lienzo"}
+    >
+      <WebsiteIconButton
+        icon="desktop"
+        label="Computadora"
+        title="Vista de computadora"
+        aria-pressed={!mobile}
+        onClick={() => onChange(false)}
+      >
+        {preview && <span>Computadora</span>}
+      </WebsiteIconButton>
+      <WebsiteIconButton
+        icon="phone"
+        label="Celular"
+        title={preview ? "Vista de celular (390 px)" : "Vista de celular"}
+        aria-pressed={mobile}
+        onClick={() => onChange(true)}
+      >
+        {preview && <span>Celular</span>}
+      </WebsiteIconButton>
+    </div>
+  );
+}
+
 export function WebsiteColorField({
   label,
   value,

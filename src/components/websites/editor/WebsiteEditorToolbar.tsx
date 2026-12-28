@@ -1,7 +1,7 @@
 "use client";
 import { useRouter } from "next/navigation";
 import { useWebsiteDetailsMenu } from "../useWebsiteDetailsMenu";
-import { WebsiteIconButton } from "../WebsiteControls";
+import { WebsiteDeviceSwitch, WebsiteIconButton } from "../WebsiteControls";
 import styles from "../WebsiteEditor.module.css";
 import { WebsiteIcon } from "../WebsiteIcon";
 import type { ReadyWebsiteEditorSession } from "./useWebsiteEditorSession";
@@ -80,26 +80,7 @@ export function WebsiteEditorToolbar({
             : "Borrador"}
         </span>
       </div>
-      <div
-        className={styles.devices}
-        role="group"
-        aria-label="Tamaño del lienzo"
-      >
-        <WebsiteIconButton
-          icon="desktop"
-          label="Computadora"
-          title="Vista de computadora"
-          aria-pressed={!mobile}
-          onClick={() => setMobile(false)}
-        />
-        <WebsiteIconButton
-          icon="phone"
-          label="Celular"
-          title="Vista de celular"
-          aria-pressed={mobile}
-          onClick={() => setMobile(true)}
-        />
-      </div>
+      <WebsiteDeviceSwitch mobile={mobile} onChange={setMobile} />
       <div className={styles.actions}>
         <div className={styles.historyActions}>
           <WebsiteIconButton
@@ -120,7 +101,9 @@ export function WebsiteEditorToolbar({
           className={styles.iconButton}
           aria-label="Vista previa guardada"
           title="Vista previa del borrador guardado"
-          href="/websites/preview"
+          href={
+            mobile ? "/websites/preview?device=mobile" : "/websites/preview"
+          }
           target="_blank"
           rel="noreferrer"
         >
@@ -183,12 +166,15 @@ export function WebsiteEditorToolbar({
               </a>
             )}
             {site.canPublish && (
-              <a href="/websites/domain" onClick={(event) => {
-                if (dirty) {
-                  event.preventDefault();
-                  askDiscard(() => router.push("/websites/domain"));
-                }
-              }}>
+              <a
+                href="/websites/domain"
+                onClick={(event) => {
+                  if (dirty) {
+                    event.preventDefault();
+                    askDiscard(() => router.push("/websites/domain"));
+                  }
+                }}
+              >
                 <WebsiteIcon name="globe" size={16} />
                 Dominio propio
               </a>
