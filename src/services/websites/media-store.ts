@@ -1,6 +1,8 @@
 import { addAbortSignal, Readable } from "node:stream";
 import { GetObjectCommand, PutObjectCommand, S3 } from "@aws-sdk/client-s3";
 import { WEBSITE_UPLOAD_LIMITS } from "@/lib/websites/media-uploads";
+import { agencyLogoBucket } from "@/services/agency-logo-storage";
+import { resolveWebsitePilot } from "./pilot";
 import { WebsiteError } from "./errors";
 import {
   createLocalWebsiteMediaStore,
@@ -38,7 +40,13 @@ export function websiteMediaStorage(
     };
   }
 
-  const bucket = env.OFISTUR_WEBSITES_MEDIA_BUCKET?.trim();
+  // Share the logo Space only in the verified production pilot. An explicitly
+  // empty override still disables the adapter. The lab always returned above.
+  const bucket =
+    env.OFISTUR_WEBSITES_MEDIA_BUCKET?.trim() ??
+    (env.NODE_ENV === "production" && resolveWebsitePilot(env).kind === "agency"
+      ? agencyLogoBucket(env).trim()
+      : undefined);
   const accessKeyId = (env.SPACES_ACCESS_KEY ?? env.SPACES_ACCES_KEY)?.trim();
   const secretAccessKey = env.SPACES_SECRET_KEY?.trim();
   const region = (env.SPACES_REGION ?? "us-east-1").trim();

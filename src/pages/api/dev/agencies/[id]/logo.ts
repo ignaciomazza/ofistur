@@ -1,6 +1,7 @@
 // src/pages/api/dev/agencies/[id]/logo.ts
 import type { NextApiRequest, NextApiResponse } from "next";
 import prisma from "@/lib/prisma";
+import { agencyLogoBucket, isAgencyLogoKey } from "@/services/agency-logo-storage";
 import { S3, PutObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { jwtVerify, type JWTPayload } from "jose";
@@ -10,11 +11,11 @@ import { jwtVerify, type JWTPayload } from "jose";
 ========================= */
 const {
   SPACES_ENDPOINT = "https://nyc3.digitaloceanspaces.com",
-  SPACES_BUCKET = process.env.SPACES_BUCKET ?? "mupuviajes",
   SPACES_REGION = process.env.SPACES_REGION ?? "us-east-1",
   SPACES_SECRET_KEY,
   JWT_SECRET,
 } = process.env;
+const SPACES_BUCKET = agencyLogoBucket();
 
 // compat con env viejas
 const SPACES_ACCESS_KEY =
@@ -222,7 +223,8 @@ async function handlePUT(req: NextApiRequest, res: NextApiResponse) {
   const url = typeof body.url === "string" ? body.url.trim() : "";
   const finalKey = key || keyFromUrl(url);
 
-  if (!finalKey) return res.status(400).json({ error: "Falta 'key' o 'url'" });
+  if (!isAgencyLogoKey(finalKey, id_agency))
+    return res.status(400).json({ error: "El logo no corresponde a la agencia." });
 
   const existing = await prisma.agency.findUnique({
     where: { id_agency },
@@ -235,7 +237,7 @@ async function handlePUT(req: NextApiRequest, res: NextApiResponse) {
 
   if (existing.logo_url && existing.logo_url !== newUrl) {
     const oldKey = keyFromUrl(existing.logo_url);
-    if (oldKey) {
+    if (isAgencyLogoKey(oldKey, id_agency)) {
       try {
         await s3.send(
           new DeleteObjectCommand({ Bucket: SPACES_BUCKET, Key: oldKey }),
@@ -269,7 +271,7 @@ async function handleDELETE(req: NextApiRequest, res: NextApiResponse) {
 
   if (agency.logo_url) {
     const oldKey = keyFromUrl(agency.logo_url);
-    if (oldKey) {
+    if (isAgencyLogoKey(oldKey, id_agency)) {
       await s3.send(
         new DeleteObjectCommand({ Bucket: SPACES_BUCKET, Key: oldKey }),
       );

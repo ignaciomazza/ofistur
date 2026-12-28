@@ -10,6 +10,8 @@ import {
   createWebsiteElement,
 } from "@/lib/websites/elements";
 import { WEBSITE_UPLOAD_LIMITS } from "@/lib/websites/media-uploads";
+import { isAgencyLogoKey } from "@/services/agency-logo-storage";
+import { websiteMediaStorage } from "@/services/websites/media-store";
 import mediaHandler from "@/pages/api/websites/media";
 import uploadHandler from "@/pages/api/websites/media/upload";
 import privateHandler from "@/pages/api/websites/media/[assetId]";
@@ -239,6 +241,49 @@ afterEach(() => {
 });
 
 describe("website media API with a simulated Spaces transport", () => {
+  it("shares only the logo bucket in the production pilot and keeps draft media private", async () => {
+    vi.stubEnv("OFISTUR_WEBSITES_MEDIA_BUCKET", undefined);
+    vi.stubEnv("OFISTUR_WEBSITES_PILOT_AGENCY_ID", undefined);
+    vi.stubEnv("SPACES_BUCKET", "agency-logos");
+    expect(websiteMediaStorage()).toBeNull();
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("VERCEL", "1");
+    vi.stubEnv("VERCEL_ENV", "production");
+    vi.stubEnv("VERCEL_TARGET_ENV", "production");
+    vi.stubEnv("VERCEL_GIT_PROVIDER", "github");
+    vi.stubEnv("VERCEL_GIT_REPO_OWNER", "ignaciomazza");
+    vi.stubEnv("VERCEL_GIT_REPO_SLUG", "ofistur");
+    vi.stubEnv("VERCEL_GIT_COMMIT_REF", "main");
+    vi.stubEnv("VERCEL_PROJECT_PRODUCTION_URL", "www.ofistur.com");
+    expect(await upload()).toMatchObject({ status: 201 });
+    expect(mocks.transport).toHaveBeenCalledWith(
+      expect.objectContaining({
+        method: "PUT",
+        path: expect.stringMatching(/^\/agency-logos\/website-media\/v1\/1\/5\/[a-f0-9]{64}\.webp$/),
+        headers: expect.objectContaining({ "x-amz-acl": "private" }),
+      }),
+      expect.anything(),
+    );
+    expect((await request(privateHandler, urlQuery)).status).toBe(200);
+    expect((await request(publicHandler, urlQuery)).status).toBe(404);
+    vi.stubEnv("OFISTUR_WEBSITES_MEDIA_BUCKET", "");
+    expect(websiteMediaStorage()).toBeNull();
+    vi.stubEnv("OFISTUR_WEBSITES_MEDIA_BUCKET", undefined);
+    vi.stubEnv("OFISTUR_WEBSITES_PILOT_AGENCY_ID", "0");
+    expect(websiteMediaStorage()).toBeNull();
+    vi.stubEnv("OFISTUR_WEBSITES_PILOT_AGENCY_ID", undefined);
+    vi.stubEnv("VERCEL_ENV", "preview");
+    expect(websiteMediaStorage()).toBeNull();
+  });
+
+  it("restricts logo confirmation and removal to the agency logo folder", () => {
+    expect(isAgencyLogoKey("agencies/1/logo-123-abc.png", 1)).toBe(true);
+    expect(isAgencyLogoKey("agencies/1/logo-123-abc.png", 2)).toBe(false);
+    expect(isAgencyLogoKey("website-media/v1/1/5/image.webp", 1)).toBe(false);
+    expect(isAgencyLogoKey("agencies/1/logo-x/../image.webp", 1)).toBe(false);
+    expect(isAgencyLogoKey(null, 1)).toBe(false);
+  });
+
   it("advertises the configured capability without contacting storage", async () => {
     const capability = async () => (await request(mediaHandler)).data;
     expect(await capability()).toMatchObject({

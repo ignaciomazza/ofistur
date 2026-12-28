@@ -1,6 +1,7 @@
 // src/pages/api/agency/logo/index.ts
 import type { NextApiRequest, NextApiResponse } from "next";
 import prisma from "@/lib/prisma";
+import { agencyLogoBucket, isAgencyLogoKey } from "@/services/agency-logo-storage";
 import { S3, PutObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { jwtVerify, JWTPayload } from "jose";
@@ -8,11 +9,11 @@ import { jwtVerify, JWTPayload } from "jose";
 /** ====== ENV ====== */
 const {
   SPACES_ENDPOINT = "https://nyc3.digitaloceanspaces.com",
-  SPACES_BUCKET = process.env.SPACES_BUCKET ?? "mupuviajes",
   SPACES_REGION = process.env.SPACES_REGION ?? "us-east-1",
   SPACES_SECRET_KEY,
   JWT_SECRET,
 } = process.env;
+const SPACES_BUCKET = agencyLogoBucket();
 
 const SPACES_ACCESS_KEY =
   process.env.SPACES_ACCESS_KEY ?? process.env.SPACES_ACCES_KEY;
@@ -216,8 +217,8 @@ async function handlePUT(req: NextApiRequest, res: NextApiResponse) {
         ? key.trim()
         : keyFromUrl(typeof url === "string" ? url : undefined);
 
-    if (!finalKey) {
-      return res.status(400).json({ error: "Falta 'key' o 'url'" });
+    if (!isAgencyLogoKey(finalKey, id_agency)) {
+      return res.status(400).json({ error: "El logo no corresponde a la agencia." });
     }
 
     const existing = await prisma.agency.findUnique({
@@ -229,7 +230,7 @@ async function handlePUT(req: NextApiRequest, res: NextApiResponse) {
 
     if (existing?.logo_url && existing.logo_url !== newUrl) {
       const oldKey = keyFromUrl(existing.logo_url);
-      if (oldKey) {
+      if (isAgencyLogoKey(oldKey, id_agency)) {
         try {
           await s3.send(
             new DeleteObjectCommand({
@@ -270,7 +271,7 @@ async function handleDELETE(req: NextApiRequest, res: NextApiResponse) {
     }
 
     const oldKey = keyFromUrl(agency.logo_url);
-    if (oldKey) {
+    if (isAgencyLogoKey(oldKey, id_agency)) {
       await s3.send(
         new DeleteObjectCommand({
           Bucket: SPACES_BUCKET,

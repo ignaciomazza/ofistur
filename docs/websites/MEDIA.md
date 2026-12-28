@@ -12,16 +12,19 @@ fuera del laboratorio.
 
 | Variable | Valor |
 | --- | --- |
-| `OFISTUR_WEBSITES_MEDIA_BUCKET` | Nombre del bucket privado de imágenes. Configurarlo explícitamente habilita el adaptador si el resto de la configuración es válida. |
+| `OFISTUR_WEBSITES_MEDIA_BUCKET` | Bucket de imágenes opcional para el piloto de producción. Un valor explícito tiene prioridad. Un valor vacío deshabilita el almacenamiento. |
 | `SPACES_ACCESS_KEY` | Clave de acceso de Spaces. Se acepta también el nombre histórico `SPACES_ACCES_KEY` cuando la variable principal está ausente. |
 | `SPACES_SECRET_KEY` | Secreto de Spaces. |
 | `SPACES_ENDPOINT` | Origen del servicio S3, por defecto `https://nyc3.digitaloceanspaces.com`. Se admite HTTP para loopback en pruebas con un servicio simulado. |
 | `SPACES_REGION` | Región de firma, por defecto `us-east-1`, como en los adjuntos de Ofistur. |
 
-El servidor necesita permisos de lectura y escritura sobre
-`website-media/v1/`. Conservá privado el bucket y ese prefijo. Cada escritura
-envía la ACL `private`. El adaptador toma el nombre del bucket exclusivamente de
-`OFISTUR_WEBSITES_MEDIA_BUCKET`. Las fotos se guardan con
+Si la variable no está definida, solo el piloto activo en producción de Ofistur
+reutiliza el bucket de logos (`SPACES_BUCKET`, por defecto `mupuviajes`).
+Los logos públicos quedan en `agencies/<agencia>/logo-…`. Las imágenes del
+sitio se escriben con ACL `private` y requieren lectura y escritura del servidor
+en `website-media/v1/`. Evitá políticas de lectura pública sobre ese prefijo y
+comprobá que el listado y las descargas anónimas estén bloqueados. No se usa
+`SPACES_FILES_BUCKET` como alternativa. Las fotos se guardan con
 la clave `website-media/v1/<agencia>/<sitio>/<sha256-del-webp>.webp`.
 
 El editor lee los bytes mediante la ruta autenticada con control de agencia y
