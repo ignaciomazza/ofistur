@@ -111,7 +111,11 @@ export function WebsitePreview() {
     <div className={styles.preview}>
       <div ref={barRef} className={styles.previewBar}>
         <a href="/websites">← Volver al editor</a>
-        <span>Vista previa del borrador guardado</span>
+        <span>
+          {site?.packages?.some((p) => p.status === "DRAFT")
+            ? "Vista previa · Incluye paquetes en borrador"
+            : "Vista previa del borrador guardado"}
+        </span>
         {site && (
           <WebsiteSelect
             aria-label="Página de vista previa"
@@ -158,6 +162,7 @@ export function WebsitePreview() {
           <WebsiteRenderer
             document={site.document}
             packages={site.packages}
+            includeDraftPackages
             previewPackageId={previewPackageId}
             canonicalBaseUrl={
               new URL(site.publicUrl, window.location.origin).href

@@ -30,6 +30,7 @@ import styles from "./WebsiteRenderer.module.css";
 
 type Props = {
   packages?: WebPackageView[];
+  includeDraftPackages?: boolean;
   previewPackageId?: string;
   canonicalBaseUrl?: string;
   document: WebsiteDocument;
@@ -64,6 +65,7 @@ type Props = {
 export function WebsiteRenderer({
   document,
   packages = [],
+  includeDraftPackages = false,
   previewPackageId,
   canonicalBaseUrl = "",
   landmarks = false,
@@ -215,7 +217,12 @@ export function WebsiteRenderer({
         : {}),
     };
     if (node.type === "container" && node.packageCollection && !onSelect) {
-      const items = packageCollectionItems(node, packages, pagePackage);
+      const items = packageCollectionItems(
+        node,
+        packages,
+        pagePackage,
+        includeDraftPackages,
+      );
       return (
         <div
           key={node.id}

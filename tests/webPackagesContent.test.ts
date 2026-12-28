@@ -179,6 +179,61 @@ describe("editable package templates", () => {
     ).toContain("Título actualizado");
     expect(JSON.stringify(doc)).not.toContain("Título actualizado");
   });
+  it("includes draft cards only in private preview and keeps inactive packages out", () => {
+    const doc = createWebsiteDocument("Catálogo");
+    const { catalog } = packageDesign(doc);
+    doc.pages[0].elements = [catalog];
+    const packages: WebPackageView[] = (
+      ["DRAFT", "PUBLISHED", "PAUSED", "ARCHIVED"] as const
+    ).map((status) => ({
+      id: status,
+      slug: status.toLowerCase(),
+      status,
+      content: { ...ready(), title: status },
+    }));
+    const preview = renderToStaticMarkup(
+      createElement(WebsiteRenderer, {
+        document: doc,
+        packages,
+        includeDraftPackages: true,
+      }),
+    );
+    expect(preview).toContain('href="/viajes/draft"');
+    expect(preview).toContain("PUBLISHED");
+    expect(preview).not.toContain("PAUSED");
+    expect(preview).not.toContain("ARCHIVED");
+    const publicHtml = renderToStaticMarkup(
+      createElement(WebsiteRenderer, { document: doc, packages }),
+    );
+    expect(publicHtml).toContain("PUBLISHED");
+    expect(publicHtml).not.toContain("DRAFT");
+    expect(publicHtml).not.toContain("/viajes/draft");
+  });
+  it("previews drafts with pending dates and excludes the current card from related trips", () => {
+    const doc = createWebsiteDocument("Viajes");
+    const { page } = packageDesign(doc);
+    doc.pages.push(page);
+    const packages: WebPackageView[] = ["sur", "norte", "costa"].map(
+      (slug) => ({
+        id: slug,
+        slug,
+        status: "DRAFT",
+        content: { ...ready(), title: slug },
+      }),
+    );
+    packages[1].content.schedule.mode = "UNCONFIRMED";
+    const detail = renderToStaticMarkup(
+      createElement(WebsiteRenderer, {
+        document: doc,
+        packages,
+        path: "/viajes/sur",
+        includeDraftPackages: true,
+      }),
+    );
+    expect(detail).toContain('href="/viajes/norte"');
+    expect(detail).toContain('href="/viajes/costa"');
+    expect(detail).not.toContain('href="/viajes/sur"');
+  });
   it("limits and filters collections while keeping runtime identities unique", () => {
     const doc = createWebsiteDocument("Catálogo");
     const { catalog } = packageDesign(doc);

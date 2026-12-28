@@ -82,6 +82,7 @@ export function packageCollectionItems(
   node: Extract<WebsiteElement, { type: "container" }>,
   items: WebPackageView[],
   current?: WebPackageView,
+  includeDrafts = false,
 ) {
   return [...items]
     .filter(
@@ -89,7 +90,9 @@ export function packageCollectionItems(
     )
     .filter(
       (p) =>
-        (!p.status || p.status === "PUBLISHED") && packageAvailable(p.content),
+        (includeDrafts && p.status === "DRAFT") ||
+        ((!p.status || p.status === "PUBLISHED") &&
+          packageAvailable(p.content)),
     )
     .filter((p) => !node.packageCollection?.featuredOnly || p.content.featured)
     .sort(
