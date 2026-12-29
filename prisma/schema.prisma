@@ -2923,16 +2923,17 @@ model Website {
 }
 
 model WebsitePreviewLink {
-  website_id  Int      @id
-  website     Website  @relation(fields: [website_id], references: [id_website], onDelete: Cascade)
-  id          String   @unique @default(uuid())
-  token_hash  String   @unique
-  revision_id Int
-  packages    Json
-  asset_ids   String[]
-  created_by  Int
-  created_at  DateTime @default(now())
-  expires_at  DateTime?
+  website_id      Int       @id
+  website         Website   @relation(fields: [website_id], references: [id_website], onDelete: Cascade)
+  id              String    @unique @default(uuid())
+  token_hash      String    @unique
+  token_encrypted String?
+  revision_id     Int
+  packages        Json
+  asset_ids       String[]
+  created_by      Int
+  created_at      DateTime  @default(now())
+  expires_at      DateTime?
 }
 
 model WebsiteRevision {

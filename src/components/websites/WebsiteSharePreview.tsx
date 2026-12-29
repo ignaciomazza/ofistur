@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { websitesRequest } from "@/utils/websitesApi";
 import { WebsiteIcon } from "./WebsiteIcon";
 import editor from "./WebsiteEditor.module.css";
@@ -10,19 +10,79 @@ type Link = { id: string; expiresAt: string | null; url?: string };
 type Confirmation = "revoke" | "removeExpiry";
 const endpoint = "/api/websites/preview-link";
 
+// Start the clipboard write during the click, even on browsers that require
+// user activation before the server has returned the private link.
+async function writeClipboard(url: Promise<string>) {
+  try {
+    if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
+      const text = url.then(
+        (value) => new Blob([value], { type: "text/plain" }),
+      );
+      await navigator.clipboard.write([
+        new ClipboardItem({ "text/plain": text }),
+      ]);
+    } else {
+      await navigator.clipboard.writeText(await url);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function WebsiteSharePreview({ version }: { version: number }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const copyRequest = useRef<AbortController | null>(null);
   const [link, setLink] = useState<Link | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const [revoked, setRevoked] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<
+    "idle" | "copying" | "copied" | "manual"
+  >("idle");
+  const [copyError, setCopyError] = useState("");
+
+  useEffect(() => {
+    if (copyState !== "copied") return;
+    const timer = window.setTimeout(() => setCopyState("idle"), 2200);
+    return () => window.clearTimeout(timer);
+  }, [copyState]);
+
+  async function copyLink() {
+    if (!link || copyRequest.current) return;
+    const controller = new AbortController();
+    copyRequest.current = controller;
+    setCopyState("copying");
+    setCopyError("");
+    try {
+      const url = websitesRequest<{ path: string }>(
+        endpoint,
+        { action: "copy", id: link.id },
+        "POST",
+        controller.signal,
+      ).then(({ path }) => new URL(path, window.location.origin).href);
+      const [value, copied] = await Promise.all([url, writeClipboard(url)]);
+      if (controller.signal.aborted) return;
+      if (!copied) setLink({ ...link, url: value });
+      setCopyState(copied ? "copied" : "manual");
+    } catch (e) {
+      if (controller.signal.aborted) return;
+      setLink({ ...link, url: undefined });
+      setCopyState("idle");
+      setCopyError(
+        e instanceof Error ? e.message : "No se pudo copiar el enlace.",
+      );
+    } finally {
+      if (copyRequest.current === controller) copyRequest.current = null;
+    }
+  }
 
   async function request(action: "check" | "create" | Confirmation) {
     setError("");
     setBusy(true);
-    setCopied(false);
+    setCopyState("idle");
+    setCopyError("");
     setConfirmation(null);
     setRevoked(false);
     try {
@@ -39,6 +99,7 @@ export function WebsiteSharePreview({ version }: { version: number }) {
         link: Link | null;
         path?: string;
       }>(endpoint, options.body, options.method);
+      if (!dialog.current?.open) return;
       const active = result.link;
       setRevoked(action === "revoke" && !active);
       setLink(
@@ -46,7 +107,7 @@ export function WebsiteSharePreview({ version }: { version: number }) {
           ...active,
           url: result.path
             ? new URL(result.path, window.location.origin).href
-            : active.id === link?.id
+            : action === "removeExpiry" && active.id === link?.id
               ? link.url
               : undefined,
         },
@@ -80,6 +141,11 @@ export function WebsiteSharePreview({ version }: { version: number }) {
         ref={dialog}
         className={styles.dialog}
         aria-labelledby="preview-share-title"
+        onClose={() => {
+          copyRequest.current?.abort();
+          copyRequest.current = null;
+          setLink(null);
+        }}
       >
         <h2 id="preview-share-title">
           {confirmation === "revoke"
@@ -127,6 +193,7 @@ export function WebsiteSharePreview({ version }: { version: number }) {
                 <button
                   type="button"
                   className={editor.removeExpiry}
+                  disabled={copyState === "copying"}
                   onClick={() => setConfirmation("removeExpiry")}
                 >
                   Quitar vencimiento
@@ -143,9 +210,12 @@ export function WebsiteSharePreview({ version }: { version: number }) {
               guardados en la web y los paquetes, incluidos los borradores
               nuevos.
             </p>
-            {link.url ? (
+            {copyError && <p role="alert">{copyError}</p>}
+            {link.url && (
               <label>
-                Copiá el enlace antes de recargar la página.
+                {copyState === "manual"
+                  ? "El navegador no permitió copiar. Seleccioná el enlace y copialo manualmente."
+                  : "Enlace de vista previa"}
                 <input
                   className={editor.previewUrl}
                   aria-label="Enlace de vista previa"
@@ -154,10 +224,6 @@ export function WebsiteSharePreview({ version }: { version: number }) {
                   onFocus={(e) => e.target.select()}
                 />
               </label>
-            ) : (
-              <p>
-                Por privacidad, la dirección solo se muestra al crear el enlace.
-              </p>
             )}
           </>
         )}
@@ -196,26 +262,24 @@ export function WebsiteSharePreview({ version }: { version: number }) {
                 <button
                   type="button"
                   className={styles.button}
+                  disabled={copyState === "copying"}
                   onClick={() => setConfirmation("revoke")}
                 >
                   Desactivar enlace
                 </button>
-                {link.url && (
-                  <button
-                    type="button"
-                    className={styles.primary}
-                    onClick={async () => {
-                      try {
-                        await navigator.clipboard.writeText(link.url!);
-                        setCopied(true);
-                      } catch {
-                        dialog.current?.querySelector("input")?.select();
-                      }
-                    }}
-                  >
-                    {copied ? "Copiado" : "Copiar enlace"}
-                  </button>
-                )}
+                <button
+                  type="button"
+                  className={styles.primary}
+                  disabled={copyState === "copying"}
+                  onClick={() => void copyLink()}
+                  aria-live="polite"
+                >
+                  {copyState === "copying"
+                    ? "Copiando…"
+                    : copyState === "copied"
+                      ? "Copiado"
+                      : "Copiar enlace"}
+                </button>
               </>
             ))}
         </div>

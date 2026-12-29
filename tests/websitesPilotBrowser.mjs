@@ -364,6 +364,15 @@ try {
   await active.waitForSelector(linkInput);
   const shareUrl = await active.$eval(linkInput, (input) => input.value);
   assert.ok(shareUrl.startsWith(base + "/vista-previa#"));
+  // Simulate an existing link from before encrypted copies were supported.
+  const pilotWebsite = await db.website.findUniqueOrThrow({
+    where: { id_agency: pilot.id_agency },
+    select: { id_website: true },
+  });
+  await db.websitePreviewLink.update({
+    where: { website_id: pilotWebsite.id_website },
+    data: { token_encrypted: null },
+  });
   const guest = await (await browser.createBrowserContext()).newPage();
   await guest.setViewport({ width: 390, height: 844 });
   const guestRequests = [];
@@ -408,6 +417,32 @@ try {
   await active.click('button[aria-label="Compartir vista previa"]');
   await active.waitForSelector(noExpiry, { visible: true });
   assert.equal(await active.$(linkInput), null);
+  // Capture the actual ClipboardItem without touching the system clipboard.
+  await active.evaluate(() => {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        async write([item]) {
+          window.testCopy = await (await item.getType("text/plain")).text();
+        },
+      },
+    });
+  });
+  await dialogAction("Copiar enlace");
+  await active.waitForSelector("dialog[open] button::-p-text(Copiado)");
+  assert.equal(await active.evaluate(() => window.testCopy), shareUrl);
+  assert.equal(await active.$(linkInput), null);
+  await dialogAction("Cerrar");
+  await active.click('button[aria-label="Compartir vista previa"]');
+  await active.waitForSelector(noExpiry, { visible: true });
+  await active.evaluate(() => {
+    navigator.clipboard.write = async () => {
+      throw new Error("Clipboard disabled");
+    };
+  });
+  await dialogAction("Copiar enlace");
+  await active.waitForSelector(linkInput, { visible: true });
+  assert.equal(await active.$eval(linkInput, (input) => input.value), shareUrl);
   await guest.goto(shareUrl, { waitUntil: "domcontentloaded" });
   await guest.waitForSelector("[data-website-viewport]");
   assert.equal(new URL(guest.url()).pathname, guestPath);

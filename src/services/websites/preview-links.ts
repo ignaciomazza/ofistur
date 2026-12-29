@@ -1,5 +1,6 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, hkdfSync, randomBytes, randomUUID } from "node:crypto";
 import { Prisma } from "@prisma/client";
+import { CompactEncrypt, compactDecrypt } from "jose";
 import { z } from "zod";
 import type { AuthContext } from "@/lib/auth";
 import prisma from "@/lib/prisma";
@@ -22,6 +23,51 @@ const duration = 7 * 24 * 60 * 60 * 1000;
 const hash = (key: string) => createHash("sha256").update(key).digest("hex");
 const validKey = (key: unknown): key is string =>
   typeof key === "string" && /^[A-Za-z0-9_-]{43}$/.test(key);
+const previewPath = (key: string) => `/vista-previa#${key}`;
+
+// Use a separate encryption key per agency and link. The stored digest is
+// still the only credential check for guest access.
+function copyKey(agencyId: number, id: string) {
+  const secret = process.env.WEBSITE_PREVIEW_SECRET || process.env.JWT_SECRET;
+  if (!secret) throw new Error("Falta configurar el secreto de vista previa.");
+  return new Uint8Array(
+    hkdfSync(
+      "sha256",
+      secret,
+      id,
+      `ofistur:website-preview:v1:${agencyId}`,
+      32,
+    ),
+  );
+}
+
+function encryptCopy(key: string, agencyId: number, id: string) {
+  return new CompactEncrypt(new TextEncoder().encode(key))
+    .setProtectedHeader({ alg: "dir", enc: "A256GCM" })
+    .encrypt(copyKey(agencyId, id));
+}
+
+async function readCopy(
+  agencyId: number,
+  link: { id: string; token_encrypted: string | null; token_hash: string },
+) {
+  if (!link.token_encrypted) return null;
+  try {
+    const { plaintext } = await compactDecrypt(
+      link.token_encrypted,
+      copyKey(agencyId, link.id),
+      {
+        keyManagementAlgorithms: ["dir"],
+        contentEncryptionAlgorithms: ["A256GCM"],
+      },
+    );
+    const key = new TextDecoder().decode(plaintext);
+    return validKey(key) && hash(key) === link.token_hash ? key : null;
+  } catch {
+    return null;
+  }
+}
+
 const packageReference = z.object({
   id: z.string().uuid(),
   slug: packageSlugSchema,
@@ -42,6 +88,12 @@ const alreadyActive = () =>
     409,
     "link-active",
     "Ya existe un enlace activo. Volvé a abrir Compartir para revisarlo.",
+  );
+const inactiveLink = () =>
+  new WebsiteError(
+    409,
+    "link-inactive",
+    "Ese enlace ya no está activo. Volvé a abrir Compartir para revisarlo.",
   );
 
 function authorize(auth: AuthContext) {
@@ -66,6 +118,23 @@ export async function currentPreviewLink(auth: AuthContext) {
   return link && summary(link);
 }
 
+export async function copyPreviewLink(auth: AuthContext, id: string) {
+  authorize(auth);
+  const link = await prisma.websitePreviewLink.findFirst({
+    where: { id, website: { id_agency: auth.id_agency }, ...activeLink() },
+    select: { id: true, token_hash: true, token_encrypted: true },
+  });
+  if (!link) throw inactiveLink();
+  const key = await readCopy(auth.id_agency, link);
+  if (!key)
+    throw new WebsiteError(
+      409,
+      "link-copy-unavailable",
+      "Abrí el enlace original completo una vez y volvé a intentar copiarlo.",
+    );
+  return { path: previewPath(key) };
+}
+
 export async function removePreviewExpiry(auth: AuthContext, id: string) {
   authorize(auth);
   // Match the exact link shown in the dialog. A stale tab must never extend
@@ -74,12 +143,7 @@ export async function removePreviewExpiry(auth: AuthContext, id: string) {
     where: { id, website: { id_agency: auth.id_agency }, ...activeLink() },
     data: { expires_at: null },
   });
-  if (!count)
-    throw new WebsiteError(
-      409,
-      "link-inactive",
-      "Ese enlace ya no está activo. Volvé a abrir Compartir para revisarlo.",
-    );
+  if (!count) throw inactiveLink();
 }
 
 export async function revokePreviewLink(auth: AuthContext, id: string) {
@@ -94,6 +158,8 @@ export async function revokePreviewLink(auth: AuthContext, id: string) {
 export async function issuePreviewLink(auth: AuthContext, version: number) {
   authorize(auth);
   const key = randomBytes(32).toString("base64url");
+  const id = randomUUID();
+  const encrypted = await encryptCopy(key, auth.id_agency, id);
   try {
     return await prisma.$transaction(
       async (tx) => {
@@ -160,8 +226,10 @@ export async function issuePreviewLink(auth: AuthContext, version: number) {
         });
         const link = await tx.websitePreviewLink.create({
           data: {
+            id,
             website_id: site.id_website,
             token_hash: hash(key),
+            token_encrypted: encrypted,
             revision_id: revision.id_revision,
             packages,
             asset_ids: [...assets],
@@ -170,7 +238,7 @@ export async function issuePreviewLink(auth: AuthContext, version: number) {
           },
           select: fields,
         });
-        return { link: summary(link), path: `/vista-previa#${key}` };
+        return { link: summary(link), path: previewPath(key) };
       },
       { isolationLevel: "RepeatableRead" },
     );
@@ -186,15 +254,40 @@ export async function issuePreviewLink(auth: AuthContext, version: number) {
 
 export const previewCookie = "ofistur_website_preview";
 
-// Only the fragment exchange knows the review key initially. It never appears
-// in a request URL, in an image URL or in a link to a third-party site.
+// The fragment is exchanged in a POST body. It never appears in an HTTP
+// request URL, in an image URL or in a link to a third-party site.
 export async function openPreviewLink(key: string) {
   if (!validKey(key)) return null;
   const row = await prisma.websitePreviewLink.findUnique({
     where: { token_hash: hash(key), ...activeLink() },
-    select: { ...fields, website: { select: { id_agency: true } } },
+    select: {
+      ...fields,
+      token_hash: true,
+      token_encrypted: true,
+      website: { select: { id_agency: true } },
+    },
   });
   if (!row || !isWebsiteAgencyEnabled(row.website.id_agency)) return null;
+  // An original, verified link can restore its encrypted copy after migration
+  // or secret rotation. Never replace a newer copy or revive a revoked link.
+  const agencyId = row.website.id_agency;
+  if (!(await readCopy(agencyId, row))) {
+    try {
+      await prisma.websitePreviewLink.updateMany({
+        where: {
+          id: row.id,
+          token_hash: row.token_hash,
+          token_encrypted: row.token_encrypted,
+          website: { id_agency: agencyId },
+          ...activeLink(),
+        },
+        data: { token_encrypted: await encryptCopy(key, agencyId, row.id) },
+      });
+    } catch {
+      // A failed copy repair must not interrupt a valid guest session.
+      console.error("[websites] No se pudo guardar la copia de vista previa.");
+    }
+  }
   return summary(row);
 }
 

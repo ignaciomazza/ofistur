@@ -6,6 +6,7 @@ import {
 } from "@/services/websites/api";
 import { requireWebsiteAuth } from "@/services/websites/auth";
 import {
+  copyPreviewLink,
   currentPreviewLink,
   issuePreviewLink,
   removePreviewExpiry,
@@ -25,6 +26,13 @@ export default async function handler(
     if (req.method !== "GET") requireWebsiteSameOrigin(req);
     const auth = await requireWebsiteAuth(req);
     if (req.method === "POST") {
+      if (req.body?.action === "copy") {
+        const { id } = z
+          .object({ action: z.literal("copy"), id: z.string().uuid() })
+          .strict()
+          .parse(req.body);
+        return res.status(200).json(await copyPreviewLink(auth, id));
+      }
       const { version } = z
         .object({ version: z.number().int().positive() })
         .strict()

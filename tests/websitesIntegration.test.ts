@@ -890,6 +890,123 @@ describe.skipIf(!testUrl)("website persistence and API with PostgreSQL", () => {
     expect(await readSharedPreview(id, key)).toBeNull();
   });
 
+  it("returns the exact private fragment only on an explicit publisher copy for this agency", async () => {
+    const site = (await createWebsite(manager))!;
+    const create = () =>
+      call("POST", { version: site.version }, manager, undefined, shareHandler);
+    const created = await create();
+    const { id } = created.data.link as { id: string };
+    const key = String(created.data.path).split("#")[1];
+    const body = { action: "copy", id };
+    const copy = (actor?: AuthContext, origin?: string) =>
+      call("POST", body, actor, origin, shareHandler);
+    const stored = await prisma.websitePreviewLink.findUniqueOrThrow({
+      where: { id },
+    });
+    expect(stored.token_encrypted).toBeTruthy();
+    expect(JSON.stringify(stored)).not.toContain(key);
+    for (const [actor, status] of [
+      [undefined, 401],
+      [administrator, 403],
+      [seller, 403],
+      [other, 409],
+    ] as const) {
+      const denied = await copy(actor);
+      expect(denied.status).toBe(status);
+      expect(denied.data).not.toHaveProperty("path");
+    }
+    expect((await copy(manager, "https://other.example")).status).toBe(403);
+    expect(
+      (
+        await call(
+          "POST",
+          { ...body, version: site.version },
+          manager,
+          undefined,
+          shareHandler,
+        )
+      ).status,
+    ).toBe(422);
+    const response = await copy(manager);
+    expect(response.status).toBe(200);
+    expect(response.headers["Cache-Control"]).toContain("no-store");
+    expect(response.data).toEqual({ path: created.data.path });
+    expect(
+      await prisma.websitePreviewLink.findUnique({ where: { id } }),
+    ).toEqual(stored);
+    await call(
+      "PATCH",
+      { id, expiresAt: null },
+      manager,
+      undefined,
+      shareHandler,
+    );
+    expect((await copy(manager)).data).toEqual(response.data);
+    expect(
+      (await call("GET", undefined, manager, undefined, shareHandler)).data,
+    ).toEqual({ link: { id, expiresAt: null } });
+    await call("DELETE", { id }, manager, undefined, shareHandler);
+    expect((await copy(manager)).status).toBe(409);
+    expect((await create()).data.path).not.toBe(created.data.path);
+    expect((await copy(manager)).status).toBe(409);
+    expect(await openPreviewLink(key)).toBeNull();
+    expect(await readPublishedWebsite(site.id)).toBeNull();
+  });
+
+  it("restores a legacy or unreadable copy only by opening the verified original link", async () => {
+    const site = (await createWebsite(manager))!;
+    const created = await call(
+      "POST",
+      { version: site.version },
+      manager,
+      undefined,
+      shareHandler,
+    );
+    const { id } = created.data.link as { id: string };
+    const key = String(created.data.path).split("#")[1];
+    const copy = () =>
+      call("POST", { action: "copy", id }, manager, undefined, shareHandler);
+    const read = () =>
+      prisma.websitePreviewLink.findUniqueOrThrow({ where: { id } });
+    const original = await read();
+    for (const encrypted of [null, "invalid"]) {
+      await prisma.websitePreviewLink.update({
+        where: { id },
+        data: { token_encrypted: encrypted },
+      });
+      expect((await copy()).data).toMatchObject({
+        code: "link-copy-unavailable",
+      });
+      expect(
+        await openPreviewLink(key.split("").reverse().join("")),
+      ).toBeNull();
+      expect((await read()).token_encrypted).toBe(encrypted);
+      const opened = await call(
+        "POST",
+        { key },
+        undefined,
+        undefined,
+        openHandler,
+      );
+      expect(opened.data).toEqual({ path: `/vista-previa/${id}` });
+      const restored = await read();
+      expect(restored).toEqual({
+        ...original,
+        token_encrypted: expect.any(String),
+      });
+      expect(restored.token_encrypted).not.toContain(key);
+      expect((await copy()).data).toEqual({ path: created.data.path });
+      expect(await openPreviewLink(key)).toEqual(created.data.link);
+      expect(await read()).toEqual(restored);
+    }
+    await prisma.websitePreviewLink.update({
+      where: { id },
+      data: { expires_at: new Date(0) },
+    });
+    expect((await copy()).status).toBe(409);
+    expect(await openPreviewLink(key)).toBeNull();
+  });
+
   it("lets only the publisher remove the deadline, keeping the original key revocable", async () => {
     const { site, asset } = await packageWorkspace();
     const issue = () =>
