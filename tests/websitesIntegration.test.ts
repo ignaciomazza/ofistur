@@ -889,7 +889,7 @@ describe.skipIf(!testUrl)("website persistence and API with PostgreSQL", () => {
     expect(await readSharedPreview(id, key)).toBeNull();
   });
 
-  it("pins the reviewed versions, scopes images to the site and expires existing sessions", async () => {
+  it("follows saved designs, package drafts and current images without replacing the review link", async () => {
     const { site, item, content, asset } = await packageWorkspace();
     const otherSite = await packageWorkspace(other);
     const created = await call(
@@ -901,42 +901,153 @@ describe.skipIf(!testUrl)("website persistence and API with PostgreSQL", () => {
     );
     const { id } = created.data.link as { id: string };
     const key = String(created.data.path).split("#")[1];
+    const initial = await readSharedPreview(id, key);
+    expect(initial?.document.name).toBe(site.document.name);
+    expect(initial?.packages[0].content.title).toBe(content.title);
+    expect(await sharedPreviewAsset(id, key, asset.id)).toMatchObject({
+      library_key: "patagonia",
+    });
     const newPhoto = await registerWebsiteLibraryImage(manager, {
       libraryKey: "brasil",
     });
+    const banner = await registerWebsiteLibraryImage(manager, {
+      libraryKey: "iguazu",
+    });
+    expect(await sharedPreviewAsset(id, key, newPhoto.id)).toBeNull();
+    expect(await sharedPreviewAsset(id, key, banner.id)).toBeNull();
     await mutatePackage(manager, {
       action: "save",
       id: item.id,
       expectedVersion: item.version,
       content: {
         ...content,
-        title: "Solo el editor",
+        title: "Título actualizado",
         coverAssetId: newPhoto.id,
+        services: [
+          { name: "Vuelo", status: "UNKNOWN", detail: "Nota interna" },
+        ],
       },
+    });
+    const document = structuredClone(site.document);
+    document.name = "Diseño actualizado";
+    document.pages[0].elements.push({
+      ...createWebsiteElement("image"),
+      type: "image",
+      assetId: banner.id,
+      alt: "Cabecera nueva",
     });
     await mutateWebsite(manager, {
       action: "save",
       expectedVersion: site.version,
-      document: { ...site.document, name: "Nuevo diseño privado" },
+      document,
     });
     const shared = await readSharedPreview(id, key);
-    expect(shared?.document.name).toBe(site.document.name);
-    expect(shared?.packages[0].content.title).toBe(content.title);
+    expect(shared?.document).toEqual(document);
+    expect(shared?.packages[0].content.title).toBe("Título actualizado");
     expect(shared?.packages[0].status).toBe("DRAFT");
-    expect(await sharedPreviewAsset(id, key, asset.id)).toMatchObject({
-      library_key: "patagonia",
+    expect(shared?.packages[0].content.services).toEqual([]);
+    expect(await openPreviewLink(key)).toEqual(created.data.link);
+    expect(await sharedPreviewAsset(id, key, asset.id)).toBeNull();
+    expect(await sharedPreviewAsset(id, key, newPhoto.id)).toMatchObject({
+      library_key: "brasil",
     });
-    expect(await sharedPreviewAsset(id, undefined, asset.id)).toBeNull();
-    expect(await sharedPreviewAsset(id, key, newPhoto.id)).toBeNull();
+    expect(await sharedPreviewAsset(id, key, banner.id)).toMatchObject({
+      library_key: "iguazu",
+    });
+    expect(await sharedPreviewAsset(id, undefined, newPhoto.id)).toBeNull();
     expect(await sharedPreviewAsset(id, key, otherSite.asset.id)).toBeNull();
-    expect(await readPublicMedia(site.id, asset.id)).toBeNull();
+    expect((await readPublishedWebsite(site.id))?.document).toEqual(
+      site.document,
+    );
+    expect(await readPublicMedia(site.id, newPhoto.id)).toBeNull();
+    expect(await readPublicMedia(site.id, banner.id)).toBeNull();
+    try {
+      vi.stubEnv("OFISTUR_WEBSITES_PILOT_AGENCY_ID", String(other.id_agency));
+      expect(await readSharedPreview(id, key)).toBeNull();
+      expect(await sharedPreviewAsset(id, key, newPhoto.id)).toBeNull();
+    } finally {
+      vi.unstubAllEnvs();
+    }
     await prisma.websitePreviewLink.update({
       where: { id },
       data: { expires_at: new Date(0) },
     });
     expect(await openPreviewLink(key)).toBeNull();
     expect(await readSharedPreview(id, key)).toBeNull();
+    expect(await sharedPreviewAsset(id, key, newPhoto.id)).toBeNull();
+  });
+
+  it("adds new packages and withdraws paused or archived proposals and their media from the same link", async () => {
+    const { site, item, content, asset } = await packageWorkspace();
+    const created = await call(
+      "POST",
+      { version: site.version },
+      manager,
+      undefined,
+      shareHandler,
+    );
+    const { id } = created.data.link as { id: string };
+    const key = String(created.data.path).split("#")[1];
+    const gallery = await registerWebsiteLibraryImage(manager, {
+      libraryKey: "italia",
+    });
+    const added = await mutatePackage(
+      manager,
+      {
+        action: "create",
+        slug: "italia",
+        content: {
+          ...content,
+          title: "Nuevo viaje",
+          coverAssetId: null,
+          galleryAssetIds: [gallery.id],
+        },
+      },
+      "item",
+    );
+    const visible = async () =>
+      (await readSharedPreview(id, key))?.packages.map((p) => p.slug).sort();
+    expect(await visible()).toEqual(["italia", "prueba"]);
+    expect(await sharedPreviewAsset(id, key, gallery.id)).toMatchObject({
+      library_key: "italia",
+    });
+    await mutatePackage(manager, {
+      action: "archive",
+      id: added.package.id,
+      expectedVersion: added.package.version,
+    });
+    expect(await visible()).toEqual(["prueba"]);
+    expect(await sharedPreviewAsset(id, key, gallery.id)).toBeNull();
+    const live = await mutatePackage(
+      manager,
+      { action: "publish", id: item.id, expectedVersion: item.version },
+      "item",
+    );
+    const changed = await mutatePackage(
+      manager,
+      {
+        action: "save",
+        id: item.id,
+        expectedVersion: live.package.version,
+        content: { ...content, title: "Revisión pendiente" },
+      },
+      "item",
+    );
+    expect((await readSharedPreview(id, key))?.packages[0].content.title).toBe(
+      "Revisión pendiente",
+    );
+    expect(
+      (await readPublishedWebsite(site.id))?.packages[0].content.title,
+    ).toBe(content.title);
+    await mutatePackage(manager, {
+      action: "pause",
+      id: item.id,
+      expectedVersion: changed.package.version,
+    });
+    expect(await visible()).toEqual([]);
     expect(await sharedPreviewAsset(id, key, asset.id)).toBeNull();
+    await call("DELETE", { id }, manager, undefined, shareHandler);
+    expect(await readSharedPreview(id, key)).toBeNull();
   });
 
   it("immediately updates public pages and media after package publication changes", async () => {

@@ -15,7 +15,8 @@ import {
 } from "@/lib/websites/document";
 import { requireWebsitePublisher } from "./auth";
 import { WebsiteError } from "./errors";
-import { isWebsiteAgencyEnabled } from "./pilot";
+import { isWebsiteAgencyEnabled, resolveWebsitePilot } from "./pilot";
+import type { PublishedMediaAsset } from "./publication";
 
 const duration = 7 * 24 * 60 * 60 * 1000;
 const hash = (key: string) => createHash("sha256").update(key).digest("hex");
@@ -69,8 +70,8 @@ export async function revokePreviewLink(auth: AuthContext, id: string) {
   });
 }
 
-// Pin immutable revision IDs and slugs in a single snapshot. Later saves, new
-// packages and unrelated library assets are never picked up by an existing link.
+// Keep the original references as a record of what was shared at creation.
+// They never grant access to a previous revision or a removed image.
 export async function issuePreviewLink(auth: AuthContext, version: number) {
   authorize(auth);
   const key = randomBytes(32).toString("base64url");
@@ -178,51 +179,60 @@ export async function openPreviewLink(key: string) {
   return summary(row);
 }
 
-function access(id: string, key?: string) {
+// Resolve the link and current draft in the same database snapshot for both
+// pages and images. The guest never supplies a site ID or a revision number.
+function previewSource(id: string, key?: string) {
   if (!validKey(key) || !z.string().uuid().safeParse(id).success) return null;
-  return { id, token_hash: hash(key), expires_at: { gt: new Date() } };
+  const pilot = resolveWebsitePilot();
+  if (pilot.kind === "closed") return null;
+  const agency =
+    pilot.kind === "agency"
+      ? Prisma.sql`AND w.id_agency = ${pilot.agencyId}`
+      : Prisma.empty;
+  return Prisma.sql`
+    FROM "WebsitePreviewLink" l
+    JOIN "Website" w ON w.id_website = l.website_id
+    JOIN "WebsiteRevision" r
+      ON r.id_revision = w.draft_revision_id AND r.website_id = w.id_website
+    WHERE l.id = ${id} AND l.token_hash = ${hash(key)} AND l.expires_at > ${new Date()}
+      ${agency}`;
 }
 
+const draftPackages = Prisma.sql`
+  FROM "WebPackage" p
+  JOIN "WebPackageRevision" pr
+    ON pr.id_revision = p.draft_revision_id AND pr.package_id = p.id_package
+  WHERE p.website_id = w.id_website AND p.status IN ('DRAFT', 'PUBLISHED')`;
+
+const guestPackage = packageReference.omit({ revision: true }).extend({
+  content: packageContentSchema,
+});
+
 export async function readSharedPreview(id: string, key?: string) {
-  const where = access(id, key);
-  if (!where) return null;
-  const link = await prisma.websitePreviewLink.findUnique({
-    where,
-    select: {
-      website_id: true,
-      revision_id: true,
-      packages: true,
-      website: { select: { id_agency: true } },
-    },
+  const source = previewSource(id, key);
+  if (!source) return null;
+  const [row] = await prisma.$queryRaw<
+    { document: unknown; packages: unknown[] }[]
+  >(Prisma.sql`
+    SELECT r.document, COALESCE((
+      SELECT jsonb_agg(jsonb_build_object(
+        'id', p.public_id, 'slug', p.slug, 'status', p.status, 'content', pr.content
+      ) ORDER BY p.id_package)
+      ${draftPackages}
+    ), '[]'::jsonb) AS packages
+    ${source}
+  `);
+  if (!row) return null;
+  const document = websiteDocumentSchema.safeParse(row.document);
+  if (!document.success) return null;
+  const packages = row.packages.flatMap((item) => {
+    const parsed = guestPackage.safeParse(item);
+    if (!parsed.success) return [];
+    return [
+      { ...parsed.data, content: publicPackageContent(parsed.data.content) },
+    ];
   });
-  if (!link || !isWebsiteAgencyEnabled(link.website.id_agency)) return null;
-  const refs = packageReference.array().parse(link.packages);
-  const [revision, rows] = await Promise.all([
-    prisma.websiteRevision.findUnique({
-      where: { id_revision: link.revision_id, website_id: link.website_id },
-      select: { document: true },
-    }),
-    prisma.webPackageRevision.findMany({
-      where: {
-        id_revision: { in: refs.map((p) => p.revision) },
-        package: { website_id: link.website_id },
-      },
-      select: {
-        id_revision: true,
-        content: true,
-        package: { select: { public_id: true } },
-      },
-    }),
-  ]);
-  if (!revision) return null;
-  const byRevision = new Map(rows.map((p) => [p.id_revision, p]));
-  const packages = refs.flatMap(({ revision, ...ref }) => {
-    const row = byRevision.get(revision);
-    if (!row || row.package.public_id !== ref.id) return [];
-    const content = packageContentSchema.parse(row.content);
-    return [{ ...ref, content: publicPackageContent(content) }];
-  });
-  return { document: websiteDocumentSchema.parse(revision.document), packages };
+  return { document: document.data, packages };
 }
 
 export async function sharedPreviewAsset(
@@ -230,28 +240,38 @@ export async function sharedPreviewAsset(
   key: string | undefined,
   assetId: string,
 ) {
-  const link = access(id, key);
-  if (!link || !z.string().uuid().safeParse(assetId).success) return null;
-  const asset = await prisma.webMediaAsset.findUnique({
-    where: {
-      public_id: assetId,
-      status: "READY",
-      website: { previewLink: { ...link, asset_ids: { has: assetId } } },
-    },
-    select: {
-      source: true,
-      library_key: true,
-      storage_key: true,
-      id_agency: true,
-      website_id: true,
-      website: { select: { id_agency: true } },
-    },
-  });
-  if (
-    !asset ||
-    asset.id_agency !== asset.website.id_agency ||
-    !isWebsiteAgencyEnabled(asset.id_agency)
-  )
-    return null;
-  return asset;
+  const source = previewSource(id, key);
+  if (!source || !z.string().uuid().safeParse(assetId).success) return null;
+
+  // Check only the current references to this image. The media library and
+  // previous covers must stay private even when a guest knows the image URL.
+  type Row = PublishedMediaAsset & { document: unknown; contents: unknown[] };
+  const [row] = await prisma.$queryRaw<Row[]>(Prisma.sql`
+    WITH preview AS (
+      SELECT w.id_website, w.id_agency, r.document, COALESCE((
+        SELECT jsonb_agg(pr.content)
+        ${draftPackages}
+        AND (pr.content ->> 'coverAssetId' = ${assetId}
+          OR pr.content -> 'galleryAssetIds' @> jsonb_build_array(${assetId}::text))
+      ), '[]'::jsonb) AS contents
+      ${source}
+    )
+    SELECT a.source, a.library_key, a.storage_key, a.id_agency, a.website_id,
+           preview.document, preview.contents
+    FROM preview
+    JOIN "WebMediaAsset" a
+      ON a.website_id = preview.id_website AND a.id_agency = preview.id_agency
+    WHERE a.public_id = ${assetId} AND a.status = 'READY'
+  `);
+  if (!row) return null;
+  const { document, contents, ...asset } = row;
+  const parsed = websiteDocumentSchema.safeParse(document);
+  if (!parsed.success) return null;
+  if (websiteAssetIds(parsed.data).includes(assetId)) return asset;
+  return contents.some((value) => {
+    const content = packageContentSchema.safeParse(value);
+    return content.success && packageAssetIds(content.data).includes(assetId);
+  })
+    ? asset
+    : null;
 }

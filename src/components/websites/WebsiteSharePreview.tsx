@@ -90,20 +90,21 @@ export function WebsiteSharePreview({ version }: { version: number }) {
           </p>
         ) : !link ? (
           <p>
-            Cualquiera con el enlace podrá ver el diseño y los paquetes
-            guardados ahora, incluidos los borradores, durante 7 días. No
-            necesita iniciar sesión. Los cambios posteriores quedan fuera de
-            esta vista.
+            Durante 7 días, cualquiera con el enlace podrá ver la web y los
+            paquetes en borrador sin iniciar sesión. Al recargar verá los
+            cambios que guardes, incluidos los paquetes nuevos.
           </p>
         ) : (
           <>
             <p>
-              El enlace permite ver esta versión sin iniciar sesión hasta el{" "}
+              El enlace sigue activo hasta el{" "}
               {new Date(link.expiresAt).toLocaleString("es-AR", {
                 dateStyle: "long",
                 timeStyle: "short",
+                hour12: false,
               })}
-              .
+              . Quienes lo tengan verán los últimos cambios guardados en la web
+              y los paquetes al recargar la página.
             </p>
             {link.url ? (
               <label>
@@ -118,8 +119,8 @@ export function WebsiteSharePreview({ version }: { version: number }) {
               </label>
             ) : (
               <p>
-                Por privacidad, el enlace solo se muestra al crearlo. Para
-                compartir otra versión, desactivalo y generá uno nuevo.
+                El enlace original sigue funcionando. Por privacidad, solo se
+                muestra al crearlo.
               </p>
             )}
           </>

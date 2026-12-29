@@ -394,9 +394,32 @@ try {
   );
   const noKey = await http(guestPath);
   assert.equal(noKey.status, 404);
+  const { website: draft } = await (
+    await http("/api/websites", { token: pilot.token })
+  ).json();
+  const updatedTitle = "Vista previa actualizada";
+  draft.document.pages[0].elements[0].children.find(
+    (element) => element.tag === "h1",
+  ).text = updatedTitle;
+  const saved = await http("/api/websites", {
+    token: pilot.token,
+    method: "PATCH",
+    body: {
+      action: "save",
+      expectedVersion: draft.version,
+      document: draft.document,
+    },
+  });
+  assert.equal(saved.status, 200);
   const allowed = await guest.reload({ waitUntil: "domcontentloaded" });
   assert.match(allowed.headers()["cache-control"], /no-store/);
   assert.equal(allowed.headers()["referrer-policy"], "no-referrer");
+  assert.equal(new URL(guest.url()).pathname, guestPath);
+  assert.equal(
+    await guest.$eval("h1", (heading) => heading.innerText),
+    updatedTitle,
+  );
+  assert.ok(!(await (await http(pilotRoute)).text()).includes(updatedTitle));
   await dialogAction("Desactivar enlace");
   await dialogAction("Sí, desactivar");
   await active.waitForSelector("dialog[open] button::-p-text(Crear enlace)");
