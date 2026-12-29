@@ -8,6 +8,7 @@ import { requireWebsiteAuth } from "@/services/websites/auth";
 import {
   currentPreviewLink,
   issuePreviewLink,
+  removePreviewExpiry,
   revokePreviewLink,
 } from "@/services/websites/preview-links";
 
@@ -17,9 +18,9 @@ export default async function handler(
 ) {
   res.setHeader("Cache-Control", "private, no-store");
   try {
-    if (!["GET", "POST", "DELETE"].includes(req.method ?? "")) {
-      res.setHeader("Allow", "GET, POST, DELETE");
-      return res.status(405).end();
+    if (!["GET", "POST", "PATCH", "DELETE"].includes(req.method ?? "")) {
+      res.setHeader("Allow", "GET, POST, PATCH, DELETE");
+      return void res.status(405).end();
     }
     if (req.method !== "GET") requireWebsiteSameOrigin(req);
     const auth = await requireWebsiteAuth(req);
@@ -29,6 +30,13 @@ export default async function handler(
         .strict()
         .parse(req.body);
       return res.status(201).json(await issuePreviewLink(auth, version));
+    }
+    if (req.method === "PATCH") {
+      const { id } = z
+        .object({ id: z.string().uuid(), expiresAt: z.null() })
+        .strict()
+        .parse(req.body);
+      await removePreviewExpiry(auth, id);
     }
     if (req.method === "DELETE") {
       const { id } = z

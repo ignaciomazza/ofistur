@@ -394,6 +394,23 @@ try {
   );
   const noKey = await http(guestPath);
   assert.equal(noKey.status, 404);
+  await dialogAction("Quitar vencimiento");
+  await dialogAction("Cancelar");
+  await dialogAction("Quitar vencimiento");
+  await dialogAction("Sí, quitar vencimiento");
+  const noExpiry =
+    "dialog[open] strong::-p-text(Enlace activo sin vencimiento)";
+  await active.waitForSelector(noExpiry, { visible: true });
+  assert.equal(await active.$eval(linkInput, (input) => input.value), shareUrl);
+  await dialogAction("Cerrar");
+  await active.reload({ waitUntil: "domcontentloaded" });
+  await active.waitForSelector('button[aria-label="Compartir vista previa"]');
+  await active.click('button[aria-label="Compartir vista previa"]');
+  await active.waitForSelector(noExpiry, { visible: true });
+  assert.equal(await active.$(linkInput), null);
+  await guest.goto(shareUrl, { waitUntil: "domcontentloaded" });
+  await guest.waitForSelector("[data-website-viewport]");
+  assert.equal(new URL(guest.url()).pathname, guestPath);
   const { website: draft } = await (
     await http("/api/websites", { token: pilot.token })
   ).json();
@@ -426,6 +443,8 @@ try {
   const revoked = await guest.reload({ waitUntil: "domcontentloaded" });
   assert.equal(revoked.status(), 404);
   assert.equal(await guest.$("[data-website-viewport]"), null);
+  await guest.goto(shareUrl, { waitUntil: "domcontentloaded" });
+  await guest.waitForSelector("h1::-p-text(Vista previa no disponible)");
   await guest.close();
   await go(active, "/profile");
   await active.waitForSelector('a[href="/websites/packages"]', {

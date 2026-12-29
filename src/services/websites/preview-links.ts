@@ -30,9 +30,12 @@ const packageReference = z.object({
 });
 
 const fields = { id: true, expires_at: true } as const;
-const summary = (link: { id: string; expires_at: Date }) => ({
+const activeLink = () => ({
+  OR: [{ expires_at: null }, { expires_at: { gt: new Date() } }],
+});
+const summary = (link: { id: string; expires_at: Date | null }) => ({
   id: link.id,
-  expiresAt: link.expires_at.toISOString(),
+  expiresAt: link.expires_at?.toISOString() ?? null,
 });
 const alreadyActive = () =>
   new WebsiteError(
@@ -56,11 +59,27 @@ export async function currentPreviewLink(auth: AuthContext) {
   const link = await prisma.websitePreviewLink.findFirst({
     where: {
       website: { id_agency: auth.id_agency },
-      expires_at: { gt: new Date() },
+      ...activeLink(),
     },
     select: fields,
   });
   return link && summary(link);
+}
+
+export async function removePreviewExpiry(auth: AuthContext, id: string) {
+  authorize(auth);
+  // Match the exact link shown in the dialog. A stale tab must never extend
+  // an expired link or modify a replacement issued by another publisher.
+  const { count } = await prisma.websitePreviewLink.updateMany({
+    where: { id, website: { id_agency: auth.id_agency }, ...activeLink() },
+    data: { expires_at: null },
+  });
+  if (!count)
+    throw new WebsiteError(
+      409,
+      "link-inactive",
+      "Ese enlace ya no está activo. Volvé a abrir Compartir para revisarlo.",
+    );
 }
 
 export async function revokePreviewLink(auth: AuthContext, id: string) {
@@ -172,7 +191,7 @@ export const previewCookie = "ofistur_website_preview";
 export async function openPreviewLink(key: string) {
   if (!validKey(key)) return null;
   const row = await prisma.websitePreviewLink.findUnique({
-    where: { token_hash: hash(key), expires_at: { gt: new Date() } },
+    where: { token_hash: hash(key), ...activeLink() },
     select: { ...fields, website: { select: { id_agency: true } } },
   });
   if (!row || !isWebsiteAgencyEnabled(row.website.id_agency)) return null;
@@ -194,7 +213,8 @@ function previewSource(id: string, key?: string) {
     JOIN "Website" w ON w.id_website = l.website_id
     JOIN "WebsiteRevision" r
       ON r.id_revision = w.draft_revision_id AND r.website_id = w.id_website
-    WHERE l.id = ${id} AND l.token_hash = ${hash(key)} AND l.expires_at > ${new Date()}
+    WHERE l.id = ${id} AND l.token_hash = ${hash(key)}
+      AND (l.expires_at IS NULL OR l.expires_at > ${new Date()})
       ${agency}`;
 }
 

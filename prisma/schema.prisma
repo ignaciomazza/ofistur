@@ -2932,7 +2932,7 @@ model WebsitePreviewLink {
   asset_ids   String[]
   created_by  Int
   created_at  DateTime @default(now())
-  expires_at  DateTime
+  expires_at  DateTime?
 }
 
 model WebsiteRevision {

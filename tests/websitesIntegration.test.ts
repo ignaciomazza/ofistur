@@ -872,6 +872,7 @@ describe.skipIf(!testUrl)("website persistence and API with PostgreSQL", () => {
     );
     expect(opened.headers["Set-Cookie"]).toContain(`Path=/vista-previa/${id};`);
     expect(opened.headers["Set-Cookie"]).toContain("HttpOnly");
+    expect(opened.headers["Set-Cookie"]).toContain("Expires=");
     expect(opened.data).toEqual({ path: `/vista-previa/${id}` });
     expect(await readSharedPreview(id, key)).toMatchObject({
       document: site.document,
@@ -887,6 +888,97 @@ describe.skipIf(!testUrl)("website persistence and API with PostgreSQL", () => {
     await call("DELETE", { id }, manager, undefined, shareHandler);
     expect(await openPreviewLink(key)).toBeNull();
     expect(await readSharedPreview(id, key)).toBeNull();
+  });
+
+  it("lets only the publisher remove the deadline, keeping the original key revocable", async () => {
+    const { site, asset } = await packageWorkspace();
+    const issue = () =>
+      call("POST", { version: site.version }, manager, undefined, shareHandler);
+    const created = await issue();
+    const { id, expiresAt } = created.data.link as {
+      id: string;
+      expiresAt: string;
+    };
+    const key = String(created.data.path).split("#")[1];
+    const permanent = { id, expiresAt: null };
+    const patch = (actor?: AuthContext, origin?: string) =>
+      call("PATCH", permanent, actor, origin, shareHandler);
+    expect(Date.parse(expiresAt)).toBeGreaterThan(Date.now());
+    expect((await patch()).status).toBe(401);
+    expect((await patch(administrator)).status).toBe(403);
+    expect((await patch(seller)).status).toBe(403);
+    expect((await patch(manager, "https://other.example")).status).toBe(403);
+    expect((await patch(other)).status).toBe(409);
+    expect(
+      (await call("PATCH", { id }, manager, undefined, shareHandler)).status,
+    ).toBe(422);
+    expect(await openPreviewLink(key)).toEqual(created.data.link);
+
+    expect((await patch(manager)).data).toEqual({ link: permanent });
+    expect((await issue()).status).toBe(409);
+    expect(
+      (await call("GET", undefined, manager, undefined, shareHandler)).data,
+    ).toEqual({ link: permanent });
+    expect(
+      (await call("DELETE", { id }, administrator, undefined, shareHandler))
+        .status,
+    ).toBe(403);
+    await call("DELETE", { id }, other, undefined, shareHandler);
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(Date.parse(expiresAt) + 365 * 86400000);
+      expect(await openPreviewLink(key)).toEqual(permanent);
+      const opened = await call(
+        "POST",
+        { key },
+        undefined,
+        undefined,
+        openHandler,
+      );
+      expect(opened.data).toEqual({ path: `/vista-previa/${id}` });
+      expect(opened.headers["Set-Cookie"]).toContain(
+        `Path=/vista-previa/${id}; HttpOnly; SameSite=Lax`,
+      );
+      expect(opened.headers["Set-Cookie"]).not.toMatch(/Expires=|Max-Age=/i);
+      expect((await readSharedPreview(id, key))?.packages[0].status).toBe(
+        "DRAFT",
+      );
+      expect(await sharedPreviewAsset(id, key, asset.id)).toMatchObject({
+        library_key: "patagonia",
+      });
+      expect(await readSharedPreview(id)).toBeNull();
+      expect(await sharedPreviewAsset(id, undefined, asset.id)).toBeNull();
+      expect(await readPublicMedia(site.id, asset.id)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(
+      (await call("DELETE", { id }, manager, undefined, shareHandler)).data,
+    ).toEqual({ link: null });
+    expect(await openPreviewLink(key)).toBeNull();
+    const rejected = await call(
+      "POST",
+      { key },
+      undefined,
+      undefined,
+      openHandler,
+    );
+    expect(rejected.status).toBe(404);
+    expect(rejected.headers["Set-Cookie"]).toBeUndefined();
+    expect(await readSharedPreview(id, key)).toBeNull();
+    expect(await sharedPreviewAsset(id, key, asset.id)).toBeNull();
+    const replacement = await issue();
+    expect(replacement.status).toBe(201);
+    expect(replacement.data.link).toMatchObject({
+      expiresAt: expect.any(String),
+    });
+    expect((await patch(manager)).status).toBe(409);
+    expect(
+      (await call("DELETE", { id }, manager, undefined, shareHandler)).data,
+    ).toEqual({ link: replacement.data.link });
+    expect(await openPreviewLink(key)).toBeNull();
   });
 
   it("follows saved designs, package drafts and current images without replacing the review link", async () => {
@@ -972,6 +1064,17 @@ describe.skipIf(!testUrl)("website persistence and API with PostgreSQL", () => {
       where: { id },
       data: { expires_at: new Date(0) },
     });
+    expect(
+      (
+        await call(
+          "PATCH",
+          { id, expiresAt: null },
+          manager,
+          undefined,
+          shareHandler,
+        )
+      ).status,
+    ).toBe(409);
     expect(await openPreviewLink(key)).toBeNull();
     expect(await readSharedPreview(id, key)).toBeNull();
     expect(await sharedPreviewAsset(id, key, newPhoto.id)).toBeNull();

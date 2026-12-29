@@ -1302,6 +1302,13 @@
   color: var(--accent);
   border-color: #cfdbf4;
 }
+.removeExpiry {
+  color: var(--pkg-accent, #1c709c);
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
 .previewUrl {
   display: block;
   width: 100%;

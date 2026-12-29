@@ -6,7 +6,8 @@ import { WebsiteIcon } from "./WebsiteIcon";
 import editor from "./WebsiteEditor.module.css";
 import styles from "./WebsiteDiscardDialog.module.css";
 
-type Link = { id: string; expiresAt: string; url?: string };
+type Link = { id: string; expiresAt: string | null; url?: string };
+type Confirmation = "revoke" | "removeExpiry";
 const endpoint = "/api/websites/preview-link";
 
 export function WebsiteSharePreview({ version }: { version: number }) {
@@ -14,28 +15,32 @@ export function WebsiteSharePreview({ version }: { version: number }) {
   const [link, setLink] = useState<Link | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [confirmRevoke, setConfirmRevoke] = useState(false);
+  const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
+  const [revoked, setRevoked] = useState(false);
   const [copied, setCopied] = useState(false);
 
-  async function request(action: "check" | "create" | "revoke") {
+  async function request(action: "check" | "create" | Confirmation) {
     setError("");
     setBusy(true);
     setCopied(false);
-    setConfirmRevoke(false);
+    setConfirmation(null);
+    setRevoked(false);
     try {
+      const options = {
+        check: { method: "GET", body: undefined },
+        create: { method: "POST", body: { version } },
+        removeExpiry: {
+          method: "PATCH",
+          body: { id: link?.id, expiresAt: null },
+        },
+        revoke: { method: "DELETE", body: { id: link?.id } },
+      }[action];
       const result = await websitesRequest<{
         link: Link | null;
         path?: string;
-      }>(
-        endpoint,
-        action === "check"
-          ? undefined
-          : action === "create"
-            ? { version }
-            : { id: link?.id },
-        action === "revoke" ? "DELETE" : "POST",
-      );
+      }>(endpoint, options.body, options.method);
       const active = result.link;
+      setRevoked(action === "revoke" && !active);
       setLink(
         active && {
           ...active,
@@ -77,34 +82,66 @@ export function WebsiteSharePreview({ version }: { version: number }) {
         aria-labelledby="preview-share-title"
       >
         <h2 id="preview-share-title">
-          {confirmRevoke ? "¿Desactivar el enlace?" : "Compartir vista previa"}
+          {confirmation === "revoke"
+            ? "¿Desactivar el enlace?"
+            : confirmation === "removeExpiry"
+              ? "¿Quitar el vencimiento?"
+              : "Compartir vista previa"}
         </h2>
         {busy ? (
           <p role="status">Consultando el enlace…</p>
         ) : error ? (
           <p role="alert">{error}</p>
-        ) : confirmRevoke ? (
+        ) : confirmation === "revoke" ? (
           <p>
-            Las personas que lo recibieron perderán el acceso. Después podés
-            crear otro enlace.
+            El enlace dejará de funcionar para todos. Quienes ya lo abrieron
+            perderán el acceso al navegar o recargar. Para volver a compartir,
+            vas a tener que crear otro enlace.
+          </p>
+        ) : confirmation === "removeExpiry" ? (
+          <p>
+            Cualquiera con el enlace podrá ver los borradores y los cambios que
+            guardes hasta que desactives el enlace. La dirección seguirá siendo
+            la misma.
           </p>
         ) : !link ? (
-          <p>
-            Durante 7 días, cualquiera con el enlace podrá ver la web y los
-            paquetes en borrador sin iniciar sesión. Al recargar verá los
-            cambios que guardes, incluidos los paquetes nuevos.
-          </p>
+          <>
+            {revoked && <p role="status">Enlace desactivado.</p>}
+            <p>
+              Cualquiera con el enlace podrá ver la web y los paquetes en
+              borrador sin iniciar sesión. El enlace vence en 7 días. Después de
+              crearlo podés quitar el vencimiento o desactivarlo.
+            </p>
+          </>
         ) : (
           <>
+            {link.expiresAt ? (
+              <p>
+                Vence el{" "}
+                {new Date(link.expiresAt).toLocaleString("es-AR", {
+                  dateStyle: "long",
+                  timeStyle: "short",
+                  hour12: false,
+                })}
+                .{" "}
+                <button
+                  type="button"
+                  className={editor.removeExpiry}
+                  onClick={() => setConfirmation("removeExpiry")}
+                >
+                  Quitar vencimiento
+                </button>
+              </p>
+            ) : (
+              <p role="status">
+                <strong>Enlace activo sin vencimiento.</strong> Podés
+                desactivarlo cuando quieras.
+              </p>
+            )}
             <p>
-              El enlace sigue activo hasta el{" "}
-              {new Date(link.expiresAt).toLocaleString("es-AR", {
-                dateStyle: "long",
-                timeStyle: "short",
-                hour12: false,
-              })}
-              . Quienes lo tengan verán los últimos cambios guardados en la web
-              y los paquetes al recargar la página.
+              Al recargar, cualquiera con el enlace verá los últimos cambios
+              guardados en la web y los paquetes, incluidos los borradores
+              nuevos.
             </p>
             {link.url ? (
               <label>
@@ -119,8 +156,7 @@ export function WebsiteSharePreview({ version }: { version: number }) {
               </label>
             ) : (
               <p>
-                El enlace original sigue funcionando. Por privacidad, solo se
-                muestra al crearlo.
+                Por privacidad, la dirección solo se muestra al crear el enlace.
               </p>
             )}
           </>
@@ -130,14 +166,24 @@ export function WebsiteSharePreview({ version }: { version: number }) {
             type="button"
             className={styles.button}
             onClick={() =>
-              confirmRevoke ? setConfirmRevoke(false) : dialog.current?.close()
+              confirmation ? setConfirmation(null) : dialog.current?.close()
             }
           >
-            {confirmRevoke ? "Cancelar" : "Cerrar"}
+            {confirmation ? "Cancelar" : "Cerrar"}
           </button>
           {!busy &&
             !error &&
-            (!link ? (
+            (confirmation ? (
+              <button
+                type="button"
+                className={styles.primary}
+                onClick={() => void request(confirmation)}
+              >
+                {confirmation === "revoke"
+                  ? "Sí, desactivar"
+                  : "Sí, quitar vencimiento"}
+              </button>
+            ) : !link ? (
               <button
                 type="button"
                 className={styles.primary}
@@ -150,15 +196,11 @@ export function WebsiteSharePreview({ version }: { version: number }) {
                 <button
                   type="button"
                   className={styles.button}
-                  onClick={() =>
-                    confirmRevoke
-                      ? void request("revoke")
-                      : setConfirmRevoke(true)
-                  }
+                  onClick={() => setConfirmation("revoke")}
                 >
-                  {confirmRevoke ? "Sí, desactivar" : "Desactivar enlace"}
+                  Desactivar enlace
                 </button>
-                {!confirmRevoke && link.url && (
+                {link.url && (
                   <button
                     type="button"
                     className={styles.primary}
